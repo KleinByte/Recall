@@ -12,3 +12,13 @@ allowBuilds:
   electron-winstaller: true
   esbuild: true
   onnxruntime-node: true
+
+# Current packaging and test dependencies still request older releases.
+# Limit overrides to affected ranges and remove as upstream support lands.
+overrides:
+  "glob@13": 14.0.9
+  "minimatch@>=9 <11.0.8": 11.0.27
+  "semver@>=7 <7.8.6": 7.8.6
+  "tar@7": 8.2.1
+  # node-gyp 12 streams Electron headers using the removed tar 7 API.
+  "@electron/rebuild>node-gyp@12": 13.2.0
