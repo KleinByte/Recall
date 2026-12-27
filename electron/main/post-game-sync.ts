@@ -11,6 +11,8 @@
  * something has gone wrong.
  */
 
+import { setTimeout as sleep } from "node:timers/promises"
+
 export interface SyncOutcome {
   inserted: number
 }
@@ -19,9 +21,6 @@ export interface SyncOutcome {
 export function retryDelays(): number[] {
   return [1_500, 2_500, 4_000, 6_000, 10_000, 15_000, 20_000, 30_000, 40_000]
 }
-
-const sleep = (ms: number) =>
-  new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 /**
  * Syncs until a game is actually recorded, or the retries run out.
@@ -33,22 +32,35 @@ const sleep = (ms: number) =>
  */
 export async function syncUntilRecorded(
   sync: () => Promise<SyncOutcome>,
-  wait: (ms: number) => Promise<void> = sleep,
+  wait: (ms: number, signal?: AbortSignal) => Promise<void> =
+    (ms, signal) => sleep(ms, undefined, { signal }),
+  signal?: AbortSignal,
 ): Promise<number> {
   const delays = retryDelays()
   let attempts = 0
 
   for (let index = 0; index <= delays.length; index += 1) {
+    if (signal?.aborted) break
     attempts += 1
 
     try {
       const result = await sync()
       if (result.inserted > 0) return attempts
     } catch (error) {
+      if (signal?.aborted) break
       console.warn(`Post-game sync attempt failed: ${(error as Error).message}`)
     }
 
-    if (index < delays.length) await wait(delays[index])
+    // Let the in-flight database transaction finish. Only the idle time
+    // before another request is interruptible on account change or exit.
+    if (index < delays.length && !signal?.aborted) {
+      try {
+        await wait(delays[index], signal)
+      } catch (error) {
+        if (signal?.aborted) break
+        throw error
+      }
+    }
   }
 
   return attempts

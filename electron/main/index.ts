@@ -255,6 +255,7 @@ interface Session {
   platformId?: string
   timer: NodeJS.Timeout
   lifecycleReconcile?: Promise<void>
+  postGameAbort?: AbortController
 }
 
 /** State owned by the logical game/account rather than LCU's UI transport. */
@@ -1633,7 +1634,8 @@ async function ensureActiveGameRuntime(win: BrowserWindow, ownerPuuid: string) {
 }
 
 function queueFinishedGameSync(win: BrowserWindow, ownerPuuid: string) {
-  if (session?.summoner.puuid !== ownerPuuid) {
+  if (quitting) return
+  if (collectionDisabled() || session?.summoner.puuid !== ownerPuuid) {
     pendingFinishedGamePuuid = ownerPuuid
     return
   }
@@ -1748,7 +1750,8 @@ function handleLcuPhase(win: BrowserWindow, phase: string, reconcile = false, re
       recheckLiveIdentity(win, runtime)
       return
     }
-    if (liveSession.phase !== "InProgress") {
+    const startingGame = liveSession.phase !== "InProgress"
+    if (startingGame) {
       liveRevision += 1
       liveSession = liveSession.phase === "ChampSelect"
         ? { ...liveSession, phase: "InProgress", updatedAt: Date.now() }
@@ -1763,7 +1766,7 @@ function handleLcuPhase(win: BrowserWindow, phase: string, reconcile = false, re
       persistActiveGame(runtime, true)
       broadcastLive(win)
     }
-    if (reconcile || needsInProgressMetadataRefresh(liveSession)) {
+    if (startingGame || reconcile || needsInProgressMetadataRefresh(liveSession)) {
       void refreshLiveSession(win, "InProgress")
     }
     // Port 2999 is the first source available after the map spawns and is not
@@ -1957,6 +1960,10 @@ function stopSession(
   riotBackfillAbort = undefined
   const lcuSession = session
   if (lcuSession) {
+    if (lcuSession.postGameAbort && options.preserveActiveGame) {
+      pendingFinishedGamePuuid = lcuSession.summoner.puuid
+    }
+    lcuSession.postGameAbort?.abort()
     clearInterval(lcuSession.timer)
     lcuSession.events.stop()
     lcuSession.client.close()
@@ -2103,7 +2110,7 @@ async function refreshLiveSession(
 async function refreshLiveGameData(win: BrowserWindow) {
   const runtime = activeGame
   if (!runtime || liveGameReading || runtime.finalization || runtime.checkingIdentity) return
-  const lifecycleStage = runtime.lifecycle.snapshot().stage
+  const { stage: lifecycleStage, portAvailable } = runtime.lifecycle.snapshot()
   if (runtime.conflictingIdentity) {
     const effect = runtime.lifecycle.observePortUnavailable()
     if (effect.type !== "none") await applyLifecycleEffect(win, runtime, effect)
@@ -2175,7 +2182,7 @@ async function refreshLiveGameData(win: BrowserWindow) {
           updatedAt: game.updatedAt,
         }
         trackMinimapTelemetry(runtime.minimapTelemetry.update(liveSession))
-        persistActiveGame(runtime, probingFromDraft)
+        persistActiveGame(runtime, probingFromDraft || !portAvailable)
         broadcastLive(win)
         if (probingFromDraft) {
           storeAssignedPositions(liveSession.gameId)
@@ -2249,12 +2256,11 @@ function initialiseLiveSession(win: BrowserWindow): Promise<void> {
  * either may arrive first, so a run already in flight is left alone rather
  * than starting a second one alongside it.
  */
-let catchingGame = false
-
 async function catchFinishedGame(win: BrowserWindow) {
-  if (collectionDisabled() || catchingGame || !session) return
+  if (quitting || collectionDisabled() || !session || session.postGameAbort) return
   const active = session
-  catchingGame = true
+  const abort = new AbortController()
+  active.postGameAbort = abort
 
   try {
     await syncUntilRecorded(async () => {
@@ -2269,9 +2275,9 @@ async function catchFinishedGame(win: BrowserWindow) {
       if (result.inserted || result.lobbies || result.graded) await afterSync(win, active, result)
 
       return result
-    })
+    }, undefined, abort.signal)
   } finally {
-    catchingGame = false
+    if (active.postGameAbort === abort) active.postGameAbort = undefined
   }
 }
 
@@ -3398,6 +3404,10 @@ function registerIpc(win: BrowserWindow) {
 
     const finishMaintenance = databaseWrites.beginMaintenance("performance-reference-rebuild")
     try {
+      if (session?.postGameAbort) {
+        pendingFinishedGamePuuid = session.summoner.puuid
+        session.postGameAbort.abort()
+      }
       riotBackfillRevision += 1
       riotBackfillAbort?.abort()
       riotBackfillAbort = undefined
@@ -3424,6 +3434,9 @@ function registerIpc(win: BrowserWindow) {
       return result
     } finally {
       finishMaintenance()
+      if (session && pendingFinishedGamePuuid === session.summoner.puuid) {
+        queueFinishedGameSync(win, session.summoner.puuid)
+      }
     }
   })
 

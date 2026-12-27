@@ -25,6 +25,33 @@ describe("retryDelays", () => {
 })
 
 describe("syncUntilRecorded", () => {
+  it("immediately interrupts a pending retry when the session ends", async () => {
+    const controller = new AbortController()
+    const sync = vi.fn().mockResolvedValue({ inserted: 0 })
+    const result = syncUntilRecorded(sync, undefined, controller.signal)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    controller.abort()
+    expect(await result).toBe(1)
+    expect(sync).toHaveBeenCalledOnce()
+    expect(await syncUntilRecorded(sync, undefined, controller.signal)).toBe(0)
+    expect(sync).toHaveBeenCalledOnce()
+  }, 1_000)
+
+  it("drains an in-flight write without scheduling another retry", async () => {
+    const controller = new AbortController()
+    const wait = vi.fn()
+    let completed = false
+    const result = syncUntilRecorded(async () => {
+      controller.abort()
+      await Promise.resolve()
+      completed = true
+      return { inserted: 0 }
+    }, wait, controller.signal)
+    expect(await result).toBe(1)
+    expect(completed).toBe(true)
+    expect(wait).not.toHaveBeenCalled()
+  })
+
   it("stops as soon as the game is recorded", async () => {
     const sync = vi.fn().mockResolvedValue({ inserted: 1 })
     const wait = vi.fn().mockResolvedValue(undefined)
