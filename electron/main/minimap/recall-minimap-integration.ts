@@ -74,36 +74,35 @@ function normalizedIdentity(value?: string) {
   return value?.trim().toLocaleLowerCase()
 }
 
-function participantKey(
-  team: "ally" | "enemy",
-  player: RecallLiveGamePlayerLike,
-  index: number,
-) {
-  return normalizedIdentity(player.riotId)
-    ? `${team}:riot:${normalizedIdentity(player.riotId)}`
-    : `${team}:slot:${index}:${player.championName.toLocaleLowerCase()}`
-}
-
-function rosterFor(session: RecallLiveSessionLike): ChampionTemplateDescriptor[] {
+function rosterFor(session: RecallLiveSessionLike) {
+  const roster: ChampionTemplateDescriptor[] = []
+  const deadParticipantKeys: string[] = []
   const game = session.game
-  if (!game) return []
   // While the local player is unresolved GameClient keeps the entire roster
   // in allies. Wait for team assignment before generating identity templates.
-  if (!game.enemies.length && !game.allies.some((player) => player.isLocal)) return []
-  return [
-    ...game.allies.map((player, index) => ({
-      participantKey: participantKey("ally", player, index),
-      championName: player.championName,
-      team: "ally" as const,
-      isLocal: player.isLocal,
-    })),
-    ...game.enemies.map((player, index) => ({
-      participantKey: participantKey("enemy", player, index),
-      championName: player.championName,
-      team: "enemy" as const,
-      isLocal: false,
-    })),
-  ]
+  if (!game || (!game.enemies.length && !game.allies.some((player) => player.isLocal))) {
+    return { roster, deadParticipantKeys }
+  }
+  for (const team of ["ally", "enemy"] as const) {
+    const players = team === "ally" ? game.allies : game.enemies
+    const identities = players.map((player) => normalizedIdentity(player.riotId))
+    players.forEach((player, index) => {
+      // Live Client can omit tags. Fall back for every teammate sharing a
+      // name so a duplicate never invalidates the entire template roster.
+      const identity = identities[index]
+      const participantKey = identity && identities.indexOf(identity) === identities.lastIndexOf(identity)
+        ? `${team}:riot:${identity}`
+        : `${team}:slot:${index}:${player.championName.toLocaleLowerCase()}`
+      roster.push({
+        participantKey,
+        championName: player.championName,
+        team,
+        isLocal: team === "ally" && player.isLocal,
+      })
+      if (player.isDead) deadParticipantKeys.push(participantKey)
+    })
+  }
+  return { roster, deadParticipantKeys }
 }
 
 export function isPracticeToolSession(session: RecallLiveSessionLike) {
@@ -228,7 +227,7 @@ export class RecallMinimapIntegration {
   }
 
   private async applySession(session: RecallLiveSessionLike, revision: number) {
-    const roster = rosterFor(session)
+    const { roster, deadParticipantKeys } = rosterFor(session)
     const gameMode = session.gameMode ?? session.game?.gameMode
     const gameType = session.gameType ?? session.game?.gameType
     const isPracticeTool = isPracticeToolSession(session)
@@ -333,18 +332,6 @@ export class RecallMinimapIntegration {
     if (session.phase === "InProgress") {
       this.lastGameId = nextCaptureGameId
     }
-    const local = roster.find((entry) => entry.isLocal)
-    const gamePlayers = session.game
-      ? [...session.game.allies, ...session.game.enemies]
-      : []
-    const deadParticipantKeys = gamePlayers.flatMap((player, index) => {
-      if (!player.isDead) return []
-      const team = index < (session.game?.allies.length ?? 0) ? "ally" : "enemy"
-      const teamIndex = team === "ally"
-        ? index
-        : index - (session.game?.allies.length ?? 0)
-      return [participantKey(team, player, teamIndex)]
-    })
     const context: MinimapTelemetryContext = {
       phase: session.phase,
       gameId: session.gameId,
@@ -359,7 +346,7 @@ export class RecallMinimapIntegration {
         this.options.getDebugOverlayEnabled?.() === true,
       puuid: this.options.puuid,
       localRiotId: session.game?.activePlayer?.riotId,
-      localParticipantKey: local?.participantKey,
+      localParticipantKey,
       deadParticipantKeys,
       routePlan: this.options.getRoutePlan?.(session),
     }

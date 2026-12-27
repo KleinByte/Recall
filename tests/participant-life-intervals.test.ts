@@ -185,6 +185,80 @@ describe("participant life intervals", () => {
     expect(timeline).not.toHaveProperty("participantLifeIntervals")
   })
 
+  it("rejects a different explicit tag even when the bare Riot name is unique", () => {
+    const dead = enemy({ riotId: "Enemy#EUW", isDead: true, respawnTimer: 12 })
+    expect(deriveParticipantLifeIntervals([snapshotAt(120, [owner(), dead])], roster)).toEqual([])
+    expect(deriveParticipantLifeIntervals([
+      snapshotAt(120, [owner(), { ...dead, riotId: "Enemy" }]),
+    ], roster)).toEqual([{ participantId: 6, diedAtMs: 120_000, respawnAtMs: 132_000 }])
+  })
+
+  it.each(["review", "sync"])("repairs cross-game supplements once from the exact raw source during %s", async (entry) => {
+    const db = database()
+    const captures = new LiveGameCaptureRepository(db as never)
+    const request = vi.fn().mockResolvedValue({
+      frames: [{
+        timestamp: 120_000,
+        participantFrames: { "1": { participantId: 1 }, "6": { participantId: 6 } },
+        events: [{ timestamp: 120_000, type: "CHAMPION_KILL", killerId: 1, victimId: 6 }],
+      }],
+    })
+    await new LcuTimelineService(db, () => ({ request }), () => undefined).request(1, PUUID)
+    const timelines = new TimelineRepository(db)
+    const source = timelines.selected(1, PUUID)!
+    const stale = snapshotAt(120, [{ ...owner(), isDead: true, respawnTimer: 12 }, enemy()])
+    stale.updatedAt = 1_700_002_120_000
+    captures.record(1, PUUID, stale)
+    timelines.persistReady({
+      gameId: 1, puuid: PUUID, source: "league_client", sourceMatchId: "1",
+      sourcePayloadSha256: source.sourcePayloadSha256!, mapperVersion: TIMELINE_MAPPER_VERSION,
+      capturedAt: 4567, fetchedAt: 5678,
+      timeline: {
+        ...source.summary,
+        participantLifeIntervals: [{ participantId: 1, diedAtMs: 120_000 }],
+        events: [
+          { ...source.summary.events[0], participantId: 6, targetId: 1 },
+          { eventId: "live-item-observed:1", type: "ITEM_OBSERVED", category: "item", timestamp: 100 },
+        ],
+      },
+    })
+    const onReady = vi.fn()
+    const service = () => new LcuTimelineService(db, () => ({ request }), () => undefined, onReady, captures)
+    if (entry === "sync") await service().queueRecentMatches(PUUID, 0)
+    else service().get(1, PUUID)
+    const repaired = timelines.selected(1, PUUID)!
+    expect(repaired).toMatchObject({
+      sourcePayloadSha256: source.sourcePayloadSha256,
+      capturedAt: 4567, fetchedAt: 5678,
+      summary: { evidenceCoverage: { liveCaptureChecked: true } },
+    })
+    expect(repaired.summary.events).toEqual(source.summary.events)
+    expect(repaired.summary.participantLifeIntervals).toBeUndefined()
+    expect(service().get(1, PUUID).summary).toEqual(repaired.summary)
+    expect(timelines.legacyCaptureSources(PUUID)).toEqual([])
+    expect(onReady).toHaveBeenCalledOnce()
+    expect(request).toHaveBeenCalledOnce()
+    expect(db.prepare("SELECT COUNT(*) FROM live_game_snapshots").pluck().get()).toBe(1)
+    db.close()
+  })
+
+  it("preserves saved deaths without raw snapshots and clears them if the recording contradicts them", () => {
+    const db = database()
+    const captures = new LiveGameCaptureRepository(db as never)
+    const timeline = killTimeline()
+    timeline.participantLifeIntervals = [{ participantId: 1, diedAtMs: 117_000 }]
+    new TimelineRepository(db).persistReady({
+      gameId: 1, puuid: PUUID, source: "match_v5", sourceMatchId: "NA1_1",
+      mapperVersion: TIMELINE_MAPPER_VERSION, timeline, capturedAt: 500,
+    })
+    const service = new LcuTimelineService(db, () => undefined, () => undefined, undefined, captures)
+    expect(service.get(1, PUUID).summary?.participantLifeIntervals).toEqual(timeline.participantLifeIntervals)
+    captures.record(1, PUUID, snapshotAt(120, [owner(), enemy()]))
+    expect(service.get(1, PUUID).summary?.participantLifeIntervals).toBeUndefined()
+    expect(new TimelineRepository(db).selected(1, PUUID)?.summary).toEqual(timeline)
+    db.close()
+  })
+
   it("enriches a repository timeline even when snapshots derive no supplemental events", () => {
     const db = database()
     const captures = new LiveGameCaptureRepository(db as never)
@@ -243,6 +317,18 @@ describe("participant life intervals", () => {
     }])
     expect(service.get(1, PUUID).summary?.participantLifeIntervals)
       .toEqual(requested.summary?.participantLifeIntervals)
+  })
+
+  it("keeps recorded deaths available for minimap playback while the timeline is offline", async () => {
+    const db = database()
+    const captures = new LiveGameCaptureRepository(db)
+    captures.record(1, PUUID, snapshotAt(120, [owner(), enemy({ isDead: true, respawnTimer: 16 })]))
+    const service = new LcuTimelineService(db, () => undefined, () => undefined, undefined, captures)
+    const recordedLifeIntervals = [{ participantId: 6, diedAtMs: 120_000, respawnAtMs: 136_000 }]
+    expect(service.get(1, PUUID)).toMatchObject({ status: "not_requested", recordedLifeIntervals })
+    await expect(service.request(1, PUUID)).resolves.toMatchObject({ status: "pending", recordedLifeIntervals })
+    expect(service.get(1, PUUID).summary).toBeUndefined()
+    db.close()
   })
 
   it("overlays live life intervals onto the selected Match-V5 timeline", () => {

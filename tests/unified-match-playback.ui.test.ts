@@ -226,7 +226,27 @@ describe("unified match timeline playback", () => {
     wrapper.unmount()
   })
 
-  it("removes a dead champion token until durable respawn evidence reaches the route", async () => {
+  it("falls back to the timeline when recorded minimap evidence contradicts the owner's Riot ID", () => {
+    const wrapper = mount(MatchPlaybackMap, {
+      props: {
+        match,
+        participants: [{ ...owner, summonerName: "Owner#EUW" }],
+        frames: [
+          frame(30_000, { x: 1_000, y: 1_000 }),
+          frame(120_000, { x: 7_000, y: 7_000 }),
+        ],
+        events: [],
+        timestamp: 60_000,
+        minimapReview,
+      },
+    })
+    const token = wrapper.get(".champion-token")
+    expect(token.classes()).toContain("estimated")
+    expect(token.classes()).not.toContain("cv-origin")
+    wrapper.unmount()
+  })
+
+  it.each([80_000, undefined])("keeps the token hidden until movement after death (respawn timer %s)", async (respawnAtMs) => {
     const wrapper = mount(MatchPlaybackMap, {
       props: {
         match,
@@ -248,7 +268,7 @@ describe("unified match timeline playback", () => {
         lifeIntervals: [{
           participantId: 1,
           diedAtMs: 20_000,
-          respawnAtMs: 80_000,
+          respawnAtMs,
         }],
         timestamp: 60_000,
       },

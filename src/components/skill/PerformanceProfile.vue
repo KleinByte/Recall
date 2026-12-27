@@ -542,8 +542,8 @@ const selectDimension = (key: string) => {
                     <p>{{ metric.description }}</p>
                     <small>
                       {{ metricRawLabel(metric) }} ·
-                      {{ metric.games }}/{{ metric.eligibleGames }} games measured ·
-                      {{ metric.coverage === null ? 'N/A' : `${Math.round(metric.coverage * 100)}%` }} coverage
+                      {{ metric.games }}/{{ metric.eligibleGames }} games scored ·
+                      {{ metric.coverage === null ? 'Score coverage unavailable' : `${Math.round(metric.coverage * 100)}% score coverage` }}
                     </small>
                     <small>
                       {{ metric.comparison }}<template v-if="metric.referenceMatchCount !== undefined">

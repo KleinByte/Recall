@@ -2041,6 +2041,9 @@ async function refreshLiveSession(
         activeGame !== runtime) return
 
     if (runtime.conflictingIdentity && !fresh.gameId) return
+    // A repeated game ID after a conflicting signal permits another port
+    // probe. Resume image capture only with a fresh, consistent game clock.
+    const awaitingClock = runtime.conflictingIdentity && fresh.gameId === liveSession.gameId
     const next = confirmLiveMetadata(runtime, fresh)
     const effect = runtime.lifecycle.observeSession(phase, next.gameId)
     if (effect.type === "finalize") {
@@ -2066,7 +2069,7 @@ async function refreshLiveSession(
           liveSession.gameId === next.gameId)
       ? mergeInProgressSessionMetadata(liveSession, next)
       : next
-    trackMinimapTelemetry(runtime.minimapTelemetry.update(liveSession))
+    if (!awaitingClock) trackMinimapTelemetry(runtime.minimapTelemetry.update(liveSession))
     persistActiveGame(runtime, true)
     broadcastLive(win)
 
@@ -2088,7 +2091,7 @@ async function refreshLiveSession(
             enemies: enriched.enemies,
             updatedAt: Math.max(liveSession.updatedAt, enriched.updatedAt),
           }
-      trackMinimapTelemetry(runtime.minimapTelemetry.update(liveSession))
+      if (!awaitingClock) trackMinimapTelemetry(runtime.minimapTelemetry.update(liveSession))
       persistActiveGame(runtime)
       broadcastLive(win)
     }).catch(() => undefined)
@@ -2158,6 +2161,16 @@ async function refreshLiveGameData(win: BrowserWindow) {
     try {
       const game = await readLiveGameSnapshot(runtime.gameClient)
       if (stillCurrent()) {
+        // Port 2999 has no match ID. A new process can return a fresh clock
+        // before League emits any gameflow transition, even after reconnect.
+        const previousClock = liveSession.game?.gameTime
+        if (expectedGameId && previousClock !== undefined && game.gameTime + 10 < previousClock) {
+          runtime.conflictingIdentity = true
+          trackMinimapTelemetry(runtime.minimapTelemetry.stop())
+          await applyLifecycleEffect(win, runtime, runtime.lifecycle.observePortUnavailable())
+          if (lcuSession && stillCurrent()) recheckLiveIdentity(win, runtime)
+          return
+        }
         runtime.lifecycle.observePortAvailable()
         if (probingFromDraft) {
           // Port 2999 is stronger evidence than a missing LCU transition. Keep

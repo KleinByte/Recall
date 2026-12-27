@@ -1,4 +1,5 @@
 import { championNameById } from "./format"
+import championCatalog from "../data/champions.json"
 import { mapPositionPercent, type ReviewMapId } from "./map-coordinate"
 import { isUsableMapPosition } from "./timeline-playback"
 import {
@@ -170,7 +171,6 @@ interface PlaybackLifeWindow {
   diedAtMs: number
   respawnAtMs?: number
   renderableRespawnAtMs?: number
-  respawnEvidence?: "explicit" | "route"
   death?: TimelineEvent
 }
 
@@ -181,7 +181,7 @@ const unifiedRouteCache = new WeakMap<
 >()
 
 function normalizeIdentity(value?: string) {
-  return value?.trim().toLocaleLowerCase().replaceAll(" ", "") ?? ""
+  return value?.trim().toLowerCase().replace(/\s+/g, " ") ?? ""
 }
 
 function resolveRiotId(value: string, candidates: ParticipantRow[]) {
@@ -199,8 +199,11 @@ function resolveRiotId(value: string, candidates: ParticipantRow[]) {
 }
 
 function normalizeChampionName(value?: string) {
-  return value?.toLocaleLowerCase().replace(/[^a-z0-9]/g, "") ?? ""
+  return value?.toLowerCase().replace(/[^a-z0-9]/g, "") ?? ""
 }
+
+// Unknown or localized display names alone cannot prove a champion conflict.
+const knownChampionNames = new Set(Object.values(championCatalog).map(normalizeChampionName))
 
 function teamFor(
   telemetryTeam: "ally" | "enemy",
@@ -295,17 +298,6 @@ export function bindMinimapParticipants(
   const unused = new Set(scoreboard.map((participant) => participant.participantId))
   const bindings: MinimapParticipantBinding[] = []
 
-  const bind = (
-    participantKey: string,
-    participant: ParticipantRow | undefined,
-    reason: MinimapParticipantBinding["reason"],
-  ) => {
-    if (!participant || !unused.has(participant.participantId)) return false
-    bindings.push({ participantKey, participantId: participant.participantId, reason })
-    unused.delete(participant.participantId)
-    return true
-  }
-
   // Current captures persist complete participant metadata. Older captures may
   // only have path keys, so recover the team, slot, champion, and Riot ID from
   // the canonical participant-key format instead of discarding their evidence.
@@ -332,37 +324,55 @@ export function bindMinimapParticipants(
 
   for (const participant of metadata) {
     const parsed = participantKeyMetadata(participant.participantKey)
-    const keyIdentity = parsed?.riotId
-    if (participant.team === "ally" && participant.isLocal &&
-        bind(participant.participantKey, owner, "local")) continue
+    const keyIdentity = normalizeIdentity(parsed?.riotId)
+    const wantedChampion = normalizeChampionName(participant.championName || parsed?.championName)
+    const bind = (row: ParticipantRow | undefined, reason: MinimapParticipantBinding["reason"]) => {
+      if (!row || !unused.has(row.participantId)) return
+      // Neither a roster slot nor the local marker can override a known
+      // conflict. A legacy capture can belong to a different game of this owner.
+      const name = normalizeIdentity(row.summonerName)
+      if (keyIdentity.includes("#") && name.includes("#") && name !== keyIdentity) return
+      const champion = normalizeChampionName(championNameById(null, row.championId))
+      if (knownChampionNames.has(wantedChampion) && knownChampionNames.has(champion) &&
+          wantedChampion !== champion) return
+      bindings.push({ participantKey: participant.participantKey, participantId: row.participantId, reason })
+      unused.delete(row.participantId)
+    }
+    if (participant.isLocal) {
+      if (participant.team === "ally") bind(owner, "local")
+      continue
+    }
 
     const expectedTeamId = teamFor(participant.team, ownerTeamId)
+    // Test uniqueness against the entire team. Consuming one binding must
+    // never disambiguate a later untagged name.
     const teamCandidates = scoreboard.filter((candidate) =>
-      unused.has(candidate.participantId) &&
-      (expectedTeamId === undefined || candidate.teamId === expectedTeamId),
+      expectedTeamId === undefined || candidate.teamId === expectedTeamId,
     )
 
     if (keyIdentity) {
       const match = resolveRiotId(keyIdentity, teamCandidates)
-      if (match && bind(participant.participantKey, match, match === owner ? "local" : "riot_id")) continue
+      if (match) {
+        bind(match, match === owner ? "local" : "riot_id")
+        continue
+      }
     }
 
-    const wantedChampion = normalizeChampionName(
-      participant.championName || parsed?.championName,
-    )
     if (wantedChampion) {
       const championMatches = teamCandidates.filter((candidate) =>
         normalizeChampionName(championNameById(null, candidate.championId)) === wantedChampion,
       )
-      if (championMatches.length === 1 &&
-          bind(participant.participantKey, championMatches[0], "team_champion")) continue
+      if (championMatches.length === 1) {
+        bind(championMatches[0], "team_champion")
+        continue
+      }
     }
 
     const slot = parsed?.slot
     if (slot !== undefined && expectedTeamId !== undefined) {
       const orderedTeam = scoreboard.filter((candidate) => candidate.teamId === expectedTeamId)
         .sort((left, right) => left.participantId - right.participantId)
-      bind(participant.participantKey, orderedTeam[slot], "team_slot")
+      bind(orderedTeam[slot], "team_slot")
     }
   }
 
@@ -868,21 +878,11 @@ function participantLifeWindows(input: {
       ? Math.min(death.timestamp, matching.diedAtMs)
       : death.timestamp
     const explicitRespawnAtMs = matching?.respawnAtMs
-    const respawnAtMs = matching
-      ? Number.isFinite(explicitRespawnAtMs) && explicitRespawnAtMs! > diedAtMs
-        ? explicitRespawnAtMs
-        : undefined
-      : credibleRespawnControlAt({
-        route: input.route,
-        death,
-        diedAtMs,
-        earliestTimestamp: diedAtMs + MINIMUM_FALLBACK_DEATH_MS,
-        mapId: input.mapId,
-      })
     return {
       diedAtMs,
-      respawnAtMs,
-      respawnEvidence: matching ? "explicit" : "route",
+      respawnAtMs: Number.isFinite(explicitRespawnAtMs) && explicitRespawnAtMs! > diedAtMs
+        ? explicitRespawnAtMs
+        : undefined,
       death,
     }
   })
@@ -895,7 +895,6 @@ function participantLifeWindows(input: {
         interval.respawnAtMs! > interval.diedAtMs
         ? interval.respawnAtMs
         : undefined,
-      respawnEvidence: "explicit",
     })
   }
   windows.sort((left, right) => left.diedAtMs - right.diedAtMs)
@@ -911,8 +910,17 @@ function renderableRespawnAt(
   window: PlaybackLifeWindow,
   mapId: ReviewMapId,
 ) {
-  if (window.respawnAtMs === undefined) return undefined
-  if (window.respawnEvidence === "route") return window.respawnAtMs
+  // If recording stopped mid-death without a timer, apply the same movement
+  // and minimum-delay requirements as for a kill without a live observation.
+  if (window.respawnAtMs === undefined) {
+    return credibleRespawnControlAt({
+      route,
+      death: window.death,
+      diedAtMs: window.diedAtMs,
+      earliestTimestamp: window.diedAtMs + MINIMUM_FALLBACK_DEATH_MS,
+      mapId,
+    })
+  }
   if (!window.death || !deathPoint(window.death, mapId)) {
     const firstControl = lowerBound(route.timestamps, window.respawnAtMs)
     return route.controls.slice(firstControl)

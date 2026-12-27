@@ -11,6 +11,7 @@ import type {
 import type { ParticipantRow } from "../matches/types.js"
 import { resolvePosition } from "../matches/position.js"
 import { deriveParticipantLifeIntervals } from "../matches/participant-life-intervals.js"
+import { liveParticipantLookup } from "../matches/live-participant.js"
 import {
   decodeStoredJsonBody,
   gzipCanonicalJsonV1,
@@ -18,6 +19,29 @@ import {
 } from "./json-body-codec.js"
 
 const PERIODIC_SNAPSHOT_MS = 15_000
+const CLOCK_SKEW_MS = 60_000
+
+interface CaptureTiming {
+  playedAt: number
+  durationMs: number
+  durationQuality: string | null
+  endedAt: number | null
+  nextGameAt: number | null
+}
+
+// Legacy captures could survive a missed game-end event. Compare the inferred
+// start to the match window, since played_at may include the loading screen.
+// Relative clocks cannot establish a conflict with a wall-clock timestamp.
+function outsideMatch(timing: CaptureTiming | undefined, capturedAt: number, elapsedMs: number) {
+  if (!timing || timing.playedAt < 1e12 || capturedAt < 1e12) return false
+  const { playedAt, durationMs, endedAt, nextGameAt } = timing
+  if (capturedAt < playedAt - CLOCK_SKEW_MS ||
+      (nextGameAt && capturedAt > nextGameAt + CLOCK_SKEW_MS)) return true
+  if (durationMs <= 0 || timing.durationQuality === "inconsistent" || timing.durationQuality === "invalid") return false
+  const latest = Math.max(playedAt + durationMs, endedAt ?? 0)
+  return capturedAt - elapsedMs > latest + CLOCK_SKEW_MS ||
+    elapsedMs > durationMs + CLOCK_SKEW_MS
+}
 
 export interface LiveCaptureParticipant {
   participantId: number
@@ -101,11 +125,53 @@ function eventId(prefix: string, values: Array<string | number>) {
   return `${prefix}:${values.join(":")}`
 }
 
+/** Join at most one live event to each post-game kill. A timestamp alone
+ * cannot disambiguate simultaneous deaths or overrule an identified player. */
+function joinLiveKills(recorded: CompactTimelineEvent[], live: CompactTimelineEvent[]) {
+  const available = recorded.filter((entry) => entry.type === "CHAMPION_KILL")
+  const joined = new Map<CompactTimelineEvent, CompactTimelineEvent>()
+  const priority = (entry: CompactTimelineEvent) =>
+    (entry.targetId ? 2 : 0) + (entry.participantId ? 1 : 0)
+  for (const event of live.sort((a, b) => priority(b) - priority(a))) {
+    const candidates = available.filter((entry) =>
+      !joined.has(entry) && Math.abs(entry.timestamp - event.timestamp) <= 2_000 &&
+      (!event.targetId || !entry.targetId || event.targetId === entry.targetId) &&
+      (!event.participantId || !entry.participantId || event.participantId === entry.participantId),
+    )
+    const sameVictim = event.targetId
+      ? candidates.filter((entry) => entry.targetId === event.targetId)
+      : []
+    const matches = sameVictim.length ? sameVictim : candidates
+    if (matches.length !== 1) continue
+    const [entry] = matches
+    joined.set(entry, {
+      ...entry,
+      participantId: entry.participantId ?? event.participantId,
+      assistingParticipantIds: entry.assistingParticipantIds ?? event.assistingParticipantIds,
+      teamId: entry.teamId ?? event.teamId,
+      targetId: entry.targetId ?? event.targetId,
+      actorName: entry.actorName ?? event.actorName,
+      targetName: entry.targetName ?? event.targetName,
+    })
+  }
+  return joined
+}
+
 export class LiveGameCaptureRepository {
   private readonly state = new Map<string, CaptureState>()
   private readonly seenEventIds = new Map<string, Set<number>>()
 
   constructor(private readonly db: Database) {}
+
+  private timing(gameId: number, puuid: string): CaptureTiming | undefined {
+    return this.db.prepare(`
+      SELECT m.played_at AS playedAt, m.duration_secs * 1000 AS durationMs, m.duration_quality AS durationQuality,
+             m.game_end_timestamp AS endedAt,
+             (SELECT MIN(n.played_at) FROM matches n
+              WHERE n.puuid = m.puuid AND n.played_at > m.played_at) AS nextGameAt
+      FROM matches m WHERE m.game_id = ? AND m.puuid = ?
+    `).get(gameId, puuid) as CaptureTiming | undefined
+  }
 
   record(gameId: number, puuid: string, snapshot: LiveGameSnapshot) {
     if (!snapshot.available || !Number.isFinite(snapshot.gameTime)) {
@@ -183,23 +249,58 @@ export class LiveGameCaptureRepository {
   }
 
   listSnapshots(gameId: number, puuid: string): StoredLiveGameSnapshot[] {
-    return (this.db.prepare(
-      `SELECT reason, ${SNAPSHOT_BODY_SELECT}
+    return this.captureSnapshots(gameId, puuid).snapshots
+  }
+
+  /** Scoreboard repair usually needs only the final frame. Decode on demand,
+   * and keep older frames available if the last response was incomplete. */
+  private *recentSnapshots(gameId: number, puuid: string) {
+    const timing = this.timing(gameId, puuid)
+    const rows = this.db.prepare(`
+      SELECT captured_at AS capturedAt, game_time_ms AS gameTimeMs, ${SNAPSHOT_BODY_SELECT}
+      FROM live_game_snapshots WHERE game_id = ? AND puuid = ? ORDER BY game_time_ms DESC
+    `).iterate(gameId, puuid) as Iterable<StoredJsonBodyRow & { capturedAt: number; gameTimeMs: number }>
+    for (const row of rows) {
+      if (!outsideMatch(timing, row.capturedAt, row.gameTimeMs)) yield parseSnapshot(row)
+    }
+  }
+
+  /** Probe old recordings without decoding full snapshots on every startup. */
+  hasClockConflict(gameId: number, puuid: string) {
+    const timing = this.timing(gameId, puuid)
+    if (!timing) return false
+    const rows = this.db.prepare(`
+      SELECT captured_at AS capturedAt, game_time_ms AS elapsed FROM live_game_snapshots
+      WHERE game_id = ? AND puuid = ?
+    `).all(gameId, puuid) as { capturedAt: number; elapsed: number }[]
+    return rows.some((row) => outsideMatch(timing, row.capturedAt, row.elapsed))
+  }
+
+  /** Keep the raw recording intact even if a previous game ID outlived its match. */
+  captureSnapshots(gameId: number, puuid: string, timing = this.timing(gameId, puuid)) {
+    const rows = this.db.prepare(
+      `SELECT reason, captured_at AS capturedAt, game_time_ms AS gameTimeMs, ${SNAPSHOT_BODY_SELECT}
        FROM live_game_snapshots
        WHERE game_id = ? AND puuid = ?
        ORDER BY game_time_ms`,
     ).all(gameId, puuid) as Array<StoredJsonBodyRow & {
       reason: StoredLiveGameSnapshot["reason"]
-    }>).map((row) => ({ ...parseSnapshot(row), reason: row.reason }))
+      capturedAt: number
+      gameTimeMs: number
+    }>
+    const snapshots = rows.filter((row) => !outsideMatch(timing, row.capturedAt, row.gameTimeMs))
+      .map((row) => ({ ...parseSnapshot(row), reason: row.reason }))
+    return { snapshots, excluded: rows.length - snapshots.length }
   }
 
-  listEvents(gameId: number, puuid: string): LiveGameEvent[] {
+  listEvents(gameId: number, puuid: string, timing = this.timing(gameId, puuid)): LiveGameEvent[] {
     return (this.db.prepare(
-      `SELECT event_json AS eventJson
+      `SELECT event_json AS eventJson, captured_at AS capturedAt, event_time_ms AS eventTimeMs
        FROM live_game_events
        WHERE game_id = ? AND puuid = ?
        ORDER BY event_time_ms, event_id`,
-    ).all(gameId, puuid) as { eventJson: string }[])
+    ).all(gameId, puuid) as { eventJson: string; capturedAt: number; eventTimeMs: number }[])
+      .filter((row) => !outsideMatch(timing, row.capturedAt, row.eventTimeMs))
       .map((row) => JSON.parse(row.eventJson) as LiveGameEvent)
   }
 
@@ -214,8 +315,7 @@ export class LiveGameCaptureRepository {
   stampPositions(gameId: number | undefined, puuid: string, rows: ParticipantRow[]) {
     if (!gameId || rows.length === 0) return 0
 
-    const snapshots = this.listSnapshots(gameId, puuid)
-    const snapshot = [...snapshots].reverse().find((entry) =>
+    const snapshot = this.recentSnapshots(gameId, puuid).find((entry) =>
       [...entry.allies, ...entry.enemies].some((player) =>
         resolvePosition(undefined, player.position) !== undefined,
       ),
@@ -224,19 +324,18 @@ export class LiveGameCaptureRepository {
 
     const players = [...snapshot.allies, ...snapshot.enemies]
     const localPosition = players.find((player) => player.isLocal)?.position
-    const positionsByName = new Map(
-      players.flatMap((player) => {
-        const name = identity(player.riotId)
-        const position = resolvePosition(undefined, player.position)
-        return name && position ? [[name, position] as const] : []
-      }),
-    )
+    const byName = liveParticipantLookup(rows)
+    const positions = new Map(players.flatMap((player) => {
+      const row = byName(player.riotId)
+      const position = resolvePosition(undefined, player.position)
+      return !player.isLocal && row && position ? [[row, position] as const] : []
+    }))
 
     let stamped = 0
     for (const row of rows) {
       const position = row.isPlayer === 1
         ? resolvePosition(undefined, localPosition)
-        : positionsByName.get(identity(row.summonerName) ?? "")
+        : positions.get(row)
       if (!position) continue
       row.role = position
       stamped += 1
@@ -259,15 +358,18 @@ export class LiveGameCaptureRepository {
   ) {
     if (!gameId || rows.length === 0) return 0
 
-    const runePages = [...this.listSnapshots(gameId, puuid)]
-      .reverse()
-      .map((snapshot) => snapshot.activePlayer?.runes)
-      .filter((runes): runes is NonNullable<typeof runes> => Boolean(runes &&
-        (runes.generalRuneIds.length > 0 || runes.statRuneIds.length > 0)))
-    const runePage = runePages.find((runes) => runes.statRuneIds.length > 0) ??
-      runePages[0]
     const owner = rows.find((row) => row.isPlayer === 1)
-    if (!runePage || !owner) return 0
+    if (!owner) return 0
+    let runePage: NonNullable<LiveGameSnapshot["activePlayer"]>["runes"]
+    for (const snapshot of this.recentSnapshots(gameId, puuid)) {
+      const page = snapshot.activePlayer?.runes
+      if (page?.statRuneIds.length) {
+        runePage = page
+        break
+      }
+      if (page?.generalRuneIds.length) runePage ??= page
+    }
+    if (!runePage) return 0
 
     let changed = false
     if (owner.perkPrimaryStyle <= 0 && runePage.primaryStyleId) {
@@ -305,9 +407,11 @@ export class LiveGameCaptureRepository {
   /** Repairs lobbies captured before live positions were promoted post-game. */
   repairStoredPositions(puuid: string) {
     const games = this.db.prepare(
-      `SELECT DISTINCT game_id AS gameId
-       FROM live_game_snapshots
-       WHERE puuid = ?`,
+      `SELECT DISTINCT p.game_id AS gameId
+       FROM match_participants p LEFT JOIN matches m USING (game_id, puuid)
+       WHERE p.puuid = ? AND COALESCE(m.map_id, 0) NOT IN (12, 30)
+         AND EXISTS (SELECT 1 FROM live_game_snapshots s
+                     WHERE s.puuid = p.puuid AND s.game_id = p.game_id)`,
     ).all(puuid) as { gameId: number }[]
     const read = this.db.prepare(
       `SELECT participant_id AS participantId,
@@ -341,18 +445,18 @@ export class LiveGameCaptureRepository {
   /** Repairs a lobby that was stored before its captured in-game rune page. */
   repairStoredRunes(puuid: string) {
     const games = this.db.prepare(
-      `SELECT DISTINCT snapshot.game_id AS gameId
-       FROM live_game_snapshots snapshot
-       JOIN match_participants participant
-         ON participant.game_id = snapshot.game_id
-        AND participant.puuid = snapshot.puuid
-        AND participant.is_player = 1
-       WHERE snapshot.puuid = ?
-         AND snapshot.has_active_player_stat_runes = 1
+      `SELECT DISTINCT participant.game_id AS gameId
+       FROM match_participants participant
+       WHERE participant.puuid = ? AND participant.is_player = 1
          AND (
            participant.rune_selections_json NOT LIKE '%"slot":6%'
            OR participant.rune_selections_json NOT LIKE '%"slot":7%'
            OR participant.rune_selections_json NOT LIKE '%"slot":8%'
+         )
+         AND EXISTS (
+           SELECT 1 FROM live_game_snapshots snapshot
+           WHERE snapshot.puuid = participant.puuid AND snapshot.game_id = participant.game_id
+             AND snapshot.has_active_player_stat_runes = 1
          )`,
     ).all(puuid) as { gameId: number }[]
     const read = this.db.prepare(
@@ -425,11 +529,12 @@ export class LiveGameCaptureRepository {
     timeline: CompactTimeline,
     participants: LiveCaptureParticipant[],
   ): CompactTimeline {
-    const snapshots = this.listSnapshots(gameId, puuid)
+    const timing = this.timing(gameId, puuid)
+    const { snapshots, excluded } = this.captureSnapshots(gameId, puuid, timing)
     const derived = deriveLiveTimelineEvents(
       snapshots,
       participants,
-      this.listEvents(gameId, puuid),
+      this.listEvents(gameId, puuid, timing),
     )
     const participantLifeIntervals = deriveParticipantLifeIntervals(
       snapshots,
@@ -439,57 +544,26 @@ export class LiveGameCaptureRepository {
     const lifeIntervalPatch = participantLifeIntervals.length > 0
       ? { participantLifeIntervals }
       : {}
-    if (derived.length === 0) return participantLifeIntervals.length > 0
-      ? { ...timeline, ...lifeIntervalPatch }
-      : timeline
+    if (!derived.length && !snapshots.length && !excluded) return timeline
 
-    const enrichedDerived = derived.map((event) => {
-      if (event.type !== "CHAMPION_KILL") return event
-      const candidates = timeline.events.filter((candidate) =>
-        candidate.type === "CHAMPION_KILL" &&
-        Math.abs(candidate.timestamp - event.timestamp) <= 2_000,
-      )
-      const recorded = event.targetId
-        ? candidates.find((candidate) => candidate.targetId === event.targetId)
-        : candidates.length === 1 ? candidates[0] : undefined
-      if (!recorded) return event
-
-      // Live Client Data gives us reliable Riot IDs, while the post-game LCU
-      // event contains the exact map coordinate and combat payload. Combining
-      // them keeps the richer kill instead of silently dropping its position.
-      return {
-        ...recorded,
-        participantId: event.participantId ?? recorded.participantId,
-        assistingParticipantIds: event.assistingParticipantIds?.length
-          ? event.assistingParticipantIds
-          : recorded.assistingParticipantIds,
-        teamId: event.teamId ?? recorded.teamId,
-        targetId: event.targetId ?? recorded.targetId,
-        actorName: event.actorName ?? recorded.actorName,
-        targetName: event.targetName ?? recorded.targetName,
-        position: event.position ?? recorded.position,
-      }
-    })
-    const liveLevels = new Set(enrichedDerived.flatMap((event) =>
+    const liveLevels = new Set(derived.flatMap((event) =>
       event.type === "LEVEL_UP" && event.participantId && event.level
         ? [`${event.participantId}:${event.level}`]
         : [],
     ))
-    const liveKills = enrichedDerived.filter((event) => event.type === "CHAMPION_KILL")
-    const incompleteSupplementalKillEvents = liveKills.filter((event) =>
-      event.eventId.startsWith("live-kill:")).length
+    const liveKills = derived.filter((event) => event.type === "CHAMPION_KILL")
+    const joined = joinLiveKills(timeline.events, liveKills)
+    const incompleteSupplementalKillEvents = liveKills.length - joined.size
     const retained = timeline.events.filter((event) =>
-      !(event.type === "CHAMPION_KILL" && liveKills.some((live) =>
-        live.targetId === event.targetId && Math.abs(live.timestamp - event.timestamp) <= 2_000,
-      )) && !(
+      !(
         event.approximate &&
         event.type === "LEVEL_UP" &&
         event.participantId &&
         event.level &&
         liveLevels.has(`${event.participantId}:${event.level}`)
       ),
-    )
-    const added = enrichedDerived.filter((event) => {
+    ).map((event) => joined.get(event) ?? event)
+    const added = derived.filter((event) => {
       if (event.category === "level") {
         return !retained.some((existing) =>
           existing.type === "LEVEL_UP" &&
@@ -497,16 +571,8 @@ export class LiveGameCaptureRepository {
           existing.level === event.level,
         )
       }
-      if (event.category === "kill") {
-        // Live Client kill rows do not carry map coordinates and can retain
-        // unresolved names. They are useful only when they enrich a matching
-        // post-game event above; an unmatched supplement must remain in the
-        // raw live capture instead of masquerading as a complete timeline
-        // kill and invalidating spatial fight evidence.
-        if (event.eventId.startsWith("live-kill:")) return false
-        return !retained.some((existing) => existing.type === "CHAMPION_KILL" &&
-          existing.targetId === event.targetId && Math.abs(existing.timestamp - event.timestamp) <= 2_000)
-      }
+      // Unmatched kills stay in raw capture. They have no map coordinates.
+      if (event.category === "kill") return false
       return !retained.some((existing) =>
         existing.category === "item" &&
         existing.participantId === event.participantId &&
@@ -523,6 +589,7 @@ export class LiveGameCaptureRepository {
       ),
       evidenceCoverage: {
         ...timeline.evidenceCoverage,
+        liveCaptureChecked: true,
         incompleteSupplementalKillEvents:
           (timeline.evidenceCoverage?.incompleteSupplementalKillEvents ?? 0) +
           incompleteSupplementalKillEvents,
@@ -551,19 +618,16 @@ export function deriveLiveTimelineEvents(
   liveEvents: LiveGameEvent[] = [],
 ): CompactTimelineEvent[] {
   const owner = participants.find((participant) => participant.isPlayer === 1)
-  const byName = new Map(participants.flatMap((participant) => {
-    const name = identity(participant.summonerName)
-    return name ? [name, name.split("#")[0]].map((alias) => [alias, participant] as const) : []
-  }))
+  const byName = liveParticipantLookup(participants)
   const previous = new Map<number, LiveGamePlayer>()
   const events: CompactTimelineEvent[] = []
 
   for (const event of liveEvents) {
     if (event.name !== "ChampionKill" || !event.victimName) continue
-    const killer = byName.get(identity(event.killerName) ?? "")
-    const victim = byName.get(identity(event.victimName) ?? "")
+    const killer = byName(event.killerName)
+    const victim = byName(event.victimName)
     const assists = event.assisters.flatMap((name) => {
-      const participant = byName.get(identity(name) ?? "")
+      const participant = byName(name)
       return participant ? [participant.participantId] : []
     })
     events.push({
@@ -585,7 +649,7 @@ export function deriveLiveTimelineEvents(
     for (const player of [...snapshot.allies, ...snapshot.enemies]) {
       const participant = player.isLocal
         ? owner
-        : byName.get(identity(player.riotId) ?? "")
+        : byName(player.riotId)
       if (!participant) continue
       const prior = previous.get(participant.participantId)
       const currentItems = itemCounts(player)

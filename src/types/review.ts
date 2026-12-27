@@ -288,6 +288,7 @@ export type TimelineStatus =
 export interface TimelineState {
   status: TimelineStatus
   summary?: TimelineSummary
+  recordedLifeIntervals?: ParticipantLifeInterval[]
   error?: string
   fetchedAt?: number
 }

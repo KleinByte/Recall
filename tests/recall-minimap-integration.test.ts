@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
+import type { ChampionTemplateDescriptor } from "../src/shared/minimap/contracts.js"
+import type { MinimapTelemetryContext } from "../electron/main/minimap/minimap-telemetry-coordinator.js"
 
 vi.mock("electron", () => ({
   BrowserWindow: class {},
@@ -108,6 +110,55 @@ describe("RecallMinimapIntegration session policy", () => {
       expect(load).toHaveBeenCalledWith([
         expect.objectContaining({ championName: "Zac", team: "ally", isLocal: true }),
         expect.objectContaining({ championName: "Ahri", team: "enemy", isLocal: false }),
+      ])
+    } finally {
+      await integration.stop()
+    }
+  })
+
+  it("uses matching template and death keys for teammates with duplicate untagged names", async () => {
+    const { database } = databaseStub()
+    const load = vi.fn(async (roster: ChampionTemplateDescriptor[]) =>
+      roster.map((entry) => ({ ...entry, width: 1, height: 1, rgba: new Uint8Array(4) })),
+    )
+    const integration = new RecallMinimapIntegration({
+      gameClient: { request: vi.fn() },
+      database,
+      puuid: "owner",
+      getEnabled: () => true,
+      getDataDragonVersion: () => undefined,
+      captureBackend: unavailableCaptureBackend(),
+      templateProvider: { load },
+    })
+    const { coordinator } = integration as unknown as {
+      coordinator: { context: MinimapTelemetryContext }
+    }
+    const allies = [
+      { championName: "Zac", isDead: true, isLocal: true, riotId: "Shared" },
+      { championName: "Ahri", isDead: false, isLocal: false, riotId: " shared " },
+      { championName: "Lux", isDead: false, isLocal: false, riotId: "Shared#NA1" },
+    ]
+    const enemies = [
+      { championName: "Jax", isDead: true, isLocal: false, riotId: "Shared" },
+      { championName: "Annie", isDead: true, isLocal: false },
+    ]
+    try {
+      await integration.update({ ...normalSession, game: { allies, enemies } })
+      expect(load.mock.calls[0][0].map((entry) => entry.participantKey)).toEqual([
+        "ally:slot:0:zac", "ally:slot:1:ahri", "ally:riot:shared#na1",
+        "enemy:riot:shared", "enemy:slot:1:annie",
+      ])
+      expect(integration.getHealth()).toMatchObject({ templateCount: 5, localTemplateAvailable: true })
+      expect(coordinator.context.localParticipantKey).toBe("ally:slot:0:zac")
+      expect(coordinator.context.deadParticipantKeys).toEqual([
+        "ally:slot:0:zac", "enemy:riot:shared", "enemy:slot:1:annie",
+      ])
+
+      const swapped = allies.map((player) => ({ ...player, isDead: !player.isDead }))
+      await integration.update({ ...normalSession, game: { allies: swapped, enemies } })
+      expect(load).toHaveBeenCalledOnce()
+      expect(coordinator.context.deadParticipantKeys).toEqual([
+        "ally:slot:1:ahri", "ally:riot:shared#na1", "enemy:riot:shared", "enemy:slot:1:annie",
       ])
     } finally {
       await integration.stop()

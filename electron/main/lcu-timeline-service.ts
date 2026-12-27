@@ -118,17 +118,38 @@ export class LcuTimelineService {
       if (repaired) state.summary = repaired
     }
     if (state.status === "loading" && !this.requests.has(`${gameId}:${puuid}`)) {
-      return { status: "error", error: "Timeline loading was interrupted. Try loading it again." }
+      state.status = "error"
+      state.error = "Timeline loading was interrupted. Try loading it again."
     }
     return this.withParticipantLifeIntervals(gameId, puuid, state)
   }
 
-  private repairStoredTimeline(timelines: TimelineRepository, gameId: number, puuid: string) {
+  private repairStoredTimeline(
+    timelines: TimelineRepository,
+    gameId: number,
+    puuid: string,
+    legacyCapture?: ReturnType<TimelineRepository["legacyCaptureSources"]>[number],
+  ) {
     const checked = this.reviewedGames.get(puuid) ?? new Set<number>()
     if (checked.has(gameId)) return
+    let repaired: CompactTimeline | undefined
+    if (this.liveCaptures) {
+      const capture = legacyCapture ?? timelines.legacyCaptureSources(puuid, gameId)[0]
+      if (capture && (capture.unresolved || this.liveCaptures.hasClockConflict(gameId, puuid))) {
+        const remapped = this.remapRetained(gameId, puuid, new MatchSourceRepository(this.db), [capture])
+        if (remapped) {
+          repaired = remapped.summary
+          timelines.persistReady({
+            gameId, puuid, source: capture.source, sourceMatchId: capture.sourceMatchId,
+            mapperVersion: TIMELINE_MAPPER_VERSION, timeline: repaired,
+            sourcePayloadSha256: capture.sha256, capturedAt: capture.capturedAt, fetchedAt: capture.fetchedAt,
+          })
+        }
+      }
+    }
+    repaired ??= timelines.repairRoster(gameId, puuid)
     checked.add(gameId)
     this.reviewedGames.set(puuid, checked)
-    const repaired = timelines.repairRoster(gameId, puuid)
     if (repaired) {
       void Promise.resolve(this.onReady?.(gameId, puuid, repaired)).catch((error) => {
         console.warn(`Timeline labels could not be reevaluated: ${(error as Error).message}`)
@@ -143,21 +164,37 @@ export class LcuTimelineService {
     puuid: string,
     state: TimelineState,
   ): TimelineState {
-    if (state.status !== "ready" || !state.summary || !this.liveCaptures) return state
+    if (!this.liveCaptures) return state
+    const { snapshots, excluded } = this.liveCaptures.captureSnapshots(gameId, puuid)
+    if (!snapshots.length && !excluded) return state
     const participants = this.db.prepare(
       `SELECT participant_id AS participantId, team_id AS teamId,
               is_player AS isPlayer, summoner_name AS summonerName
        FROM match_participants WHERE game_id = ? AND puuid = ?`,
     ).all(gameId, puuid) as LiveCaptureParticipant[]
     const participantLifeIntervals = deriveParticipantLifeIntervals(
-      this.liveCaptures.listSnapshots(gameId, puuid),
+      snapshots,
       participants,
-      state.summary.events,
+      state.summary?.events,
     )
-    if (participantLifeIntervals.length === 0) return state
+    if (!state.summary) return participantLifeIntervals.length
+      ? { ...state, recordedLifeIntervals: participantLifeIntervals }
+      : state
+    // A dead interval inferred from an ambiguous name or a different match
+    // must not survive just because the corrected recording has no deaths.
+    if (!participantLifeIntervals.length && !state.summary.participantLifeIntervals?.length &&
+        (!excluded || state.summary.evidenceCoverage?.liveCaptureChecked)) return state
     return {
       ...state,
-      summary: { ...state.summary, participantLifeIntervals },
+      summary: {
+        ...state.summary,
+        participantLifeIntervals: participantLifeIntervals.length ? participantLifeIntervals : undefined,
+        // Without a retained source, never display old supplemental items or
+        // levels after finding evidence that the live clock crossed games.
+        events: excluded && !state.summary.evidenceCoverage?.liveCaptureChecked
+          ? state.summary.events.filter((event) => !event.eventId.startsWith("live-"))
+          : state.summary.events,
+      },
     }
   }
 
@@ -304,6 +341,13 @@ export class LcuTimelineService {
         // history window on network requests for the newest uncached games.
         const timelines = new TimelineRepository(this.db)
         if (!this.reviewedAccounts.has(puuid)) {
+          if (this.liveCaptures) {
+            for (const capture of timelines.legacyCaptureSources(puuid)) {
+              if (!this.client()) return
+              this.repairStoredTimeline(timelines, capture.gameId, puuid, capture)
+              await new Promise<void>((resolve) => setImmediate(resolve))
+            }
+          }
           const candidates = timelines.legacyRosterCandidates(puuid)
           for (const [index, gameId] of candidates.entries()) {
             if (index && index % 20 === 0) await new Promise<void>((resolve) => setImmediate(resolve))

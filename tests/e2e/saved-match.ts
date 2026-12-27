@@ -9,6 +9,7 @@ import { ReviewRepository } from "../../electron/main/database/review-repo.js"
 import { LcuTimelineService } from "../../electron/main/lcu-timeline-service.js"
 import { mapParticipants } from "../../electron/main/matches/map-participants.js"
 import { ActiveGameRepository } from "../../electron/main/database/active-game-repo.js"
+import { LiveGameCaptureRepository } from "../../electron/main/database/live-game-capture-repo.js"
 import { buildMatchRow } from "../fixtures/matches.js"
 
 const Database = createRequire(import.meta.url)("better-sqlite3-node") as typeof import("better-sqlite3")
@@ -93,6 +94,19 @@ export async function savePlaybackFixture(directory: string, source: "league" | 
     await writeFile(path.join(directory, "config.json"), JSON.stringify({ "last-puuid": puuid }))
     if (source === "minimap") {
       // Simulate a crash after raw chunks landed, before the route was built.
+      const captures = new LiveGameCaptureRepository(db)
+      for (const gameTime of [121, 123, 127]) {
+        captures.record(gameId, puuid, {
+          available: true, gameTime, updatedAt: Date.now() - 2_000_000 + gameTime * 1_000,
+          allies: [], events: [],
+          enemies: [{
+            championName: "Aatrox", riotId: "Player 6#TEST", team: "CHAOS", level: 2,
+            isDead: gameTime === 123, respawnTimer: gameTime === 123 ? 4 : 0, isLocal: false,
+            scores: { kills: 0, deaths: 1, assists: 0, creepScore: 0, wardScore: 0 },
+            items: [], summonerSpells: [],
+          }],
+        })
+      }
       const telemetry = new MinimapTelemetryRepository(db)
       telemetry.startCaptureSession({ gameId, puuid, captureBackend: "electron_desktop_capture", detectorVersion: 4 })
       saveMinimapPaths(telemetry, gameId, puuid)

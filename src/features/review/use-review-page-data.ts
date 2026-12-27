@@ -304,14 +304,15 @@ export function useReviewPageData(options: ReviewPageDataOptions) {
     const current = review.value
     if (!current || current.timeline.status === "loading") return
     const sequence = ++timelineSequence
-    current.timeline = { status: "loading" }
+    const recordedLifeIntervals = current.timeline.recordedLifeIntervals
+    current.timeline = { status: "loading", recordedLifeIntervals }
     try {
       const timeline = await api.requestTimeline(current.match.gameId, retry)
       if (review.value === current && (sequence === timelineSequence ||
           current.timeline.status === "loading")) current.timeline = timeline
     } catch (caught) {
       if (review.value === current && current.timeline.status === "loading") {
-        current.timeline = { status: "error", error: (caught as Error).message }
+        current.timeline = { status: "error", recordedLifeIntervals, error: (caught as Error).message }
       }
     }
   }
@@ -327,7 +328,7 @@ export function useReviewPageData(options: ReviewPageDataOptions) {
       if (current.timeline.status !== "ready" || timeline.status === "ready") current.timeline = timeline
     } catch (caught) {
       if (review.value === current && sequence === timelineSequence && current.timeline.status !== "ready") {
-        current.timeline = { status: "error", error: (caught as Error).message }
+        current.timeline = { ...current.timeline, status: "error", error: (caught as Error).message }
       }
     }
   }

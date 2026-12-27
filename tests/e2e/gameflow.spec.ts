@@ -72,9 +72,20 @@ test("a restarted game waits for identity, survives a missed end event and quits
         const second = { id: 183, t: 33_000 }
         await expect.poll(snapshots).toEqual([first, second])
         await send({ time: 108, level: 4, phase: "EndOfGame", eventId: 182 })
-        await expect.poll(snapshots).toEqual([first, second, { id: 183, t: 108_000 }])
+        const third = { id: 183, t: 108_000 }
+        await expect.poll(snapshots).toEqual([first, second, third])
         expect(new ActiveGameRepository(db).get("test-player")?.lifecycle)
           .toMatchObject({ gameId: 183, stage: "tracking" })
+
+        // No WebSocket event at all. The game clock has reset while the
+        // session endpoint is still serving the previous game's ID.
+        const beforeReset = await send({ time: 4, level: 1 })
+        await expect.poll(async () => (await send()).reads).toBeGreaterThan(beforeReset.reads + 1)
+        expect(snapshots()).toEqual([first, second, third])
+        await send({ gameId: 184 })
+        await expect.poll(snapshots).toEqual([first, second, third, { id: 184, t: 4_000 }])
+        expect(new ActiveGameRepository(db).get("test-player")?.lifecycle)
+          .toMatchObject({ gameId: 184, stage: "tracking" })
         expect(errors).toEqual([])
       } finally {
         db.close()

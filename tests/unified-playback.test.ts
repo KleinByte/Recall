@@ -147,6 +147,44 @@ describe("unified timeline and minimap playback", () => {
     ])
   })
 
+  it("does not override a conflicting full Riot ID with a local or champion match", () => {
+    const recorded = {
+      ...review,
+      participants: [
+        { ...review.participants![0], participantKey: "ally:riot:local#euw" },
+        { ...review.participants![2], participantKey: "enemy:riot:shadow#euw" },
+      ],
+    }
+    expect(bindMinimapParticipants(recorded, scoreboard)).toEqual([])
+    const legacy = scoreboard.map((row) => ({ ...row, summonerName: row.summonerName?.split("#")[0] }))
+    expect(bindMinimapParticipants(recorded, legacy).map((binding) => binding.participantId))
+      .toEqual([1, 6])
+  })
+
+  it("rejects a known wrong champion even when a retained game has the same owner", () => {
+    const recorded = {
+      ...review,
+      participants: [
+        { ...review.participants![0], championName: "Zac" },
+        { ...review.participants![2], championName: "Annie" },
+        { ...review.participants![1], participantKey: "ally:slot:1:ashe", championName: "Ashe" },
+      ],
+    }
+    expect(bindMinimapParticipants(recorded, scoreboard)).toEqual([])
+  })
+
+  it("does not turn an ambiguous base name into a unique match by consuming a different path", () => {
+    const roster = [scoreboard[0], { ...scoreboard[1], summonerName: "Local#EUW" }]
+    const recorded = {
+      ...review,
+      participants: [
+        review.participants![0],
+        { ...review.participants![1], participantKey: "ally:riot:local", championName: "" },
+      ],
+    }
+    expect(bindMinimapParticipants(recorded, roster)).toEqual([bindings[0]])
+  })
+
   it("keeps coherent early sightings when Riot's opening frame lacks positions", () => {
     const result = unifiedPlaybackPositionAt({
       frames: [frame(0), frame(60_000, { x: 2_964, y: 2_976 }), frame(120_000, { x: 7_410, y: 7_440 })],
@@ -762,6 +800,31 @@ describe("unified timeline and minimap playback", () => {
     expect(unifiedPlaybackPositionAt({ ...input, timestamp: 55_000 })).toBeUndefined()
     expect(unifiedPlaybackPositionAt({ ...input, timestamp: 60_000 }))
       .toMatchObject({ source: "riot_snapshot", fromTimestamp: 60_000 })
+  })
+
+  it.each([true, false])("recovers from a missing respawn timer with credible route evidence (kill %s)", (kill) => {
+    const input = {
+      frames: [
+        frame(0, { x: 1_482, y: 1_488 }),
+        frame(25_000, { x: 519, y: 521 }),
+        frame(30_000, { x: 7_410, y: 7_440 }),
+        frame(60_000, { x: 1_482, y: 1_488 }),
+        frame(90_000, { x: 4_446, y: 4_464 }),
+      ],
+      events: kill ? [{
+        eventId: "kill", timestamp: 20_000, type: "CHAMPION_KILL",
+        category: "kill" as const, targetId: 1, position: { x: 7_410, y: 7_440 },
+      }] : [],
+      lifeIntervals: [{ participantId: 1, diedAtMs: 20_000 }],
+      bindings, participantId: 1, mapId: 11 as const,
+    }
+    expect(unifiedPlaybackPositionAt({ ...input, timestamp: 25_000 })).toBeUndefined()
+    expect(unifiedPlaybackPositionAt({ ...input, timestamp: 59_999 })).toBeUndefined()
+    expect(unifiedPlaybackPositionAt({ ...input, timestamp: 60_000 }))
+      .toMatchObject({ source: "riot_snapshot", fromTimestamp: 60_000 })
+    expect(unifiedPlaybackTrailSegments({ ...input, timestamp: 65_000 })[0]?.fromTimestamp).toBe(60_000)
+    expect(unifiedPlaybackPositionAt({ ...input, frames: input.frames.slice(0, 3), timestamp: 30_000 }))
+      .toBeUndefined()
   })
 
   it("keeps consecutive death windows independent", () => {

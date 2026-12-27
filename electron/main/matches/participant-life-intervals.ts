@@ -6,6 +6,7 @@ import type {
   CompactParticipantLifeInterval,
   CompactTimelineEvent,
 } from "../riot/timeline-mapper.js"
+import { liveParticipantLookup } from "./live-participant.js"
 
 export interface LifeIntervalParticipant {
   participantId: number
@@ -31,47 +32,10 @@ interface OpenLifeInterval extends CompactParticipantLifeInterval {
 
 const EVENT_CLOCK_TOLERANCE_MS = 2_000
 
-function identity(value?: string) {
-  const normalized = value?.trim().toLocaleLowerCase()
-  return normalized || undefined
-}
-
-function baseIdentity(value: string) {
-  return value.split("#", 1)[0]
-}
-
-function uniqueIdentityMap(
-  participants: readonly LifeIntervalParticipant[],
-  key: (participant: LifeIntervalParticipant) => string | undefined,
-) {
-  const candidates = new Map<string, LifeIntervalParticipant[]>()
-  for (const participant of participants) {
-    const value = key(participant)
-    if (!value) continue
-    const bucket = candidates.get(value) ?? []
-    bucket.push(participant)
-    candidates.set(value, bucket)
-  }
-  return new Map([...candidates].flatMap(([value, bucket]) =>
-    bucket.length === 1 ? [[value, bucket[0]] as const] : [],
-  ))
-}
-
 function participantResolver(participants: readonly LifeIntervalParticipant[]) {
   const owner = participants.find((participant) => participant.isPlayer === 1)
-  const exact = uniqueIdentityMap(participants, (participant) =>
-    identity(participant.summonerName))
-  const base = uniqueIdentityMap(participants, (participant) => {
-    const normalized = identity(participant.summonerName)
-    return normalized ? baseIdentity(normalized) : undefined
-  })
-
-  return (player: LiveGamePlayer) => {
-    if (player.isLocal) return owner
-    const normalized = identity(player.riotId)
-    if (!normalized) return undefined
-    return exact.get(normalized) ?? base.get(baseIdentity(normalized))
-  }
+  const lookup = liveParticipantLookup(participants)
+  return (player: LiveGamePlayer) => player.isLocal ? owner : lookup(player.riotId)
 }
 
 function expectedRespawnAt(observation: LifeObservation) {

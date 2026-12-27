@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto"
-import { canonicalPlayEndMs } from "../../../src/helpers/time-contract-core.js"
-import { terminatedMatch } from "../matches/eligibility.js"
+import portraitManifest from "../../../resources/champion-portraits/manifest.json" with { type: "json" }
+import {
+  canonicalPlayEndMs,
+  MAX_ANALYTIC_MATCH_DURATION_SECS,
+} from "../../../src/helpers/time-contract-core.js"
+import { isCompleteGradeLobby, terminatedMatch } from "../matches/eligibility.js"
+import { canonicalChampionId } from "../matches/match-grade-taxonomy.js"
 import type {
   CampClearEvent,
   CampKey,
@@ -32,15 +37,18 @@ interface TrackBuffer {
   startedAtMs: number
 }
 
-interface TrackChunkRow {
-  gameId: number
-  puuid: string
+interface TrackRange {
   participantKey: string
   championName: string
   team: "ally" | "enemy"
   isLocal: number
   chunkStartMs: number
   chunkEndMs: number
+}
+
+interface TrackChunkRow extends TrackRange {
+  gameId: number
+  puuid: string
   pointCount: number
   encoding: EncodedTrackChunk["encoding"]
   uncompressedBytes: number
@@ -65,7 +73,22 @@ interface CampClearRow {
   algorithmVersion: number
 }
 
-interface ChampionJungleClearRow {
+interface CaptureMatch {
+  mapId: number | null
+  modeFamily: string
+  durationSecs: number
+  durationQuality: string | null
+}
+
+interface CaptureRosterRow extends CaptureMatch {
+  ownerChampionId: number
+  participantId: number | null
+  isPlayer: number | null
+  teamId: number | null
+  championId: number | null
+}
+
+interface ChampionJungleClearRow extends CaptureMatch {
   gameId: number
   championId: number
   playedAt: number
@@ -80,13 +103,6 @@ interface ChampionJungleClearRow {
   evidenceJson: string | null
   routeIndex: number | null
   algorithmVersion: number | null
-}
-
-interface PathParticipantRow {
-  participantKey: string
-  championName: string
-  team: "ally" | "enemy"
-  isLocal: number
 }
 
 interface PathRunRow {
@@ -155,6 +171,23 @@ function parseJson<T>(value: string, fallback: T): T {
   } catch {
     return fallback
   }
+}
+
+const championIds = new Map<string, number>()
+for (const { id, name, assetKey } of portraitManifest.champions) {
+  championIds.set(name.toLowerCase(), id)
+  championIds.set(assetKey.toLowerCase(), id)
+}
+const knownChampionIds = new Set(championIds.values())
+
+function maximumGameTimeMs(match?: CaptureMatch) {
+  if (match?.mapId !== 11 || (match.modeFamily !== "sr" && match.modeFamily !== "classic") ||
+      match.durationQuality === "invalid" ||
+      match.durationQuality === "inconsistent" || !Number.isSafeInteger(match.durationSecs) ||
+      match.durationSecs <= 0 || match.durationSecs > MAX_ANALYTIC_MATCH_DURATION_SECS) return Infinity
+  // Allow for whole-second history durations and the last clock estimate
+  // after Live Client disappears. Wall time also includes loading and pauses.
+  return match.durationSecs * 1_000 + 10_000
 }
 
 export class MinimapTelemetryRepository {
@@ -384,8 +417,46 @@ export class MinimapTelemetryRepository {
     )
   }
 
+  private captureLimits(gameId: number, puuid: string) {
+    // Legacy chunks have no session ID. A late capture start alone cannot
+    // distinguish its tracks from a valid recording of the same game.
+    const roster = this.db.prepare(`
+      SELECT m.map_id AS mapId, m.mode_family AS modeFamily, m.duration_secs AS durationSecs,
+             m.duration_quality AS durationQuality, m.champion_id AS ownerChampionId,
+             p.participant_id AS participantId, p.is_player AS isPlayer,
+             p.team_id AS teamId, p.champion_id AS championId
+      FROM matches m
+      LEFT JOIN match_participants p ON p.game_id = m.game_id AND p.puuid = m.puuid
+      WHERE m.game_id = ? AND m.puuid = ? AND m.is_matched = 1 AND m.map_id = 11
+        AND m.mode_family IN ('sr', 'classic')
+    `).all(gameId, puuid) as CaptureRosterRow[]
+    const owners = roster.filter((row) => row.isPlayer === 1)
+    const owner = owners[0]
+    const ownerId = canonicalChampionId(owner?.championId ?? 0)
+    const anchored = owners.length === 1 && knownChampionIds.has(ownerId) &&
+      canonicalChampionId(owner.ownerChampionId) === ownerId
+    const complete = isCompleteGradeLobby(roster.map((row) => ({
+      participantId: row.participantId, teamId: row.teamId, owner: row.isPlayer === 1,
+    }))) && roster.every((row) =>
+      (row.teamId === 100 || row.teamId === 200) && knownChampionIds.has(canonicalChampionId(row.championId ?? 0)))
+    return {
+      endMs: maximumGameTimeMs(roster[0]),
+      accepts(track: TrackRange) {
+        if (!anchored) return true
+        const id = championIds.get(track.championName.trim().toLowerCase())
+        if (!id) return true
+        if (track.isLocal) return track.team === "ally" && id === ownerId
+        // Absence only rules out a champion on a complete, known scoreboard.
+        return !complete || roster.some((row) =>
+          (row.teamId === owner.teamId) === (track.team === "ally") &&
+          canonicalChampionId(row.championId!) === id)
+      },
+    }
+  }
+
   loadChampionObservations(gameId: number, puuid: string) {
     this.flushAll()
+    const limits = this.captureLimits(gameId, puuid)
     const rows = this.db.prepare(`
       SELECT game_id AS gameId, puuid, participant_key AS participantKey,
              champion_name AS championName, team, is_local AS isLocal,
@@ -399,19 +470,32 @@ export class MinimapTelemetryRepository {
       WHERE game_id = ? AND puuid = ?
       ORDER BY participant_key, chunk_start_ms
     `).all(gameId, puuid) as TrackChunkRow[]
-    return rows.flatMap((row) => decodeTrackChunk({
-      encoding: row.encoding,
-      startTimeMs: row.chunkStartMs,
-      endTimeMs: row.chunkEndMs,
-      pointCount: row.pointCount,
-      uncompressedBytes: row.uncompressedBytes,
-      compressedBytes: row.compressedBytes,
-      sha256: row.payloadSha256,
-      payload: row.payload,
-    }))
+    return rows.flatMap((row) => {
+      if (row.chunkStartMs > limits.endMs || !limits.accepts(row)) return []
+      const points = decodeTrackChunk({
+        encoding: row.encoding,
+        startTimeMs: row.chunkStartMs,
+        endTimeMs: row.chunkEndMs,
+        pointCount: row.pointCount,
+        uncompressedBytes: row.uncompressedBytes,
+        compressedBytes: row.compressedBytes,
+        sha256: row.payloadSha256,
+        payload: row.payload,
+      })
+      // The payload hash protects the bytes, not their association with a row.
+      const first = points[0]
+      if (!first || first.gameId !== gameId || first.participantKey !== row.participantKey ||
+          first.championName !== row.championName || first.team !== row.team ||
+          first.isLocal !== Boolean(row.isLocal)) return []
+      return points.filter((point) => point.gameTimeMs <= limits.endMs)
+    })
   }
 
-  listCampClears(gameId: number, puuid: string): CampClearEvent[] {
+  listCampClears(
+    gameId: number,
+    puuid: string,
+    endMs = this.captureLimits(gameId, puuid).endMs,
+  ): CampClearEvent[] {
     const rows = this.db.prepare(`
       SELECT game_id AS gameId, puuid, camp_key AS campKey,
              cleared_at_ms AS clearedAtMs, respawn_at_ms AS respawnAtMs,
@@ -423,7 +507,7 @@ export class MinimapTelemetryRepository {
       WHERE game_id = ? AND puuid = ?
       ORDER BY cleared_at_ms
     `).all(gameId, puuid) as CampClearRow[]
-    return rows.map((row) => ({
+    return rows.filter((row) => row.clearedAtMs <= endMs).map((row) => ({
       gameId: row.gameId,
       puuid: row.puuid,
       campKey: row.campKey,
@@ -449,7 +533,8 @@ export class MinimapTelemetryRepository {
   ): ChampionJungleClearStats {
     const rows = this.db.prepare(`
       SELECT m.game_id AS gameId, m.champion_id AS championId,
-             m.played_at AS playedAt, m.win,
+             m.played_at AS playedAt, m.win, m.map_id AS mapId, m.mode_family AS modeFamily,
+             m.duration_secs AS durationSecs, m.duration_quality AS durationQuality,
              c.camp_key AS campKey, c.cleared_at_ms AS clearedAtMs,
              c.respawn_at_ms AS respawnAtMs, c.source,
              c.source_confidence AS sourceConfidence, c.attribution,
@@ -500,7 +585,7 @@ export class MinimapTelemetryRepository {
       if (row.campKey === null || row.clearedAtMs === null ||
           row.source === null || row.sourceConfidence === null ||
           row.attribution === null || row.attributionConfidence === null ||
-          row.algorithmVersion === null) continue
+          row.algorithmVersion === null || row.clearedAtMs > maximumGameTimeMs(row)) continue
       game.events.push({
         gameId: row.gameId,
         puuid,
@@ -714,14 +799,33 @@ export class MinimapTelemetryRepository {
       WHERE analysis_id = ?
       ORDER BY participant_key, start_time_ms, end_time_ms
     `).all(run.analysisId) as PathSegmentRow[] : []
-    const participants = this.db.prepare(`
+    const limits = this.captureLimits(gameId, puuid)
+    const tracks = this.db.prepare(`
       SELECT participant_key AS participantKey, champion_name AS championName,
-             team, is_local AS isLocal
+             team, is_local AS isLocal, MIN(chunk_start_ms) AS chunkStartMs,
+             MAX(chunk_end_ms) AS chunkEndMs
       FROM champion_track_chunks
       WHERE game_id = ? AND puuid = ?
       GROUP BY participant_key, champion_name, team, is_local
       ORDER BY is_local DESC, team, champion_name
-    `).all(gameId, puuid) as PathParticipantRow[]
+    `).all(gameId, puuid) as TrackRange[]
+    const participants = tracks.filter((track) =>
+      track.chunkStartMs <= limits.endMs && limits.accepts(track))
+    const validKeys = new Set(participants.map((track) => track.participantKey))
+    const conflicts = tracks.filter((track) => !limits.accepts(track))
+    // A cached segment has a participant key but no champion. A later
+    // capture may reuse the owner's key for another champion. Preserve
+    // disjoint, valid stretches and standalone legacy paths without chunks.
+    const segments = rows.filter((row) => {
+      if (row.endTimeMs > limits.endMs) return false
+      return !conflicts.some((track) => {
+        if (track.participantKey !== row.participantKey) return false
+        if (!validKeys.has(row.participantKey)) return true
+        // Match the rounding used by replacePathSegments at both endpoints.
+        return Math.round(track.chunkStartMs) <= row.endTimeMs &&
+          Math.round(track.chunkEndMs) >= row.startTimeMs
+      })
+    })
     return {
       analysis: run ? {
         analysisId: run.analysisId,
@@ -742,7 +846,7 @@ export class MinimapTelemetryRepository {
         team: participant.team,
         isLocal: participant.isLocal === 1,
       })),
-      segments: rows.map((row) => ({
+      segments: segments.map((row) => ({
         gameId,
         participantKey: row.participantKey,
         startTimeMs: row.startTimeMs,
@@ -759,7 +863,7 @@ export class MinimapTelemetryRepository {
         inferenceMode: row.inferenceMode ?? undefined,
         modelVersion: row.modelVersion,
       })),
-      campClears: this.listCampClears(gameId, puuid),
+      campClears: this.listCampClears(gameId, puuid, limits.endMs),
     }
   }
 

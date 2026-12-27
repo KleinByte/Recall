@@ -1,7 +1,7 @@
 import type { PrimaryArchetype } from "../../src/shared/champion-archetypes.js"
 import { resolvePrimaryArchetype } from "./matches/match-grade-taxonomy.js"
 import { CHAMPION_CLASSES } from "./matches/champion-classes.js"
-import portraitManifest from "../../resources/champion-portraits/manifest.json"
+import portraitManifest from "../../resources/champion-portraits/manifest.json" with { type: "json" }
 import type { LcuClient } from "./lcu-client.js"
 
 export interface ChampionCatalogEntry {

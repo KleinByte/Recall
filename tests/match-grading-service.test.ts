@@ -302,6 +302,44 @@ describe("MatchGradingService", () => {
     db.close()
   })
 
+  it("keeps each frozen epoch's own match excluded when Riot identity arrives after local grading", () => {
+    const { db, matches } = databaseWithMatches(10)
+    const service = new MatchGradingService(db, () => 10_000)
+    expect(service.ensureFrozenReference(BACKUP)).toMatchObject({ ready: 10 })
+    const current = () => {
+      const match = matches.getMatch(1, PUUID)!
+      return {
+        grade: match.grade, score: match.recallScore, count: match.gradeReferenceSampleCount,
+        detail: db.prepare(`
+          SELECT participant_id, metric_key, score_value, reference_match_count
+          FROM match_metric_observation_details
+          WHERE game_id = 1 AND puuid = ? AND score_evidence_state = 'observed'
+          ORDER BY participant_id, metric_key
+        `).all(PUUID),
+      }
+    }
+    const original = current()
+    expect(original.count).toBe(9)
+    expect(original.detail).toContainEqual(expect.objectContaining({
+      metric_key: "champion_damage_per_min", reference_match_count: 9,
+    }))
+
+    db.prepare(`
+      INSERT INTO riot_accounts (puuid, match_puuid, regional_route, platform_id, resolved_at)
+      VALUES (?, 'public-id', 'americas', 'NA1', 100)
+    `).run(PUUID)
+    expect(service.gradeStoredMatch(1, PUUID)).toBe("ready")
+    expect(current()).toEqual(original)
+    matches.setRiotMatchId(1, PUUID, "NA1_1")
+    expect(service.refreshMetricObservations(1, PUUID)).toBe("ready")
+    expect(current()).toEqual(original)
+
+    // The new epoch uses regional IDs. The old games still use local IDs.
+    service.rebuildReference(BACKUP)
+    expect(current()).toEqual(original)
+    db.close()
+  })
+
   it("returns the repaired grade, scoreboard and latest session together on first Review", () => {
     const { db, matches, participants } = databaseWithMatches(10)
     const service = new MatchGradingService(db, () => 10_000)

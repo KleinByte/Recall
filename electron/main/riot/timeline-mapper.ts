@@ -92,6 +92,8 @@ export interface CompactTimeline {
     afterDifference: number
   }[]
   evidenceCoverage?: {
+    /** Live supplements validated against the match clock and joined one to one. */
+    liveCaptureChecked?: boolean
     /** Live kill-feed rows that could not be joined to post-game events. */
     incompleteSupplementalKillEvents?: number
   }

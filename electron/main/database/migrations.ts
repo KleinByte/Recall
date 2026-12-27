@@ -2572,6 +2572,10 @@ export const migrations: Migration[] = [
       ALTER TABLE challenges ADD COLUMN is_reverse_direction INTEGER NOT NULL DEFAULT 0
         CHECK (is_reverse_direction IN (0, 1));
 
+      -- Probe missing shard pages without scanning the compressed frames on every sync.
+      CREATE INDEX idx_live_stat_runes ON live_game_snapshots (puuid, game_id)
+        WHERE has_active_player_stat_runes = 1;
+
       CREATE TABLE pending_match_grades (
         game_id INTEGER NOT NULL, puuid TEXT NOT NULL,
         PRIMARY KEY (game_id, puuid),

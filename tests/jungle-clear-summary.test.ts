@@ -82,6 +82,30 @@ describe("initial jungle clear summary", () => {
     ])
   })
 
+  it("excludes camp clears after a finished match from both playback and jungle statistics", () => {
+    const db = new Database(":memory:")
+    try {
+      applyMigrations(db)
+      const game = buildMatchRow({
+        gameId: 42, mapId: 11, durationSecs: 120, resolvedPosition: "JUNGLE",
+        gameMode: "CLASSIC", mode: "sr_normal", modeFamily: "sr", queueId: 400,
+      })
+      new MatchesRepository(db).insertMany([game])
+      const telemetry = new MinimapTelemetryRepository(db)
+      telemetry.recordCampClear(clear("west_blue", 155_000))
+      expect(telemetry.getReview(game.gameId, game.puuid).campClears).toEqual([])
+      expect(telemetry.getChampionJungleClearStats(game.puuid, game.championId))
+        .toMatchObject({ jungleGames: 1, telemetryGames: 0 })
+      telemetry.recordCampClear(clear("west_red", 105_000, { respawnAtMs: 405_000 }))
+      expect(telemetry.listCampClears(game.gameId, game.puuid))
+        .toMatchObject([{ campKey: "west_red", respawnAtMs: 405_000 }])
+      expect(telemetry.getChampionJungleClearStats(game.puuid, game.championId))
+        .toMatchObject({ jungleGames: 1, telemetryGames: 1 })
+    } finally {
+      db.close()
+    }
+  })
+
   it("aggregates only the selected champion's recorded jungle games", () => {
     const db = new Database(":memory:")
     applyMigrations(db)

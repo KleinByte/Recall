@@ -37,8 +37,8 @@ const evidenceLabel = (metric: PerformanceMetricScore) => ({
 })[metric.evidenceState]
 
 const coverageLabel = (metric: PerformanceMetricScore) => metric.coverage === null
-  ? "Coverage unavailable"
-  : `${Math.round(metric.coverage * 100)}% coverage`
+  ? "Score coverage unavailable"
+  : `${Math.round(metric.coverage * 100)}% score coverage`
 
 const armInfluenceLabel = (metric: PerformanceMetricScore) => metric.vectorWeight > 0
   ? `${Math.round(metric.vectorWeight * 100)}% arm weight`
@@ -93,7 +93,7 @@ const gradeInfluenceLabel = (
             <dd>{{ metricRawLabel(metric) }}</dd>
           </div>
           <div>
-            <dt>Measured games</dt>
+            <dt>Scored games</dt>
             <dd>{{ metric.games }}/{{ metric.eligibleGames }} · {{ coverageLabel(metric) }}</dd>
           </div>
           <div>

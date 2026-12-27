@@ -60,6 +60,15 @@ export function gradeCalibrationClusterId(
   return `local:${facts.puuid}:${facts.gameId}`
 }
 
+/** An account or Match-V5 lookup may supply a platform after the local
+ * reference froze. Exclude the identity stored in this epoch. Never infer
+ * an alias from a numeric game ID alone across regions or owners. */
+function frozenSubjectClusterId(lobby: GradeRawLobby, snapshot: GradeCalibrationSnapshot): string {
+  if (snapshot.clusterIds.includes(lobby.clusterId)) return lobby.clusterId
+  const local = gradeCalibrationClusterId({ gameId: lobby.matchId, puuid: lobby.puuid })
+  return snapshot.clusterIds.includes(local) ? local : lobby.clusterId
+}
+
 export interface GradeRawParticipant {
   participantId: number
   teamId: number
@@ -637,6 +646,7 @@ export function prepareDetailMetricObservationsFromSnapshot(
 ): ReadonlyMap<number, readonly PreparedDetailMetricObservation[]> {
   const result = new Map<number, PreparedDetailMetricObservation[]>()
   const scopeKey = calibrationScopeKey(lobby.context)
+  const subjectId = frozenSubjectClusterId(lobby, snapshot)
   for (const player of lobby.players) {
     const archetype = resolvePrimaryArchetypeWithSource(
       player.championId,
@@ -666,7 +676,7 @@ export function prepareDetailMetricObservationsFromSnapshot(
         continue
       }
       const calibrated = calibrateRawDetailMetric(raw, {
-        matchId: lobby.clusterId,
+        matchId: subjectId,
         scopeKey,
         position: player.position,
         archetype,
@@ -716,6 +726,7 @@ function prepareMetricLobbyFromSnapshot(
   const raw = deriveRawMetricEvidence(lobby)
   const players: PreparedGradeParticipant[] = []
   const scopeKey = calibrationScopeKey(lobby.context)
+  const subjectId = frozenSubjectClusterId(lobby, snapshot)
   let observedCount = 0
   let applicableCount = 0
   let minimumReference = Number.POSITIVE_INFINITY
@@ -772,8 +783,7 @@ function prepareMetricLobbyFromSnapshot(
         player.position,
         archetype,
       )
-      const referenceMatches = [...rootMatches]
-        .filter((clusterId) => clusterId !== lobby.clusterId).length
+      const referenceMatches = rootMatches.size - Number(rootMatches.has(subjectId))
       if (scoredMetric) {
         playerMinimumReference = Math.min(playerMinimumReference, referenceMatches)
         minimumReference = Math.min(minimumReference, referenceMatches)
@@ -786,7 +796,7 @@ function prepareMetricLobbyFromSnapshot(
       }
       const calibrated = shrunkMidEcdf(entry.value, cohort, {
         direction: metricDirection(metric),
-        excludeMatchId: lobby.clusterId,
+        excludeMatchId: subjectId,
       })
       metricEvidence[metric] = observed(calibrated.percentile, {
         source: "derived",
@@ -845,6 +855,7 @@ export function prepareGradeLobbyFromSnapshot(
   if (rawScores.status !== "ready") return prepared
 
   const scopeKey = calibrationScopeKey(lobby.context)
+  const subjectId = frozenSubjectClusterId(lobby, snapshot)
   let minimumReference = prepared.referenceSampleCount
   for (const player of prepared.players) {
     const rawScore = rawScores.results.get(player.participantId)
@@ -855,8 +866,7 @@ export function prepareGradeLobbyFromSnapshot(
       rawScore.position,
       rawScore.primaryArchetype,
     )
-    const referenceMatches = [...rootMatches]
-      .filter((clusterId) => clusterId !== lobby.clusterId).length
+    const referenceMatches = rootMatches.size - Number(rootMatches.has(subjectId))
     minimumReference = Math.min(minimumReference, referenceMatches)
     player.peerCount = Math.min(player.peerCount, referenceMatches)
     if (referenceMatches < MATCH_GRADE_MINIMUM_REFERENCE_MATCHES) {
@@ -866,7 +876,7 @@ export function prepareGradeLobbyFromSnapshot(
       continue
     }
     const calibrated = shrunkMidEcdf(rawScore.rawResponsibilityComposite, cohort, {
-      excludeMatchId: lobby.clusterId,
+      excludeMatchId: subjectId,
       rootKappa: CURRENT_GRADE_RECIPE.calibration.finalCompositeRootKappa,
     })
     player.responsibilityEvidence = observed(calibrated.percentile, {

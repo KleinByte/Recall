@@ -7,8 +7,11 @@ import { ActiveGameRepository } from "../electron/main/database/active-game-repo
 import { MatchesRepository } from "../electron/main/database/matches-repo.js"
 import { applyMigrations } from "../electron/main/database/migrations.js"
 import { MinimapTelemetryRepository } from "../electron/main/database/minimap-telemetry-repo.js"
+import { ParticipantsRepository } from "../electron/main/database/participants-repo.js"
+import { mapParticipants } from "../electron/main/matches/map-participants.js"
 import { PostGamePathingAnalysisService } from "../electron/main/pathing/postgame-pathing-analysis-service.js"
 import { bindMinimapParticipants, unifiedPlaybackPositionAt } from "../src/helpers/unified-playback"
+import type { ChampionTemplateDescriptor } from "../src/shared/minimap/contracts.js"
 import type { ParticipantRow } from "../src/types/stats"
 import { buildMatchRow } from "./fixtures/matches.js"
 
@@ -21,7 +24,11 @@ const match = buildMatchRow({
   gameId, puuid, mapId: 11, queueId: 420, mode: "sr_ranked_solo", modeFamily: "sr", gameMode: "CLASSIC",
 })
 
-function saveTrack(repository: MinimapTelemetryRepository) {
+function saveTrack(
+  repository: MinimapTelemetryRepository,
+  participant: Partial<ChampionTemplateDescriptor> = {},
+  startMs = 1_000,
+) {
   for (const frame of [1, 2, 3]) {
     repository.appendChampionObservation(puuid, {
       gameId,
@@ -29,7 +36,8 @@ function saveTrack(repository: MinimapTelemetryRepository) {
       championName: "Ashe",
       isLocal: true,
       team: "ally",
-      gameTimeMs: 1_000 + frame * 250,
+      ...participant,
+      gameTimeMs: startMs + frame * 250,
       frameSequence: frame,
       position: { x: .2 + frame * .01, y: .7 },
       identityConfidence: .96,
@@ -43,6 +51,81 @@ function saveTrack(repository: MinimapTelemetryRepository) {
 }
 
 describe("reopening historical minimap playback", () => {
+  it("filters legacy paths against a confirmed scoreboard even when analysis preceded sync", () => {
+    const db = new Database(":memory:")
+    try {
+      applyMigrations(db)
+      const repository = new MinimapTelemetryRepository(db)
+      const service = new PostGamePathingAnalysisService(repository)
+      saveTrack(repository)
+      // The next game reused both the game ID and the local participant key.
+      saveTrack(repository, { championName: "Ahri" }, 5_000.4)
+      const enemy = { team: "enemy" as const, isLocal: false }
+      saveTrack(repository, { ...enemy, participantKey: "valid", championName: "Nunu" })
+      saveTrack(repository, { ...enemy, participantKey: "wrong-side", championName: "Lux" })
+      saveTrack(repository, { ...enemy, participantKey: "unknown", championName: "Unlisted" })
+      const unverified = service.run(input)
+      expect(unverified.coverage.observationCount).toBe(15)
+
+      new MatchesRepository(db).insertMany([{ ...match, championId: 22 }])
+      const scoreboard = mapParticipants({
+        gameId,
+        participantIdentities: [{ participantId: 1, player: { puuid } }],
+        participants: [60022, 99, 11, 12, 13, 20, 23, 24, 25, 26].map((championId, index) => ({
+          participantId: index + 1, championId, teamId: index < 5 ? 100 : 200,
+        })),
+      }, puuid)
+      const participants = new ParticipantsRepository(db)
+      participants.insertMany(scoreboard.slice(0, 1))
+      // A partial scoreboard cannot establish which champions were opponents.
+      expect(repository.loadChampionObservations(gameId, puuid)).toHaveLength(12)
+      participants.insertMany(scoreboard.slice(1))
+      const review = service.reviewHistory(gameId, puuid, idle)
+      expect(review.analysis?.analysisId).toBe(unverified.analysisId)
+      expect(review.participants.map((entry) => entry.championName).sort()).toEqual(["Ashe", "Nunu", "Unlisted"])
+      expect(review.segments.map((segment) => segment.participantKey)).toEqual([
+        "ally:riot:owner#na1", "unknown", "valid",
+      ])
+      expect(review.segments[0].endTimeMs).toBe(1_750)
+      const verified = service.run(input)
+      expect(verified.reused).toBe(false)
+      expect(verified.coverage.observationCount).toBe(9)
+      expect(service.run(input)).toMatchObject({ reused: true, segments: verified.segments })
+    } finally {
+      db.close()
+    }
+  })
+
+  it("bounds raw observations and cached paths only for known match durations", () => {
+    const db = new Database(":memory:")
+    try {
+      applyMigrations(db)
+      const repository = new MinimapTelemetryRepository(db)
+      saveTrack(repository)
+      saveTrack(repository, {}, 1_209_500)
+      saveTrack(repository, { participantKey: "late" }, 1_300_000)
+      new PostGamePathingAnalysisService(repository).run(input)
+      new MatchesRepository(db).insertMany([{ ...match, championId: 22, durationSecs: 1_200 }])
+      expect(repository.loadChampionObservations(gameId, puuid).map((point) => point.gameTimeMs))
+        .toEqual([1_250, 1_500, 1_750, 1_209_750, 1_210_000])
+      const review = repository.getReview(gameId, puuid)
+      expect(review.participants).toHaveLength(1)
+      expect(review.segments.length).toBeGreaterThan(0)
+      expect(review.segments.every((row) => row.endTimeMs <= 1_210_000)).toBe(true)
+      db.prepare("UPDATE matches SET duration_quality = 'inconsistent'").run()
+      expect(repository.loadChampionObservations(gameId, puuid)).toHaveLength(9)
+      db.prepare("UPDATE matches SET duration_quality = NULL, map_id = 12").run()
+      expect(repository.getReview(gameId, puuid).participants).toHaveLength(2)
+      db.prepare("UPDATE matches SET map_id = 11, mode_family = 'other'").run()
+      expect(repository.loadChampionObservations(gameId, puuid)).toHaveLength(9)
+      // A valid compressed payload must still belong to its enclosing row.
+      db.prepare("UPDATE champion_track_chunks SET game_id = ?").run(gameId + 1)
+      expect(repository.loadChampionObservations(gameId + 1, puuid)).toEqual([])
+    } finally {
+      db.close()
+    }
+  })
+
   it("repairs flushed observations once after a capture stopped before finalization", () => {
     const db = new Database(":memory:")
     try {

@@ -10,6 +10,8 @@ import {
   type StoredJsonBodyRow,
 } from "../electron/main/database/json-body-codec.js"
 import { ParticipantsRepository } from "../electron/main/database/participants-repo.js"
+import { MatchesRepository } from "../electron/main/database/matches-repo.js"
+import { buildMatchRow } from "./fixtures/matches.js"
 import type { LiveGameSnapshot } from "../electron/main/game-client.js"
 import type { ParticipantRow } from "../electron/main/matches/types.js"
 import { mapParticipants } from "../electron/main/matches/map-participants.js"
@@ -57,6 +59,95 @@ function snapshot(
 }
 
 describe("LiveGameCaptureRepository", () => {
+  it("keeps only captures from this match when a stale ID spans two games", () => {
+    const db = new Database(":memory:")
+    applyMigrations(db)
+    const repo = new LiveGameCaptureRepository(db as never)
+    const start = 1_700_000_000_000
+    const match = buildMatchRow({ gameId: 10, puuid: "owner", playedAt: start, durationSecs: 900 })
+    new MatchesRepository(db).insertMany([
+      match, { ...match, gameId: 11, playedAt: start + 1_100_000 },
+    ])
+    // A long load is fine. The estimated start is inside the match window.
+    repo.record(10, "owner", snapshot(890, {
+      updatedAt: start + 1_040_000,
+      allies: [{ ...snapshot(890).allies[0], position: "JUNGLE" }],
+      events: [{ id: 48, time: 890, name: "ChampionKill", assisters: [] }],
+    }))
+    repo.record(10, "owner", snapshot(899, {
+      updatedAt: start + 2_055_000,
+      allies: [{ ...snapshot(899).allies[0], position: "BOTTOM" }],
+      events: [{ id: 49, time: 899, name: "ChampionKill", assisters: [] }],
+      activePlayer: {
+        ...snapshot(899).activePlayer!,
+        runes: { primaryStyleId: 8000, secondaryStyleId: 8300, generalRuneIds: [8005], statRuneIds: [5005] },
+      },
+    }))
+    expect(repo.hasClockConflict(10, "owner")).toBe(true)
+    expect(repo.listSnapshots(10, "owner").map((entry) => entry.gameTime)).toEqual([890])
+    expect(repo.listEvents(10, "owner").map((event) => event.id)).toEqual([48])
+    const participants = mapParticipants({
+      gameId: 10,
+      participantIdentities: [{ participantId: 1, player: { puuid: "owner" } }],
+      participants: [{ participantId: 1, teamId: 100, stats: {} }],
+    }, "owner")
+    expect(repo.stampPositions(10, "owner", participants)).toBe(1)
+    expect(participants[0].role).toBe("JUNGLE")
+    expect(repo.stampRunes(10, "owner", participants)).toBe(0)
+    expect(db.prepare("SELECT COUNT(*) FROM live_game_snapshots").pluck().get()).toBe(2)
+    expect(db.prepare("SELECT COUNT(*) FROM live_game_events").pluck().get()).toBe(2)
+    db.close()
+  })
+
+  it("resolves exact tags and leaves ambiguous or conflicting player IDs unknown", () => {
+    const participants = [
+      { participantId: 1, isPlayer: 1, teamId: 100, summonerName: "One#NA1" },
+      { participantId: 6, isPlayer: 0, teamId: 200, summonerName: "Twin#A" },
+      { participantId: 7, isPlayer: 0, teamId: 200, summonerName: "Twin#B" },
+    ]
+    const kills = deriveLiveTimelineEvents([], participants, [
+      { id: 1, name: "ChampionKill", time: 5, killerName: "One#EUW", victimName: "Twin", assisters: [] },
+      { id: 2, name: "ChampionKill", time: 8, killerName: "One", victimName: "Twin#A", assisters: [] },
+    ])
+    expect(kills.map(({ participantId, targetId }) => [participantId, targetId]))
+      .toEqual([[undefined, undefined], [1, 6]])
+  })
+
+  it("joins crowded kills one to one and preserves recorded killer, assist and position evidence", () => {
+    const db = new Database(":memory:")
+    applyMigrations(db)
+    const repo = new LiveGameCaptureRepository(db as never)
+    const participants = ["Owner", "Ally", "First", "Second"].map((name, index) => ({
+      participantId: index + 1, teamId: index < 2 ? 100 : 200,
+      isPlayer: Number(index === 0), summonerName: name + "#NA1",
+    }))
+    const kill = (id: number, time: number, killerName: string, victimName: string) => ({
+      id, time, name: "ChampionKill", killerName, victimName, assisters: ["Ally"],
+    })
+    repo.record(10, "owner", snapshot(424, {
+      events: [
+        kill(1, 411.5, "Owner", "Unknown"),
+        kill(2, 412, "Owner", "First"),
+        kill(3, 412.3, "Owner", "First"),
+        kill(4, 422, "Ally", "Second"),
+      ],
+    }))
+    const timeline: CompactTimeline = {
+      frames: [], turningPoints: [],
+      events: [3, 4, 4].map((targetId, i) => ({
+        eventId: String(i), type: "CHAMPION_KILL", category: "kill",
+        timestamp: [412_000, 412_300, 422_000][i], participantId: 1, teamId: 100,
+        targetId, assistingParticipantIds: [], position: { x: i, y: i },
+      })),
+    }
+    const result = repo.enrichTimeline(10, "owner", timeline, participants)
+    const joined = result.events.filter((event) => event.type === "CHAMPION_KILL")
+    expect(joined).toMatchObject(timeline.events)
+    expect(joined.map((event) => event.actorName)).toEqual(["Owner", "Owner", undefined])
+    expect(result.evidenceCoverage?.incompleteSupplementalKillEvents).toBe(2)
+    db.close()
+  })
+
   it("stamps canonical positions onto allies and enemies from the live roster", () => {
     const db = new Database(":memory:")
     applyMigrations(db)

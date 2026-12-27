@@ -107,8 +107,8 @@ const lobbyValue = computed(() => props.lobbyPlace && props.lobbySize
         <article>
           <span>Similar recorded games</span>
           <strong>{{ ordinal(profile.score) }} percentile</strong>
-          <small v-if="referenceMatches">
-            {{ referenceMatches }} comparison matches
+          <small v-if="referenceMatches" title="Smallest comparison group for core measures and the overall score. This game is excluded.">
+            At least {{ referenceMatches }} local matches
           </small>
           <small v-else>Position and archetype comparison</small>
         </article>

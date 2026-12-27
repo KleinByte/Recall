@@ -16,19 +16,35 @@ These are read-only integrations verified against the available client. Riot des
 
 Schema 38 retains challenge eligibility and reverse progress, corrects queue classification and records unfinished grading work. Legacy matches with an existing Grade retain their original scoring cohort. Review separates the 0–100 Recall Score from legacy scores and uses the game's ID when selecting detailed observations. See [analytics methodology](data-integrity-and-analytics-methodology.md) and [calibration](recall-vector-index.md).
 
+The upgrade rehearsal covered 207 graded lobbies. A fresh sync graded 15 of those lobbies again with its own local reference. All 2,220 participant grade records matched their letter bands and stored breakdowns. The checks reconciled 11,550 component contributions, including the neutral weight for missing evidence. Across 139,500 metric observations, all available scores were within range and unavailable scores stayed empty. These checks validate internal consistency. They cannot establish how well grades predict future performance.
+
+A grade depends on the local comparison group and available evidence. The same history produced identical grades and 9,300 identical metric observations across repeated clean syncs. A different frozen reference can produce a different grade for the same performance. Recall now excludes the subject match even if Riot supplies its regional ID after the original local reference was frozen.
+
+### Repairing older recordings
+
+Older recordings sometimes kept the previous match ID after a missed transition. Recall checks the capture clock before using saved levels, runes, deaths and live events. It joins live kills to post-game events one to one. Ambiguous player names cannot override a known participant. For affected local timelines, the repair reads the original linked payload, rechecks the observations and updates the derived timeline. It never moves recordings between games or replaces a selected Match-V5 timeline with local data.
+
+The schema upgrade alone preserved the stored scores. Replaying the repair on a copy corrected 44 timelines with stale or unresolved live events. All 307 retained timelines kept their original payload links and capture dates. The corrected evidence changed three of 207 owner scores, including two letter changes. All retained their original grading recipes. An interrupted run can resume from the saved evidence.
+
+Review reuses up to eight sets of personal records per open database. A local write or a commit from a worker invalidates the summaries before reuse. The cache excludes active transactions and holds no decoded timelines. The same record values were returned in 427 comparisons with uncached queries.
+
+The gameflow test starts with a saved session, withholds the current game ID, then switches games without an end event. It also resets the clock with no transition event while the old ID is still being reported. It checks that each game receives its own snapshots, a delayed terminal event cannot close the new game, and quitting interrupts post-game retries. The HTTP and WebSocket feeds in this test are synthetic.
+
 ## Minimap verification
 
-The tracker detects champion portraits and HUD features with OpenCV and ONNX. A process restart must confirm the owner and game ID through League before using a saved session. A completed game can recover saved minimap observations after an interrupted finalization. Path reconstruction stays disabled during active play.
+The tracker detects champion portraits and HUD features with OpenCV and ONNX. A process restart must confirm the owner and game ID through League before using a saved session. A completed game can recover saved minimap observations after an interrupted finalization. Path reconstruction stays disabled during active play. Recordings can supply death and respawn times even without a League timeline. Older minimap chunks lack a capture-session ID. Roster and elapsed-time checks can reject contradictions, but a reused key with a matching champion, side and plausible clock may be indistinguishable.
 
 The optional `pnpm minimap:vision:evaluate` run used the prepared spectator test split described in the [training guide](../minimap_training/README.md). A correct point matches the champion and lies within eight pixels on a 320-pixel map. Each label is matched at most once.
 
 | Observation | Result |
 | --- | ---: |
 | Frames / games | 2,047 / 73 |
-| Correct / accepted observations | 14,246 / 14,539 |
-| Correct / visible labels | 14,246 / 18,605 |
-| Precision / recall | 97.98% / 76.57% |
-| Recall for crowded / isolated markers | 65.96% / 89.89% |
+| Correct / accepted observations | 14,280 / 14,574 |
+| Correct / visible labels | 14,280 / 18,605 |
+| Precision / recall | 97.98% / 76.75% |
+| Recall for crowded / isolated markers | 66.29% / 89.89% |
+
+The detector now keeps two nearby teammates for roster assignment when it strongly recognizes two different champions. The separate validation split gained 22 correct points and lost two false points. On the test split the change added 34 correct points in crowds and one false point overall. Isolated results were unchanged.
 
 The test uses a known roster and sparse frames. It measures point detection. It cannot measure continuous local-player tracking or camp attribution. Locke, Yunara and Zaahen had synthetic coverage only in the separate roster check. The detector weights were unchanged.
 
@@ -37,6 +53,7 @@ Separate desktop simulations varied HUD scale, placement and resolution from 720
 ## Repeatable checks
 
 - Run `pnpm verify:ci` on Windows for type checks, tests, Electron flows, the production build, native dependencies and an unpacked package check.
+- Check the dependency graph with `pnpm audit` and `pnpm audit --prod`. Run `pnpm install --frozen-lockfile` when testing the native build from a fresh checkout.
 - Use `pnpm minimap:roster:check` and `pnpm minimap:roster:check-remote` to compare the local model roster and current portrait data.
 - To rehearse an upgrade, work on a database backup in a separate `RECALL_USER_DATA_DIR`. Check integrity and foreign keys before and after reopening, then compare grade and recipe identities, labels, timeline counts and review navigation.
 - For a live check, start Recall before a Summoner's Rift practice game, confirm capture in Settings, and change the minimap size and side. After the game, check the same moments in Review, including a visible camp clear with advanced jungle timers enabled. Repeat offline after closing League.

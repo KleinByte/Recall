@@ -433,4 +433,24 @@ describe("match Grade raw observations", () => {
     expect(snapshot.clusterIds).toHaveLength(10)
     expect(snapshot.compositeObservations).toHaveLength(100)
   })
+
+  it("uses a frozen local identity only for the same owner and game", () => {
+    const local = { ...lobby(1), clusterId: "local:owner:1" }
+    const references = Array.from({ length: 9 }, (_, index) => lobby(index + 2))
+    const frozen = buildGradeCalibrationSnapshot([local, ...references])
+    const regional = lobby(1)
+    expect(prepareGradeLobbyFromSnapshot(regional, frozen))
+      .toEqual(prepareGradeLobbyFromSnapshot(local, frozen))
+    expect(prepareGradeLobbyFromSnapshot({ ...regional, puuid: "another" }, frozen)
+      .referenceSampleCount).toBe(10)
+    expect(prepareGradeLobbyFromSnapshot(lobby(11), frozen).referenceSampleCount).toBe(10)
+
+    // When both identities exist, a current regional key takes precedence.
+    const both = buildGradeCalibrationSnapshot([
+      { ...lobby(1, { damageToChampions: 500_000 }), clusterId: local.clusterId },
+      ...references, { ...regional, puuid: "another" },
+    ])
+    expect(prepareGradeLobbyFromSnapshot(regional, both))
+      .toEqual(prepareGradeLobbyFromSnapshot({ ...regional, puuid: "another" }, both))
+  })
 })

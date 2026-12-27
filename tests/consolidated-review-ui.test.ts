@@ -111,7 +111,7 @@ describe("consolidated match review UI", () => {
     expect(review).toContain('@pointerdown="beginTimelineScrub"')
     expect(review).toContain('@click="selectTimelineTimestamp(marker.event.timestamp)"')
     expect(review).toContain(':frames="timelineSummary?.frames ?? emptyFrames"')
-    expect(review).toContain(':life-intervals="timelineSummary?.participantLifeIntervals"')
+    expect(review).toContain(':life-intervals="timelineSummary?.participantLifeIntervals ?? review.timeline.recordedLifeIntervals"')
     expect(review).toContain(':minimap-review="minimapReview"')
     expect(review).toContain("api.getJunglePathingReview(gameId)")
     expect(review).toContain('events.on("minimap:pathing-updated"')

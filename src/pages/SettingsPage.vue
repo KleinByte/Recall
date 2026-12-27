@@ -850,7 +850,8 @@ const formatDate = (value?: number) =>
             </span>
           </div>
           <span>
-            Every installation uses its own saved matches. Other players never use your baseline.
+            Your baseline comes from games saved on this device. A fresh installation can give
+            the same match a different grade if it has a different comparison group.
           </span>
           <span>
             Recalibrating an already-frozen mode uses up to 100 recent games. Its new baseline applies only to games played afterward.

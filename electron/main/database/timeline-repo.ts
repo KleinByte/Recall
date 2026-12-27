@@ -44,6 +44,8 @@ export interface SelectedTimeline extends TimelineSourceCandidate {
 export interface TimelineState {
   status: "not_requested" | TimelineSourceStatus
   summary?: CompactTimeline
+  /** A live recording can provide deaths before the League timeline is available. */
+  recordedLifeIntervals?: CompactTimeline["participantLifeIntervals"]
   error?: string
   fetchedAt?: number
 }
@@ -80,6 +82,7 @@ export function selectTimelineSource(
 export function timelineEvidenceCounts(timeline: CompactTimeline) {
   return {
     version: 1,
+    ...(timeline.evidenceCoverage?.liveCaptureChecked ? { liveCaptureChecked: true } : {}),
     participants: {
       expected: null,
       observed: timeline.frames[0]?.participants.length ?? 0,
@@ -252,6 +255,37 @@ export class TimelineRepository {
       WHERE puuid = ? AND json_extract(evidence_counts_json, '$.participants.missingTeams') IS NOT 0
       ORDER BY game_id DESC
     `).all(puuid) as { gameId: number }[]).map((row) => row.gameId)
+  }
+
+  /** A previously joined capture can be repaired only from its own retained
+   * payload. Never replace a selected Match-V5 timeline with the local feed. */
+  legacyCaptureSources(puuid: string, gameId?: number) {
+    return this.db.prepare(`
+      SELECT t.game_id AS gameId, t.source, t.source_match_id AS sourceMatchId,
+             t.source_payload_sha256 AS sha256, t.captured_at AS capturedAt,
+             COALESCE(t.fetched_at, t.captured_at) AS fetchedAt,
+             m.duration_secs AS durationSecs, m.queue_id AS queueId, m.game_mode AS gameMode,
+             json_extract(t.data_json, '$.evidenceCoverage.incompleteSupplementalKillEvents') AS unresolved
+      FROM selected_match_timelines t JOIN matches m USING(game_id, puuid)
+      WHERE t.puuid = ? ${gameId === undefined ? "" : "AND t.game_id = ?"}
+        AND t.source = 'league_client' AND t.source_match_id = CAST(t.game_id AS TEXT)
+        AND t.source_payload_sha256 IS NOT NULL
+        AND json_extract(t.evidence_counts_json, '$.liveCaptureChecked') IS NOT 1
+        AND EXISTS (SELECT 1 FROM live_game_snapshots s
+                    WHERE s.puuid = t.puuid AND s.game_id = t.game_id)
+      ORDER BY m.played_at DESC
+    `).all(...(gameId === undefined ? [puuid] : [puuid, gameId])) as Array<{
+      gameId: number
+      source: "league_client"
+      sourceMatchId: string
+      sha256: string
+      capturedAt: number
+      fetchedAt: number
+      durationSecs: number
+      queueId: number
+      gameMode: string
+      unresolved?: number
+    }>
   }
 
   /** Update derived data only. Source identity, raw links and capture dates
