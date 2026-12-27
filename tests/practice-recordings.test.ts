@@ -50,6 +50,15 @@ function fixture() {
 }
 
 describe("Practice Tool recordings", () => {
+  it("recognizes historical mode text and the current Practice queue when mode is missing", () => {
+    const { game, track, telemetry } = fixture()
+    game(71, { gameMode: " PracticeTool " })
+    game(72, { queueId: 3140, gameMode: "" })
+    track(71)
+    track(72)
+    expect(telemetry.listPracticeRecordings(puuid).map((row) => row.gameId)).toEqual([72, 71])
+  })
+
   it("lists only the owner's completed paths newest first, without player data or a scoreboard", () => {
     const { game, track, telemetry } = fixture()
     game(11)

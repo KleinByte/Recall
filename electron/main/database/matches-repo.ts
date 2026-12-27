@@ -488,6 +488,7 @@ export class MatchesRepository {
   private readonly insertStatement: Statement
   private readonly insertColumnIndexes: number[]
   private readonly enrichStatement?: Statement
+  private readonly repairDurationStatement?: Statement
   private recordsRevision?: string
   private readonly recordsByFilter = new Map<string, PersonalRecord[]>()
 
@@ -509,6 +510,12 @@ export class MatchesRepository {
       "total_minions_killed", "neutral_minions", "gold_earned", "cs_per_min", "gold_per_min",
     ]
     if (!enrichmentColumns.every((column) => available.has(column))) return
+    this.repairDurationStatement = db.prepare(`
+      UPDATE matches SET ${durationAndRatesSql}, duration_quality = 'source_reported'
+      WHERE game_id = ? AND puuid = ? AND champion_id = ? AND riot_match_id IS NULL
+        AND (duration_secs <= 0 OR duration_secs > ${MAX_ANALYTIC_MATCH_DURATION_SECS})
+        AND COALESCE(duration_quality, 'legacy') NOT IN ('verified', 'inconsistent')
+    `)
     this.enrichStatement = db.prepare(`
       UPDATE matches SET
         map_id = COALESCE(?, map_id),
@@ -543,19 +550,35 @@ export class MatchesRepository {
    * @returns how many rows were newly stored.
    */
   insertMany(rows: MatchRow[]): number {
-    if (rows.length === 0) return 0
+    return this.storeSummaries(rows).inserted
+  }
+
+  storeSummaries(rows: MatchRow[]) {
+    if (rows.length === 0) return { inserted: 0, repairedDurations: 0 }
 
     const insertAll = this.db.transaction((batch: MatchRow[]) => {
       let inserted = 0
+      let repairedDurations = 0
       for (const row of batch) {
         const values = toValues(row)
-        inserted += this.insertStatement.run(
+        const created = this.insertStatement.run(
           this.insertColumnIndexes.map((index) => values[index]),
         ).changes
+        inserted += created
+        // League sometimes publishes a zero-duration summary before the
+        // game result settles. Practice games never receive a scored lobby
+        // to reconcile this value, so accept a usable later summary once.
+        if (!created && !row.riotMatchId && row.durationQuality === "source_reported" &&
+            Number.isSafeInteger(row.durationSecs) && row.durationSecs > 0 &&
+            row.durationSecs <= MAX_ANALYTIC_MATCH_DURATION_SECS) {
+          repairedDurations += this.repairDurationStatement?.run(
+            row.durationSecs, row.gameId, row.puuid, row.championId,
+          ).changes ?? 0
+        }
         const replacementDuration = row.riotMatchId != null ? row.durationSecs : null
         this.enrichStatement?.run(
-          row.mapId ?? null,
-          row.gameType ?? null,
+          row.mapId || null,
+          row.gameType || null,
           row.gameEndTimestamp ?? null,
           row.endOfGameResult ?? null,
           row.ownerEligibleForProgression ?? null,
@@ -576,7 +599,7 @@ export class MatchesRepository {
           row.puuid,
         )
       }
-      return inserted
+      return { inserted, repairedDurations }
     })
 
     return insertAll(rows)

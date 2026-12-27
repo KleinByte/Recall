@@ -101,7 +101,7 @@ const gradeInfluenceLabel = (
             <dd>{{ metric.comparison }}</dd>
           </div>
           <div v-if="metric.referenceMatchCount !== undefined">
-            <dt>Reference</dt>
+            <dt>{{ scoringContext === "match" ? "Reference" : "Average reference" }}</dt>
             <dd>{{ metric.referenceMatchCount }} matches</dd>
           </div>
           <div>

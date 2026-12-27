@@ -135,6 +135,26 @@ describe("Practice Tool recording playback", () => {
     wrapper.unmount()
   })
 
+  it("opens at the first renderable sighting, skipping observations during death or disabling an empty run", async () => {
+    const early = minimapReview.segments[0]
+    const late = { ...early, startTimeMs: 120_275, endTimeMs: 122_275 }
+    const wrapper = mount(MatchPlaybackMap, { props: {
+      ...props, timestamp: 0,
+      lifeIntervals: [{ participantId: 1, diedAtMs: 50_000, respawnAtMs: 70_000 }],
+      minimapReview: { ...minimapReview, campClears: [], segments: [early, late] },
+    } })
+    await nextTick()
+    expect(wrapper.emitted("update:timestamp")?.at(-1)).toEqual([120_275])
+    expect(wrapper.find(".champion-token").exists()).toBe(true)
+    await wrapper.get(".scrubber").trigger("keydown", { key: "ArrowRight", altKey: true })
+    await wrapper.get(".playback-panel").trigger("keydown", { key: "ArrowLeft", altKey: true })
+    expect(wrapper.emitted("update:timestamp")).toHaveLength(1)
+    await wrapper.setProps({ minimapReview: { ...minimapReview, campClears: [], segments: [early] } })
+    expect(wrapper.get(".play-button").attributes("disabled")).toBeDefined()
+    expect(wrapper.find(".recorded-caption").exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it("respects local deaths and leaves unsupported gaps between observed runs empty", async () => {
     const wrapper = mount(MatchPlaybackMap, { props: {
       ...props,

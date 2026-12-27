@@ -12,7 +12,7 @@ These are read-only integrations verified against the available client. Riot des
 | `/lol-game-data/assets/v1/champion-summary.json` | The catalog can populate before the full inventory becomes available. A new offline profile can browse the bundled roster. |
 | `/lol-game-data/assets/v1/items.json` and `cherry-augments.json` | Current names and icons appear in Review. Saved items and augment summaries remain usable after disconnect. |
 | `/lol-game-queues/v1/queues` and gameflow | Check the current Arena, Mayhem, URF and League Classic queues. Arena shows squads and recorded events without inventing two-team statistics or unsupported map playback. |
-| Local match history and timelines | Initial sync persists raw evidence, normalized timelines and grades. A retry can finish from retained data. A failed grade stays pending until both Grade and RVI commit. |
+| Local match history and timelines | If the account-specific route is unavailable, Recall checks ownership on the current-summoner response before accepting it. Initial sync persists raw evidence, normalized timelines and grades. A retry can finish from retained data. A failed grade stays pending until both Grade and RVI commit. |
 
 Schema 38 retains challenge eligibility and reverse progress, corrects queue classification and records unfinished grading work. Legacy matches with an existing Grade retain their original scoring cohort. Review separates the 0–100 Recall Score from legacy scores and uses the game's ID when selecting detailed observations. See [analytics methodology](data-integrity-and-analytics-methodology.md) and [calibration](recall-vector-index.md).
 
@@ -30,6 +30,8 @@ Review reuses up to eight sets of personal records per open database. A local wr
 
 The gameflow test starts with a saved session, withholds the current game ID, then switches games without an end event. It also resets the clock with no transition event while the old ID is still being reported. It checks that each game receives its own snapshots, a delayed terminal event cannot close the new game, and quitting interrupts post-game retries. The HTTP and WebSocket feeds in this test are synthetic.
 
+The same test signs in another account on the existing League connection. A conflicting local draft identity or confirmed switch in gameflow pauses capture until Recall checks the signed-in account. The first frame from the new Practice game must appear only under the new account.
+
 ## Minimap verification
 
 The tracker detects champion portraits and HUD features with OpenCV and ONNX. A process restart must confirm the owner and game ID through League before using a saved session. A completed game can recover saved minimap observations after an interrupted finalization. Path reconstruction stays disabled during active play. Recordings can supply death and respawn times even without a League timeline. Older minimap chunks lack a capture-session ID. Roster and elapsed-time checks can reject contradictions, but a reused key with a matching champion, side and plausible clock may be indistinguishable.
@@ -39,6 +41,8 @@ The tracker detects champion portraits and HUD features with OpenCV and ONNX. A 
 **Review → Practice** appears when the current account has a completed Summoner’s Rift Practice Tool recording with a verified local champion. The picker requires a continuous pair of observations meeting the 0.68 playback threshold or a separately confirmed local camp clear. Playback shows only the local champion and local clears. The strip under the scrubber marks observed movement. Use the position button to jump between sightings and the first-clear list to seek to a camp. Missing positions stay blank. Practice has no competitive scoreboard and stays out of grades, sessions and match statistics.
 
 On an isolated history copy, 13 runs opened with observed movement and one opened with a local camp clear only. One interrupted analysis was rebuilt from saved chunks. Six more practice games had insufficient evidence. All 20 remained outside competitive history. The Electron checks exercised selection, fractional-second seeking, expanding and closing the map, and reopening without a League connection.
+
+The 16.24 client identifies queue 3140 as Multiplayer Practice Tool Custom. Both the queue and the mode can identify a run. A usable later client summary can repair a missing game duration and its per-minute rates. It leaves valid clocks, conflicting source values and imported Match-V5 durations intact.
 
 ### Detector measurements
 

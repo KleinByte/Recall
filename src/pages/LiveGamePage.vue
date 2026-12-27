@@ -15,7 +15,7 @@ import {
   formatPercent,
 } from "../helpers/format"
 import { recallGradeFromRecallScore } from "../shared/recall-grade"
-import { hasLiveTeams, isMayhemMatch, liveEstimateMode } from "../shared/league-queues"
+import { hasLiveTeams, isCustomOrPractice, isMayhemMatch, liveEstimateMode } from "../shared/league-queues"
 import {
   itemIconUrl,
   loadGameAssets,
@@ -75,7 +75,8 @@ function availableFor(session: LiveSession) {
 
 async function loadRecommendations(force = false) {
   const ids = availableFor(live.value)
-  const signature = `${live.value.mode ?? "none"}:${ids.slice().sort((a, b) => a - b).join(",")}:${objective.value}`
+  const signature = [live.value.mode, isCustomOrPractice(live.value),
+    ids.slice().sort((a, b) => a - b).join(","), objective.value].join(":")
   if (!force && signature === recommendationSignature) return
   recommendationSignature = signature
   const revision = ++recommendationRevision

@@ -25,6 +25,7 @@ export interface SyncResult {
   inserted: number
   graded: number
   lobbies: number
+  repairedDurations?: number
   historyUnavailable?: boolean
   postGameId?: number
 }
@@ -172,7 +173,7 @@ export class MatchSync {
     const now = Date.now()
     const postGameId = latest && ended && ended >= now - POST_GAME_WINDOW_MS && ended <= now + 60_000 &&
       !this.repository.getMatch(latest.gameId, this.puuid) ? latest.gameId : undefined
-    const inserted = this.repository.insertMany(rows)
+    const { inserted, repairedDurations } = this.repository.storeSummaries(rows)
     for (const raw of rawRows) {
       this.sourceRepository?.setMappingResult(raw, "mapped", Date.now(), {
         gameId: Number(raw.sourceMatchId),
@@ -180,7 +181,8 @@ export class MatchSync {
     }
     const { lobbies, graded } = await this.backfillLobbies(rows)
 
-    return { fetched: games.length, inserted, graded, lobbies, postGameId }
+    return { fetched: games.length, inserted, graded, lobbies, postGameId,
+      ...(repairedDurations ? { repairedDurations } : {}) }
   }
 
   /**

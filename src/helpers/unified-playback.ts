@@ -1,5 +1,5 @@
-import { championNameById } from "./format"
-import championCatalog from "../data/champions.json"
+import { canonicalChampionId } from "./format"
+import portraitManifest from "../../resources/champion-portraits/manifest.json"
 import { mapPositionPercent, type ReviewMapId } from "./map-coordinate"
 import { isUsableMapPosition } from "./timeline-playback"
 import {
@@ -202,8 +202,18 @@ function normalizeChampionName(value?: string) {
   return value?.toLowerCase().replace(/[^a-z0-9]/g, "") ?? ""
 }
 
-// Unknown or localized display names alone cannot prove a champion conflict.
-const knownChampionNames = new Set(Object.values(championCatalog).map(normalizeChampionName))
+// Capture can store the display name or the portrait asset key, even within
+// a single recording after reconnecting. Both identify the same champion.
+const championIdsByName = new Map<string, number>()
+for (const { id, name, assetKey } of portraitManifest.champions) {
+  championIdsByName.set(normalizeChampionName(name), id)
+  championIdsByName.set(normalizeChampionName(assetKey), id)
+}
+const knownChampionIds = new Set(championIdsByName.values())
+
+function recordedChampionId(name?: string) {
+  return championIdsByName.get(normalizeChampionName(name))
+}
 
 function teamFor(
   telemetryTeam: "ally" | "enemy",
@@ -325,16 +335,19 @@ export function bindMinimapParticipants(
   for (const participant of metadata) {
     const parsed = participantKeyMetadata(participant.participantKey)
     const keyIdentity = normalizeIdentity(parsed?.riotId)
-    const wantedChampion = normalizeChampionName(participant.championName || parsed?.championName)
+    const namedChampion = recordedChampionId(participant.championName)
+    const slotChampion = recordedChampionId(parsed?.championName)
+    if (namedChampion && slotChampion && namedChampion !== slotChampion) continue
+    const wantedChampion = namedChampion ?? slotChampion
     const bind = (row: ParticipantRow | undefined, reason: MinimapParticipantBinding["reason"]) => {
       if (!row || !unused.has(row.participantId)) return
       // Neither a roster slot nor the local marker can override a known
       // conflict. A legacy capture can belong to a different game of this owner.
       const name = normalizeIdentity(row.summonerName)
       if (keyIdentity.includes("#") && name.includes("#") && name !== keyIdentity) return
-      const champion = normalizeChampionName(championNameById(null, row.championId))
-      if (knownChampionNames.has(wantedChampion) && knownChampionNames.has(champion) &&
-          wantedChampion !== champion) return
+      // Unknown or localized display names alone cannot prove a conflict.
+      const champion = canonicalChampionId(row.championId)
+      if (wantedChampion && knownChampionIds.has(champion) && wantedChampion !== champion) return
       bindings.push({ participantKey: participant.participantKey, participantId: row.participantId, reason })
       unused.delete(row.participantId)
     }
@@ -360,7 +373,7 @@ export function bindMinimapParticipants(
 
     if (wantedChampion) {
       const championMatches = teamCandidates.filter((candidate) =>
-        normalizeChampionName(championNameById(null, candidate.championId)) === wantedChampion,
+        canonicalChampionId(candidate.championId) === wantedChampion,
       )
       if (championMatches.length === 1) {
         bind(championMatches[0], "team_champion")
@@ -1507,11 +1520,11 @@ export function practiceMapEvidence(
   const locals = review.participants?.filter((participant) => participant.isLocal) ?? []
   const local = locals.length === 1 ? locals[0] : undefined
   const key = local && participantKeyMetadata(local.participantKey)
-  const champion = normalizeChampionName(championNameById(null, recording.championId))
+  const champion = canonicalChampionId(recording.championId)
   const verified = local && local.team === "ally" && local.participantKey.trim().length > 0 &&
     !/^enemy:/i.test(local.participantKey) &&
-    knownChampionNames.has(champion) && normalizeChampionName(local.championName) === champion &&
-    (!key?.championName || normalizeChampionName(key.championName) === champion) &&
+    recordedChampionId(local.championName) === champion &&
+    (!key?.championName || recordedChampionId(key.championName) === champion) &&
     !review.participants?.some((other) => other !== local && other.participantKey === local.participantKey)
   const segments = verified ? reliableMinimapSegments(review).filter((segment) =>
     segment.gameId === recording.gameId && segment.participantKey === local.participantKey &&

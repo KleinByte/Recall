@@ -184,6 +184,28 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks())
 
 describe("MatchSync", () => {
+  it("repairs a premature Practice summary once without adding a scored match", async () => {
+    const game = {
+      ...riftGame(42), queueId: 3140, gameMode: "PRACTICETOOL",
+      gameType: "CUSTOM_GAME", gameDuration: 0,
+    }
+    const client = new FakeClient([game])
+    const sync = new MatchSync(client as never, repo, PUUID, participants)
+    expect(await sync.syncNow()).toMatchObject({ inserted: 1, lobbies: 0 })
+    client.setGames([{ ...game, gameDuration: 300 }])
+    expect(await sync.syncNow()).toMatchObject({
+      inserted: 0, repairedDurations: 1, lobbies: 0, postGameId: undefined,
+    })
+    expect(repo.getMatch(42, PUUID)).toMatchObject({
+      isMatched: 0, durationSecs: 300, goldPerMin: 2_400, csPerMin: 8, durationQuality: "source_reported",
+    })
+    expect(repo.hasPendingGrade(42, PUUID)).toBe(false)
+    client.setGames([{ ...game, gameDuration: 290 }])
+    expect((await sync.syncNow()).repairedDurations).toBeUndefined()
+    expect(repo.getMatch(42, PUUID)?.durationSecs).toBe(300)
+    expect(repo.getAllMatches(PUUID)).toEqual([])
+  })
+
   it("announces the just-finished match once without treating old imports as live records", async () => {
     const client = new FakeClient([aramGame(1)])
     const sync = new MatchSync(client as never, repo, PUUID)

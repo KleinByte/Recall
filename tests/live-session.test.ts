@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
   mergeInProgressSessionMetadata,
   needsInProgressMetadataRefresh,
@@ -14,6 +14,74 @@ const client = (responses: Record<string, unknown>) => ({
 })
 
 describe("readLiveSession", () => {
+  it("rejects a foreign local cell before publishing a draft or resolving names", async () => {
+    const api = client({
+      "/lol-gameflow/v1/session": { gameData: { gameId: 88 } },
+      "/lol-champ-select/v1/session": {
+        localPlayerCellId: 0,
+        myTeam: [
+          { cellId: 0, puuid: "next-owner", summonerId: 8 },
+          { cellId: 1, puuid: "mine", summonerId: 9 },
+        ],
+      },
+    })
+    const request = vi.spyOn(api, "request")
+    const live = await readLiveSession(api as never, "ChampSelect", "mine")
+    expect(live).toMatchObject({ ownerMismatch: true, allies: [], enemies: [] })
+    expect(live.gameId).toBeUndefined()
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    [{ cellId: 0, puuid: "mine" }, { cellId: 1, puuid: "other" }],
+    [{ cellId: 1, puuid: "other" }],
+    [{ cellId: 0, puuid: "00000000-0000-0000-0000-000000000000" }],
+    [{ cellId: 0, puuid: "other" }, { cellId: 0, puuid: "mine" }],
+  ].map((myTeam) => ({ myTeam })))("allows a matching or unresolved draft slot ($myTeam)", async ({ myTeam }) => {
+    const live = await readLiveSession(client({
+      "/lol-gameflow/v1/session": { gameData: { gameId: 88 } },
+      "/lol-champ-select/v1/session": { localPlayerCellId: 0, myTeam },
+    }) as never, "ChampSelect", "mine")
+    expect(live.ownerMismatch).toBeUndefined()
+    expect(live.gameId).toBe(88)
+  })
+
+  const teamOne = Array.from({ length: 5 }, (_, index) => ({ puuid: `one-${index}` }))
+  const teamTwo = Array.from({ length: 5 }, (_, index) => ({ puuid: `two-${index}` }))
+  it.each([
+    { teamOne, teamTwo, queue: { id: 420 } },
+    { teamOne: [{ puuid: "new" }], teamTwo: [], queue: { id: 0, type: "PRACTICETOOL" }, gameMode: "CLASSIC" },
+    { teamOne: [{ puuid: "new" }], teamTwo: [], queue: { id: 3140 } },
+    { playerChampionSelections: [{ puuid: "new" }], queue: { id: 3140 } },
+  ])("confirms an account switch when the known roster omits the owner ($queue)", async (roster) => {
+    const api = client({
+      "/lol-gameflow/v1/session": { gameData: { ...roster, gameId: 88 } },
+      "/lol-summoner/v1/current-summoner": { puuid: "new" },
+    })
+    const request = vi.spyOn(api, "request")
+    const live = await readLiveSession(api as never, "InProgress", "mine", {
+      requestTimeoutMs: 400, resolvePlayerNames: false,
+    })
+    expect(live).toMatchObject({ ownerMismatch: true, allies: [], enemies: [] })
+    expect(live.gameId).toBeUndefined()
+    expect(request).toHaveBeenCalledWith("/lol-summoner/v1/current-summoner", { timeoutMs: 400 })
+  })
+
+  it("preserves spectators and skips account probes for incomplete or redacted lineups", async () => {
+    for (const opponents of [teamTwo, teamTwo.slice(1), [...teamTwo.slice(1), { puuid: "" }]]) {
+      const api = client({
+        "/lol-gameflow/v1/session": { gameData: { gameId: 88, teamOne, teamTwo: opponents } },
+        "/lol-summoner/v1/current-summoner": { puuid: "mine" },
+      })
+      const request = vi.spyOn(api, "request")
+      const live = await readLiveSession(api as never, "InProgress", "mine")
+      expect(live.ownerMismatch).toBeUndefined()
+      expect(live.gameId).toBe(88)
+      expect(live.localPlayerCellId).toBeUndefined()
+      expect(request).toHaveBeenCalledTimes(opponents === teamTwo ? 2 : 1)
+    }
+  })
+
   it.each([
     [{ gameMode: "KIWI" }, "mayhem"],
     [{ gameMode: "KIWI_JADE" }, "mayhem"],

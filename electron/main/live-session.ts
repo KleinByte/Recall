@@ -2,7 +2,9 @@ import type { LcuClient } from "./lcu-client.js"
 import type { LiveGameSnapshot } from "./game-client.js"
 import type { TrackedMode } from "./matches/types.js"
 import { LEAGUE_CLASSIC_QUEUE_IDS, RANKED_CLASSIC_QUEUE_ID } from "./matches/eligibility.js"
-import { isArenaMatch, isMayhemMatch, isUrfMatch } from "../../src/shared/league-queues.js"
+import {
+  isArenaMatch, isMayhemMatch, isUrfMatch, PRACTICE_TOOL_QUEUE_ID,
+} from "../../src/shared/league-queues.js"
 
 export type LivePhase = "Idle" | "ChampSelect" | "InProgress"
 
@@ -19,6 +21,8 @@ export interface LivePlayer {
 
 export interface LiveSession {
   phase: LivePhase
+  /** Do not publish or persist this read until the signed-in account refreshes. */
+  ownerMismatch?: true
   gameId?: number
   queueId?: number
   queueName?: string
@@ -110,6 +114,11 @@ const text = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim().length > 0
     ? value.trim()
     : undefined
+
+function identifiedPuuid(value: unknown) {
+  const id = text(value)
+  return id && !/^[0-]+$/.test(id) ? id : undefined
+}
 
 function modeFor(queueId?: number, gameMode?: string, mapId?: number): TrackedMode | undefined {
   if ((queueId !== undefined && LEAGUE_CLASSIC_QUEUE_IDS.some((id) => id === queueId)) || gameMode === "JADE") {
@@ -234,6 +243,7 @@ export async function readLiveSession(
 ): Promise<LiveSession> {
   if (phase === "Idle") return idle()
 
+  const expectedOwner = identifiedPuuid(localPuuid)
   const requestOptions = { timeoutMs: options.requestTimeoutMs }
   const flow = await client.request<Record<string, any>>(
     "/lol-gameflow/v1/session",
@@ -287,6 +297,15 @@ export async function readLiveSession(
     result.allies = playerEntries(select.myTeam).map(player)
     result.enemies = playerEntries(select.theirTeam).map(player)
 
+    // Only the local cell identifies the signed-in player. Other cells can
+    // be hidden, incomplete, or temporarily duplicated during a draft update.
+    const localCell = result.localPlayerCellId
+    if (expectedOwner && localCell !== undefined && Number.isSafeInteger(localCell) && localCell >= 0) {
+      const locals = result.allies.filter((entry) => entry.cellId === localCell)
+      const reported = locals.length === 1 && identifiedPuuid(locals[0].puuid)
+      if (reported && reported !== expectedOwner) return { ...idle(), phase, ownerMismatch: true }
+    }
+
     // Ranked champion select intentionally hides teammate identities. In
     // queues where the client shows them, resolve missing Riot IDs through the
     // local summoner endpoint instead of spending Web API requests.
@@ -300,6 +319,24 @@ export async function readLiveSession(
   } else {
     const teamOne = roster(data.teamOne, 0)
     const teamTwo = roster(data.teamTwo, 100)
+    const players = teamOne.length || teamTwo.length
+      ? [...teamOne, ...teamTwo]
+      : roster(data.playerChampionSelections, 0)
+    const fullTeams = teamOne.length === 5 && teamTwo.length === 5
+    const soloPractice = players.length === 1 && (queueId === PRACTICE_TOOL_QUEUE_ID ||
+      [gameMode, gameType].some((value) => value?.toUpperCase() === "PRACTICETOOL"))
+    if (expectedOwner && (fullTeams || soloPractice)) {
+      const ids = new Set(players.map((entry) => identifiedPuuid(entry.puuid)))
+      // Spectators also lack a roster slot. Only a current-summoner read
+      // can confirm an account switch, and partial rosters need no lookup.
+      if (ids.size === players.length && !ids.has(undefined) && !ids.has(expectedOwner)) {
+        const current = await client.request<{ puuid?: string }>(
+          "/lol-summoner/v1/current-summoner", requestOptions,
+        ).catch(() => undefined)
+        const reported = identifiedPuuid(current?.puuid)
+        if (reported && reported !== expectedOwner) return { ...idle(), phase, ownerMismatch: true }
+      }
+    }
     const localIsTeamTwo = localPuuid && teamTwo.some((entry) => entry.puuid === localPuuid)
 
     if (localIsTeamTwo) {
@@ -330,10 +367,9 @@ export async function readLiveSession(
 
     // Some older gameflow payloads omit team rosters but retain selections.
     if (result.allies.length === 0 && result.enemies.length === 0) {
-      const selections = roster(data.playerChampionSelections, 0)
       result.allies = options.resolvePlayerNames === false
-        ? selections
-        : await resolveNames(client, selections, options.requestTimeoutMs)
+        ? players
+        : await resolveNames(client, players, options.requestTimeoutMs)
       const selectedLocal = localPuuid && result.allies.find(
         (entry) => entry.puuid === localPuuid,
       )

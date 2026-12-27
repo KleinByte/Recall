@@ -1,6 +1,7 @@
 export const ARENA_QUEUE_IDS = [1700, 1704, 1710, 1740, 1750] as const
 export const MAYHEM_QUEUE_IDS = [2400, 2410, 2450, 3270, 3280, 4400] as const
 export const URF_QUEUE_IDS = [900, 1900, 3150] as const
+export const PRACTICE_TOOL_QUEUE_ID = 3140
 export type AugmentMode = "mayhem" | "arena"
 
 interface QueueMetadata {
@@ -8,6 +9,13 @@ interface QueueMetadata {
   queueId?: number
   queueName?: string
   mapId?: number
+}
+
+/** A custom lobby can still report the standard CLASSIC game mode. */
+export function isCustomOrPractice(session: QueueMetadata & { gameType?: string }) {
+  return session.queueId === PRACTICE_TOOL_QUEUE_ID ||
+    [session.gameMode, session.gameType].some((value) =>
+      /^(PRACTICETOOL|CUSTOM_GAME|CUSTOM)$/i.test(value?.trim() ?? ""))
 }
 
 /** The client and Match-V5 may supply different subsets of these fields. */

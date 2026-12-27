@@ -7,6 +7,7 @@ import { championIconUrl, championNameById } from "../helpers/format"
 import type { Champion } from "../types/lol"
 import type { ChampionStatus } from "../types/stats"
 import type { LiveSession } from "../types/live"
+import { isCustomOrPractice } from "../shared/league-queues"
 
 const props = defineProps<{ champions: Champion[] | null }>()
 const events = useApiEvents()
@@ -34,7 +35,7 @@ onMounted(() => {
     const local = live.allies.find((player) => player.cellId === live.localPlayerCellId)
     const selected = live.phase === "ChampSelect"
       ? local?.championId || local?.championPickIntent || null : null
-    const nextMode = live.gameMode ?? live.mode
+    const nextMode = isCustomOrPractice(live) ? "custom" : live.gameMode ?? live.mode
     if (selected === championId.value && draftMode !== nextMode) void refresh(selected)
     draftMode = nextMode
     championId.value = selected

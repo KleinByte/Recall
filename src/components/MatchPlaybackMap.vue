@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import MapReviewPopout from "./review/MapReviewPopout.vue"
 import { championIconUrl } from "../helpers/format"
 import { playbackWorldObjectiveIconUrl } from "../helpers/game-assets"
@@ -135,11 +135,13 @@ const firstTimelinePositionTimestamp = computed(() => Math.min(
     isUsableMapPosition(participant.position, mapId.value),
   ) ? [frame.timestamp] : []),
 ))
-const firstPositionTimestamp = computed(() => Math.min(
-  firstTimelinePositionTimestamp.value,
-  ...reliableCvSegments.value.map((segment) => segment.startTimeMs),
-  campClears.value[0]?.clearedAtMs ?? Number.POSITIVE_INFINITY,
-))
+const firstPositionTimestamp = computed(() => props.practice
+  ? practiceWindows.value[0]?.start ?? campClears.value[0]?.clearedAtMs ?? Number.POSITIVE_INFINITY
+  : Math.min(
+      firstTimelinePositionTimestamp.value,
+      ...reliableCvSegments.value.map((segment) => segment.startTimeMs),
+      campClears.value[0]?.clearedAtMs ?? Number.POSITIVE_INFINITY,
+    ))
 const coverage = computed(() => playbackCoverage(
   frames.value,
   players.value.map((participant) => participant.participantId),
@@ -148,7 +150,8 @@ const coverage = computed(() => playbackCoverage(
 const timelineAvailable = computed(() =>
   coverage.value.positionedFrames >= 2 && coverage.value.positionedParticipants > 0,
 )
-const cvAvailable = computed(() => mappedCvParticipantIds.value.length > 0)
+const cvAvailable = computed(() => props.practice
+  ? practiceWindows.value.length > 0 : mappedCvParticipantIds.value.length > 0)
 const campEvidenceAvailable = computed(() => campClears.value.length > 0)
 const available = computed(() =>
   timelineAvailable.value || cvAvailable.value || campEvidenceAvailable.value,
@@ -167,6 +170,13 @@ const playback = usePlaybackClock({
 })
 const playbackTime = playback.time
 const playing = playback.playing
+onMounted(() => {
+  // A saved sighting can land inside a death window or fail route validation.
+  // Start on the first frame that can actually be shown, once per recording.
+  if (props.practice && !props.timestamp && Number.isFinite(firstPositionTimestamp.value)) {
+    setTimestamp(firstPositionTimestamp.value)
+  }
+})
 // Interpolate inside observed practice runs, never between disconnected sightings.
 const currentPositions = computed(() => new Map(
   unifiedPlaybackPositionsAt({
@@ -449,6 +459,7 @@ function seek(event: Event) {
 }
 
 function scrubberKey(event: KeyboardEvent) {
+  if (event.altKey || event.metaKey || event.ctrlKey) return
   // Keep one-second keyboard increments without rounding the thumb away
   // from fractional-second camp clears and short recorded positions.
   if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return
@@ -478,6 +489,7 @@ function skip(delta: number) {
 }
 
 function handleKeyboard(event: KeyboardEvent) {
+  if (event.altKey || event.metaKey || event.ctrlKey) return
   if (event.target instanceof HTMLInputElement ||
       event.target instanceof HTMLSelectElement) return
   if (event.code === "Space" && !(event.target instanceof HTMLButtonElement) &&

@@ -150,6 +150,36 @@ describe("applyMigrations", () => {
     db.close()
   })
 
+  it("keeps v37 Practice and custom recordings out of matched history without changing grades", () => {
+    const db = new Database(":memory:")
+    for (const migration of migrations.slice(0, 37)) executeMigration(db, migration)
+    db.pragma("user_version = 37")
+    const repo = new MatchesRepository(db)
+    const puuid = "practice-owner"
+    const game = (gameId: number, queueId: number, gameMode: string, gameType?: string) =>
+      buildMatchRow({
+        gameId, puuid, queueId, gameMode, gameType, mapId: 11, mode: "sr_normal",
+        modeFamily: "sr", isMatched: 1, isRanked: 1,
+      })
+    repo.insertMany([
+      game(1, 3140, ""), game(2, 0, " PracticeTool ", "MATCHED_GAME"),
+      game(3, 4310, "CLASSIC", "custom_game"), game(4, 0, "CLASSIC", "PracticeTool"),
+      game(5, 420, "CLASSIC", "MATCHED_GAME"),
+      { ...game(6, 2400, "KIWI", "CUSTOM_GAME"), mapId: 12, mode: "other", modeFamily: "other" },
+      game(7, 0, "Custom", "MATCHED_GAME"),
+    ])
+    storeLegacyMatchGrade(db, { gameId: 1, puuid, grade: "B", score: 0 })
+    applyMigrations(db)
+    expect(repo.countMatches(puuid)).toBe(7)
+    expect(repo.getAllMatches(puuid).map((row) => row.gameId)).toEqual([5])
+    expect(repo.getSummary({ puuid }).games).toBe(1)
+    expect(db.prepare("SELECT game_id FROM matches WHERE is_ranked = 1").pluck().all()).toEqual([5])
+    expect(db.prepare("SELECT grade, grade_score FROM matches WHERE game_id = 1").get())
+      .toEqual({ grade: "B", grade_score: 0 })
+    expect(db.prepare("SELECT * FROM pending_match_grades").all()).toEqual([])
+    db.close()
+  })
+
   it("repairs v37 URF and Mayhem fallbacks without moving ready grades between modes", () => {
     const db = new Database(":memory:")
     for (const migration of migrations.slice(0, 37)) executeMigration(db, migration)

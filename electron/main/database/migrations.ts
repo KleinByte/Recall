@@ -2589,6 +2589,9 @@ export const migrations: Migration[] = [
       WHEN NEW.status = 'ready' BEGIN ${queueGradeV38} END;
       CREATE TRIGGER queue_updated_timeline_grade AFTER UPDATE OF data_sha256 ON match_timeline_sources
       WHEN NEW.status = 'ready' BEGIN ${queueGradeV38} END;
+      CREATE TRIGGER queue_changed_duration_grade AFTER UPDATE OF duration_secs ON matches
+      WHEN OLD.duration_secs <> NEW.duration_secs AND NEW.is_matched = 1
+      BEGIN ${queueGradeV38} END;
 
       -- Canonical Grade and RVI commit in one transaction. A failed RVI
       -- write also rolls back this acknowledgement, including during rebuild.
@@ -2601,9 +2604,11 @@ export const migrations: Migration[] = [
       -- Match summaries are insert-once. Apply the 16.24 queue corrections
       -- to existing databases too, preserving every game and frozen Grade.
       UPDATE matches SET is_matched = 0, is_ranked = 0
-        WHERE queue_id IN (860, 4210, 4220, 4240, 4250, 4260, 4320, 4321)
+        WHERE (queue_id IN (860, 3140, 4210, 4220, 4240, 4250, 4260, 4320, 4321)
+            OR UPPER(TRIM(game_mode)) IN ('CUSTOM_GAME', 'CUSTOM', 'PRACTICETOOL')
+            OR UPPER(TRIM(game_type)) IN ('CUSTOM_GAME', 'CUSTOM', 'PRACTICETOOL'))
           AND (is_matched <> 0 OR is_ranked <> 0);
-      UPDATE matches SET is_ranked = 1 WHERE queue_id = 4310 AND is_ranked <> 1;
+      UPDATE matches SET is_ranked = 1 WHERE queue_id = 4310 AND is_matched = 1 AND is_ranked <> 1;
 
       -- 16.24 queue IDs also identify games with missing mode or map data.
       -- Restrict repairs to the old fallback modes and compatible maps.
@@ -2613,7 +2618,8 @@ export const migrations: Migration[] = [
           AND ${ungradedModeV38};
       INSERT INTO pending_match_grades (game_id, puuid)
         SELECT game_id, puuid FROM matches
-        WHERE queue_id IN (2400, 2410, 2450, 3270, 3280, 4400) AND mode IN ('aram', 'other')
+        WHERE is_matched = 1 AND queue_id IN (2400, 2410, 2450, 3270, 3280, 4400)
+          AND mode IN ('aram', 'other')
           AND COALESCE(map_id, 0) IN (0, 12)
           AND ${ungradedModeV38};
       UPDATE matches SET mode = 'mayhem', mode_family = 'aram'

@@ -6,7 +6,8 @@ let reads = 0
 let snapshots = 0
 let socket
 
-globalThis.gameflowFixture = ({ phase, eventId, ...changes }) => {
+globalThis.gameflowFixture = ({ phase, eventId, signedInAs, ...changes }) => {
+  if (signedInAs) player.puuid = signedInAs
   Object.assign(game, changes)
   if (phase) {
     socket.emit("message", Buffer.from(JSON.stringify([
@@ -42,9 +43,10 @@ function body(path) {
       return {
         phase: "InProgress",
         gameData: {
-          gameId: game.gameId, gameMode: "CLASSIC", mapId: 11, queue: { id: 420 },
+          gameId: game.gameId, gameMode: game.practice ? "PRACTICETOOL" : "CLASSIC",
+          mapId: 11, queue: { id: game.practice ? 3140 : 420 },
           teamOne: [{ championId: 22, puuid: player.puuid }],
-          teamTwo: [{ championId: 84, puuid: "enemy" }],
+          teamTwo: game.practice ? [] : [{ championId: 84, puuid: "enemy" }],
         },
       }
     case "/liveclientdata/allgamedata":

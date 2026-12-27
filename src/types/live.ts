@@ -123,6 +123,7 @@ export interface LiveSession {
   isRanked?: boolean
   mode?: TrackedMode
   gameMode?: string
+  gameType?: string
   mapId?: number
   secondsRemaining?: number
   localPlayerCellId?: number

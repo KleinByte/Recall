@@ -116,6 +116,23 @@ describe("MatchesRepository", () => {
     })
   })
 
+  it("retries grading only after an invalid local clock is repaired and preserves independent conflicts", () => {
+    repo.insertMany([
+      buildMatchRow({ gameId: 81, durationSecs: 0, durationQuality: "invalid" }),
+      buildMatchRow({ gameId: 82, durationSecs: 700, durationQuality: "inconsistent" }),
+      buildMatchRow({ gameId: 83, durationSecs: 0, durationQuality: "invalid", riotMatchId: "NA1_83" }),
+      buildMatchRow({ gameId: 84, durationSecs: 701, durationQuality: "verified" }),
+    ])
+    expect(repo.storeSummaries([81, 82, 83, 84].map((gameId) => buildMatchRow({
+      gameId, durationSecs: 900, durationQuality: "source_reported",
+    })))).toEqual({ inserted: 0, repairedDurations: 1 })
+    expect(repo.getMatch(81, PUUID)).toMatchObject({ durationSecs: 900, durationQuality: "source_reported" })
+    expect(repo.getMatch(82, PUUID)).toMatchObject({ durationSecs: 700, durationQuality: "inconsistent" })
+    expect(repo.getMatch(83, PUUID)).toMatchObject({ durationSecs: 0, durationQuality: "invalid" })
+    expect(repo.getMatch(84, PUUID)).toMatchObject({ durationSecs: 701, durationQuality: "verified" })
+    expect([81, 82, 83, 84].filter((id) => repo.hasPendingGrade(id, PUUID))).toEqual([81])
+  })
+
   it("reconciles independent LCU summary and scoreboard durations before grading", () => {
     repo.insertMany([
       buildMatchRow({ gameId: 10, durationSecs: 1_200, durationQuality: "source_reported" }),

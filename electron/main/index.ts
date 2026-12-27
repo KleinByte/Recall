@@ -72,6 +72,7 @@ import {
 import { recordScopeForMatch } from "./matches/records.js"
 import { championsNeededFor } from "./challenges/champion-needs.js"
 import { championStatusFor } from "./challenges/pinned.js"
+import { isCustomOrPractice } from "../../src/shared/league-queues.js"
 import { LcuClient } from "./lcu-client.js"
 import { LcuDiscovery, type LcuCredentials } from "./lcu-discovery.js"
 import { LcuEvents as LcuEventStream } from "./lcu-events.js"
@@ -1709,7 +1710,8 @@ async function applyLifecycleEffect(
 
 function recheckLiveIdentity(win: BrowserWindow, runtime: ActiveGameRuntime) {
   if (runtime.checkingIdentity) return
-  const check = refreshLiveSession(win, "InProgress").finally(() => {
+  const phase = runtime.lifecycle.snapshot().stage === "champ_select" ? "ChampSelect" : "InProgress"
+  const check = refreshLiveSession(win, phase).finally(() => {
     if (runtime.checkingIdentity === check) runtime.checkingIdentity = undefined
   })
   runtime.checkingIdentity = check
@@ -2015,6 +2017,16 @@ function storeAssignedPositions(gameId: number | undefined) {
   assignedPositions.clear()
 }
 
+/** A sign-in can change without replacing the client process. Stop writes
+ * immediately but let current-summoner confirm a switch before restarting. */
+async function suspendMismatchedOwner(win: BrowserWindow, runtime: ActiveGameRuntime, active: Session) {
+  if (runtime !== activeGame || active !== session) return
+  runtime.conflictingIdentity = true
+  clearLiveSession(win)
+  trackMinimapTelemetry(runtime.minimapTelemetry.stop())
+  await snapshotAccountProfile(win, active)
+}
+
 /** Reads a new, self-contained live snapshot without letting stale requests win. */
 async function refreshLiveSession(
   win: BrowserWindow,
@@ -2040,6 +2052,7 @@ async function refreshLiveSession(
     if (revision !== liveRevision || session !== lcuSession ||
         activeGame !== runtime) return
 
+    if (fresh.ownerMismatch) return await suspendMismatchedOwner(win, runtime, lcuSession)
     if (runtime.conflictingIdentity && !fresh.gameId) return
     // A repeated game ID after a conflicting signal permits another port
     // probe. Resume image capture only with a fresh, consistent game clock.
@@ -2160,6 +2173,12 @@ async function refreshLiveGameData(win: BrowserWindow) {
   try {
     try {
       const game = await readLiveGameSnapshot(runtime.gameClient)
+      // An optional, concurrent metadata read can reveal an account switch.
+      // Port 2999 has no PUUID. Resolve that conflict before saving its data.
+      if (expectedGameId && lcuSession && (await metadataTask)?.ownerMismatch) {
+        if (stillCurrent()) await suspendMismatchedOwner(win, runtime, lcuSession)
+        return
+      }
       if (stillCurrent()) {
         // Port 2999 has no match ID. A new process can return a fresh clock
         // before League emits any gameflow transition, even after reconnect.
@@ -2213,6 +2232,7 @@ async function refreshLiveGameData(win: BrowserWindow) {
     const fresh = await metadataTask
     if (!fresh || !stillCurrent() || session !== lcuSession ||
         runtime.lifecycle.snapshot().stage === "ending") return
+    if (fresh.ownerMismatch && lcuSession) return await suspendMismatchedOwner(win, runtime, lcuSession)
     const refreshed = confirmLiveMetadata(runtime, fresh)
     const effect = runtime.lifecycle.observeSession("InProgress", refreshed.gameId)
     if (effect.type === "finalize") {
@@ -2285,7 +2305,9 @@ async function catchFinishedGame(win: BrowserWindow) {
       if (session !== active || collectionDisabled()) return { inserted: 0 }
       await snapshotAccountProfile(win, active)
       if (session !== active || collectionDisabled()) return { inserted: 0 }
-      if (result.inserted || result.lobbies || result.graded) await afterSync(win, active, result)
+      if (result.inserted || result.lobbies || result.graded || result.repairedDurations) {
+        await afterSync(win, active, result)
+      }
 
       return result
     }, undefined, abort.signal)
@@ -2514,7 +2536,7 @@ async function publishSyncResult(
   if (cutoverEnrichmentComplete) await ensureRecallFrozen(win, { active, timelines })
   if (!isCurrent()) return
 
-  if (result.inserted || result.lobbies || result.graded) {
+  if (result.inserted || result.lobbies || result.graded || result.repairedDurations) {
     broadcast(win, "stats:updated", result)
     if (!result.inserted) broadcast(win, "review:updated")
   }
@@ -2570,7 +2592,9 @@ async function snapshotAccountProfile(win: BrowserWindow, active: Session) {
       () => !collectionDisabled() && session === active,
     )
     if (result.state === "account_changed") {
-      const generation = stopSession(win, { preserveActiveGame: true })
+      // The old capture belongs to a different owner. Discovery disconnects
+      // still preserve the runtime for a reconnect by the same account.
+      const generation = stopSession(win)
       void startSession(win, active.credentials, generation)
       return
     }
@@ -3124,10 +3148,11 @@ function registerIpc(win: BrowserWindow) {
       const puuid = withPuuid().puuid
       const all = getRepository().getAllMatches(puuid)
         .filter((match) => match.mode === mode)
+      const pins = isCustomOrPractice(liveSession) ? [] : readPinned()
       const candidates: RecommendationCandidate[] = await Promise.all(
         championIds.map(async (championId) => {
           const statuses = await Promise.resolve(
-            readPinned().flatMap((id) => {
+            pins.flatMap((id) => {
               const challenge = getChallenges().getById(id, puuid)
               if (!challenge) return []
               const status = championStatusFor(challenge, championId, mode)
@@ -3594,6 +3619,7 @@ function registerIpc(win: BrowserWindow) {
   ipcMain.handle(
     "challenges:champion-status",
     (_event, championId: number) => {
+      if (isCustomOrPractice(liveSession)) return []
       const pinned = readPinned()
       if (pinned.length === 0) return []
 

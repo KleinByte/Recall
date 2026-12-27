@@ -6,6 +6,7 @@ import {
 } from "../../../src/helpers/time-contract-core.js"
 import { isCompleteGradeLobby, terminatedMatch } from "../matches/eligibility.js"
 import { canonicalChampionId } from "../matches/match-grade-taxonomy.js"
+import { PRACTICE_TOOL_QUEUE_ID } from "../../../src/shared/league-queues.js"
 import { continuousObservationPair } from "../pathing/path-reconstructor.js"
 import { DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE } from "../../../src/shared/minimap/path-processing.js"
 import { verifiedPracticeClear, type PracticeRecording } from "../../../src/shared/minimap/review.js"
@@ -184,7 +185,8 @@ for (const { id, name, assetKey } of portraitManifest.champions) {
 }
 const knownChampionIds = new Set(championIds.values())
 
-const practiceMatch = "m.game_mode = 'PRACTICETOOL' AND m.map_id = 11 AND m.mode_family = 'sr'"
+const practiceMatch = `(UPPER(TRIM(m.game_mode)) = 'PRACTICETOOL' OR m.queue_id = ${PRACTICE_TOOL_QUEUE_ID})
+  AND m.map_id = 11 AND m.mode_family = 'sr'`
 const trackChunkColumns = `
   game_id AS gameId, puuid, participant_key AS participantKey,
   champion_name AS championName, team, is_local AS isLocal,

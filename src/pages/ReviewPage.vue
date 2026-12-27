@@ -310,6 +310,7 @@ watch(completeSides, (complete) => {
   if (!complete && matchTab.value === "probability") matchTab.value = "timeline"
 })
 const practiceRecordings = shallowRef<PracticeRecording[]>([])
+const practiceUpdate = shallowRef<{ gameId: number }>()
 let practiceSequence = 0
 async function refreshPracticeRecordings() {
   const sequence = ++practiceSequence
@@ -491,10 +492,10 @@ onMounted(() => {
       }).catch((error) => console.warn("Could not cache augment catalog", error))
     }
   })
-  events.on("stats:updated", (change?: { inserted?: number; source?: string }) => {
+  events.on("stats:updated", (change?: { inserted?: number; repairedDurations?: number; source?: string }) => {
     // New League matches can change session boundaries while an older review is open.
     // Riot imports already send an unscoped review refresh.
-    if ((change?.inserted ?? 0) > 0) void refreshPracticeRecordings()
+    if ((change?.inserted ?? 0) > 0 || change?.repairedDurations) void refreshPracticeRecordings()
     if ((change?.inserted ?? 0) > 0 && change?.source !== "riot-api" && review.value) void loadSessions()
   })
   events.on("review:updated", (updatedGameId?: number) => {
@@ -508,6 +509,7 @@ onMounted(() => {
     if (review.value?.match.gameId === gameId) void loadMinimapReview(gameId)
   })
   events.on("minimap:pathing-updated", (gameId: number) => {
+    practiceUpdate.value = { gameId }
     void refreshPracticeRecordings()
     if (review.value?.match.gameId === gameId) void loadMinimapReview(gameId)
   })
@@ -1043,6 +1045,7 @@ onMounted(() => {
     <PracticePlaybackPanel
       v-else-if="tab === 'practice'"
       :recordings="practiceRecordings"
+      :updated="practiceUpdate"
       :champions="champions"
     />
 

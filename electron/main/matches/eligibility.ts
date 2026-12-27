@@ -1,6 +1,7 @@
 import type { LcuGame } from "./types.js"
 import type { QueueInfo } from "./queues.js"
 import { MAX_ANALYTIC_MATCH_DURATION_SECS } from "../../../src/helpers/time-contract-core.js"
+import { isCustomOrPractice } from "../../../src/shared/league-queues.js"
 
 export type MatchEligibilityReason =
   | "eligible"
@@ -197,11 +198,14 @@ export function isLeagueClassicQueue(
 }
 
 export function isEligibleMatch(game: LcuGame, queue?: QueueInfo): boolean {
+  // Match-V5 may omit gameType and gameMode. Queue 3140 is Multiplayer
+  // Practice Tool Custom even when the client queue catalog is unavailable.
+  const category = queue?.gameSelectCategory?.trim().toUpperCase()
   return (
-    game.gameType === "MATCHED_GAME" &&
-    game.gameMode?.toUpperCase() !== "PRACTICETOOL" &&
-    queue?.gameMode?.toUpperCase() !== "PRACTICETOOL" &&
-    queue?.gameSelectCategory !== "kVersusAI" &&
+    game.gameType?.trim().toUpperCase() === "MATCHED_GAME" &&
+    !isCustomOrPractice(game) &&
+    (!queue || !isCustomOrPractice({ queueId: queue.id, gameMode: queue.gameMode })) &&
+    category !== "KTRAINING" && category !== "KVERSUSAI" &&
     !isBotQueue(game.queueId, [queue?.name, queue?.description].filter(Boolean).join(" "))
   )
 }

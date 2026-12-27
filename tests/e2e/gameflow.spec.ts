@@ -11,7 +11,10 @@ const require = createRequire(import.meta.url)
 const Database = require("better-sqlite3-node") as typeof import("better-sqlite3")
 const fixture = fileURLToPath(new URL("./fixtures/gameflow-app.mjs", import.meta.url))
 
-type Update = { gameId?: number; time?: number; level?: number; phase?: string; eventId?: number }
+type Update = {
+  gameId?: number; time?: number; level?: number; phase?: string; eventId?: number
+  signedInAs?: string; practice?: boolean
+}
 type Control = (changes: Update) => { reads: number; snapshots: number }
 
 test("a restarted game waits for identity, survives a missed end event and quits during backoff", async () => {
@@ -86,6 +89,20 @@ test("a restarted game waits for identity, survives a missed end event and quits
         await expect.poll(snapshots).toEqual([first, second, third, { id: 184, t: 4_000 }])
         expect(new ActiveGameRepository(db).get("test-player")?.lifecycle)
           .toMatchObject({ gameId: 184, stage: "tracking" })
+
+        // League can sign in a new account without changing the lockfile.
+        // The first Practice frame must belong to the new account only.
+        await send({ signedInAs: "second-account", practice: true,
+          gameId: 185, time: 62, level: 3, phase: "InProgress", eventId: 185 })
+        const owners = () => db.prepare(
+          "SELECT DISTINCT puuid FROM live_game_snapshots WHERE game_id = 185",
+        ).pluck().all()
+        await expect.poll(owners, { timeout: 15_000 }).toEqual(["second-account"])
+        expect(new ActiveGameRepository(db).get("test-player")).toBeUndefined()
+        expect(new ActiveGameRepository(db).get("second-account")?.lifecycle)
+          .toMatchObject({ gameId: 185, stage: "tracking" })
+        expect(db.prepare("SELECT count(*) FROM live_game_snapshots WHERE game_id = 184 AND game_time_ms = 62000")
+          .pluck().get()).toBe(0)
         expect(errors).toEqual([])
       } finally {
         db.close()

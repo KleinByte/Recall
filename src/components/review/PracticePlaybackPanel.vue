@@ -3,7 +3,6 @@ import { computed, ref, shallowRef, watch } from "vue"
 import { api } from "../../helpers/api"
 import { formatDisplayDateTime } from "../../helpers/display-time"
 import { championIconUrl, championNameById, formatDuration } from "../../helpers/format"
-import { practiceMapEvidence } from "../../helpers/unified-playback"
 import type { PracticePlayback, PracticeRecording } from "../../shared/minimap/review"
 import type { Champion } from "../../types/lol"
 import JungleClearTimelineSummary from "../../features/minimap-telemetry/JungleClearTimelineSummary.vue"
@@ -11,7 +10,11 @@ import MatchPlaybackMap from "../MatchPlaybackMap.vue"
 import Button from "../ui/Button.vue"
 import EmptyState from "../ui/EmptyState.vue"
 
-const props = defineProps<{ recordings: PracticeRecording[]; champions: Champion[] | null }>()
+const props = defineProps<{
+  recordings: PracticeRecording[]
+  champions: Champion[] | null
+  updated?: { gameId: number }
+}>()
 const selectedId = ref<number>()
 const recording = computed(() => props.recordings.find((row) => row.gameId === selectedId.value))
 const playback = shallowRef<PracticePlayback>()
@@ -24,11 +27,18 @@ watch(() => props.recordings, (rows) => {
   if (!rows.some((row) => row.gameId === selectedId.value)) selectedId.value = rows[0]?.gameId
 }, { immediate: true })
 
-watch([selectedId, retry], async ([gameId], _, onCleanup) => {
+watch(() => props.updated, (update) => {
+  if (update && update.gameId === selectedId.value) retry.value++
+})
+
+watch([selectedId, retry, () => recording.value?.durationSecs, () => recording.value?.championId,
+  () => recording.value?.playedAt], async ([gameId], _, onCleanup) => {
   let active = true
   onCleanup(() => { active = false })
-  playback.value = undefined
-  timestamp.value = 0
+  if (playback.value?.recording.gameId !== gameId) {
+    playback.value = undefined
+    timestamp.value = 0
+  }
   error.value = ""
   if (gameId === undefined) return
   try {
@@ -38,12 +48,10 @@ watch([selectedId, retry], async ([gameId], _, onCleanup) => {
       error.value = "The saved recording no longer matches this selection."
       return
     }
-    const evidence = practiceMapEvidence(data.recording, data)?.review
-    if (!evidence?.segments.length && !evidence?.campClears.length) {
+    if (!data.segments.length && !data.campClears.length) {
       error.value = "No reliable positions or camp clears were saved for this run."
       return
     }
-    timestamp.value = evidence.segments[0]?.startTimeMs ?? evidence.campClears[0].clearedAtMs
     playback.value = data
   } catch (cause) {
     if (!active) return

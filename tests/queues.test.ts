@@ -3,6 +3,7 @@ import { classifyMatch } from "../electron/main/matches/classify.js"
 import { isEligibleMatch } from "../electron/main/matches/eligibility.js"
 import { indexQueues, type QueueInfo } from "../electron/main/matches/queues.js"
 import type { LcuGame } from "../electron/main/matches/types.js"
+import { mapRiotMatch } from "../electron/main/riot/match-mapper.js"
 
 const game = (overrides: Partial<LcuGame> = {}): LcuGame =>
   ({
@@ -30,9 +31,23 @@ const queue = (overrides: Partial<QueueInfo> = {}): QueueInfo => ({
 })
 
 describe("indexQueues", () => {
-  it("never treats a Practice Tool recording as a scored game if the source defaults to matched", () => {
-    expect(isEligibleMatch(game({ queueId: 3140, gameMode: "PRACTICETOOL" }))).toBe(false)
-    expect(isEligibleMatch(game({ queueId: 3140 }), queue({ id: 3140, gameMode: "PRACTICETOOL" }))).toBe(false)
+  it("rejects Practice and custom games even with mixed case or incomplete metadata", () => {
+    expect(isEligibleMatch(game({ queueId: 3140, gameMode: "" }))).toBe(false)
+    expect(isEligibleMatch(game({ queueId: 0, gameMode: " PracticeTool " }))).toBe(false)
+    expect(isEligibleMatch(game({ gameType: "custom_game" }))).toBe(false)
+    expect(isEligibleMatch(game({ gameMode: "Custom" }))).toBe(false)
+    expect(isEligibleMatch(game(), queue({ gameMode: "practicetool" }))).toBe(false)
+    expect(isEligibleMatch(game(), queue({ gameSelectCategory: "kTraining" }))).toBe(false)
+    expect(isEligibleMatch(game(), queue({ gameSelectCategory: "kPvP" }))).toBe(true)
+  })
+
+  it("keeps Match-V5's default game type from admitting Practice without a queue catalog", () => {
+    const mapped = (queueId: number) => mapRiotMatch({
+      info: { gameId: 19, gameDuration: 1200, mapId: 11, queueId,
+        participants: [{ participantId: 1, puuid: "owner", championId: 20, teamId: 100 }] },
+    }, "owner")
+    expect(mapped(3140)?.match.isMatched).toBe(0)
+    expect(mapped(400)?.match.isMatched).toBe(1)
   })
 
   it("keys the client's queue list by id", () => {

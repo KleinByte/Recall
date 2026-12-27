@@ -143,11 +143,33 @@ describe("Practice Tool map evidence", () => {
     expect(data?.review.segments).toEqual([observed])
   })
 
+  it.each([
+    { championId: 20, name: "Nunu & Willump", alias: "Nunu" },
+    { championId: 62, name: "Wukong", alias: "MonkeyKing" },
+    { championId: 888, name: "Renata Glasc", alias: "Renata" },
+  ])("accepts verified $name recordings stored with the $alias portrait key", ({ championId, name, alias }) => {
+    for (const [championName, participantKey] of [
+      [alias, local.participantKey],
+      [name, `ally:slot:0:${alias.toLowerCase()}`],
+      [alias, `ally:slot:0:${name.toLowerCase()}`],
+    ]) {
+      const data = practiceMapEvidence({ ...recording, championId }, {
+        participants: [{ ...local, participantKey, championName }],
+        segments: [{ ...observed, participantKey }],
+        campClears: [],
+      })
+      expect(data?.participants[0]?.championId).toBe(championId)
+      expect(data?.bindings[0]?.participantKey).toBe(participantKey)
+    }
+  })
+
   it("rejects ambiguous, missing and contradictory local identities even when a path key matches", () => {
     for (const participants of [
       [], [{ ...local, isLocal: false }], [local, { ...local, participantKey: "another" }],
       [local, { ...local, isLocal: false }], [{ ...local, team: "enemy" as const }],
       [{ ...local, participantKey: "enemy:riot:local#na1" }],
+      [{ ...local, participantKey: "ally:slot:0:monkeyking" }],
+      [{ ...local, championName: "Renata" }],
       [{ ...local, participantKey: "ally:slot:0:ahri" }], [{ ...local, championName: "Ahri" }],
     ]) {
       const data = practiceMapEvidence(recording, {
@@ -216,6 +238,26 @@ describe("unified timeline and minimap playback", () => {
       { participantKey: "ally:slot:1:ahri", participantId: 2, reason: "team_champion" },
       { participantKey: "enemy:riot:shadow#na1", participantId: 6, reason: "riot_id" },
     ])
+  })
+
+  it("resolves portrait names against canonical and Classic numeric IDs before using team slots", () => {
+    const participants = [
+      { ...review.participants![1], participantKey: "ally:slot:1:nunu", championName: "Nunu" },
+      { ...review.participants![2], participantKey: "enemy:slot:0:wukong", championName: "MonkeyKing" },
+    ]
+    const roster = [{ ...scoreboard[0], championId: 60_020 }, scoreboard[1], { ...scoreboard[2], championId: 62 }]
+    expect(bindMinimapParticipants({ ...review, participants }, roster)).toEqual([
+      { participantKey: "ally:slot:1:nunu", participantId: 1, reason: "team_champion" },
+      { participantKey: "enemy:slot:0:wukong", participantId: 6, reason: "team_champion" },
+    ])
+  })
+
+  it("rejects a conflicting portrait alias even with a matching owner or slot", () => {
+    const participants = [
+      { ...review.participants![0], championName: "MonkeyKing" },
+      { ...review.participants![1], participantKey: "ally:slot:1:renata" },
+    ]
+    expect(bindMinimapParticipants({ ...review, participants }, scoreboard)).toEqual([])
   })
 
   it("keeps same-name Riot IDs on their own teams and respects their tags", () => {
