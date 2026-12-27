@@ -339,6 +339,30 @@ describe("champion marker precision", () => {
     } finally { detector.close() }
   })
 
+  it.each(["ally", "enemy"] as const)("keeps distinct strong %s boxes in a stack without duplicating an identity", async (team) => {
+    const canvas = frame(100, 100, [8, 10, 12, 255])
+    const detector = new OpenCvChampionDetector(await loadOpenCv())
+    detector.setTemplates(["Garen", "Zac"].map((championName, index) =>
+      createChampionMarkerTemplate({
+        participantKey: championName, championName, team, isLocal: false,
+      }, patternedIcon(15, index))))
+    const box = { centerX: 50 / 99, centerY: 50 / 99, width: 0.2, height: 0.2 }
+    const garen = { ...box, championKey: "garen", championName: "Garen", confidence: 0.96 }
+    const zac = { ...box, championKey: "zac", championName: "Zac", confidence: 0.5 }
+    try {
+      for (const offset of [0, 4]) {
+        const centerX = (50 + offset) / 99
+        const found = detector.detect({
+          frame: canvas, gameId: 7, gameTimeMs: 12_345 + offset * 250,
+          learnedDetections: [garen, { ...zac, centerX }, { ...zac, centerX: 52 / 99 }],
+        })
+        expect(found.observations.map((entry) => [entry.participantKey, entry.position.x]))
+          .toEqual([["Garen", expect.closeTo(box.centerX)], ["Zac", expect.closeTo(centerX)]])
+        expect(found.proposals.filter((entry) => entry.proposalSource === "model")).toHaveLength(2)
+      }
+    } finally { detector.close() }
+  })
+
   it("does not assign a single overlapping portrait to both teams from ring colour alone", async () => {
     const canvas = frame(100, 100, [8, 10, 12, 255])
     const icon = patternedIcon(15)

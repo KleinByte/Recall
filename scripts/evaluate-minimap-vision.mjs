@@ -280,7 +280,7 @@ async function main() {
   // Load the actual TypeScript modules without starting Electron or the Vite dev server.
   const server = await createServer({
     root, configFile: false, envFile: false, logLevel: "silent",
-    server: { middlewareMode: true, watch: null, hmr: false },
+    server: { middlewareMode: true, watch: null, hmr: false, ws: false },
     optimizeDeps: { noDiscovery: true, include: [] },
   })
   try {

@@ -426,9 +426,16 @@ export class OpenCvChampionDetector {
         if (input.diameter < this.options.minimumDiameter ||
             input.diameter > this.options.maximumDiameter) return
         const teamProposals = proposalsByTeam[input.team]
-        const existingIndex = teamProposals.findIndex((proposal) =>
-          Math.hypot(proposal.centerX - input.centerX, proposal.centerY - input.centerY) <=
-            Math.max(4, Math.min(input.diameter, proposal.footprint.diameterPx ?? input.diameter) * 0.32))
+        const existingIndex = teamProposals.findIndex((proposal) => {
+          // Teammates can stack just like opponents. Let roster assignment
+          // evaluate both identities when the model recognizes each strongly.
+          if (input.source === "model" &&
+              (input.modelConfidence ?? 0) >= STRONG_MODEL_CONFIDENCE &&
+              (proposal.modelConfidence ?? 0) >= STRONG_MODEL_CONFIDENCE &&
+              input.modelChampionKey !== proposal.modelChampionKey) return false
+          return Math.hypot(proposal.centerX - input.centerX, proposal.centerY - input.centerY) <=
+            Math.max(4, Math.min(input.diameter, proposal.footprint.diameterPx ?? input.diameter) * 0.32)
+        })
         const existing = teamProposals[existingIndex]
         if (existing && (input.source !== "model" ||
             (existing.modelConfidence ?? 0) >= (input.modelConfidence ?? 0))) return
