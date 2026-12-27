@@ -10,6 +10,7 @@ import type {
 export interface ChallengeSyncResult {
   total: number
   changed: number
+  unavailable?: boolean
 }
 
 /**
@@ -24,13 +25,21 @@ export interface ChallengeSyncResult {
  * request and no rows.
  */
 export class ChallengeSync {
+  private pending?: Promise<ChallengeSyncResult>
+
   constructor(
     private readonly client: LcuClient,
     private readonly repository: ChallengesRepository,
     private readonly puuid: string,
+    private readonly isCurrent: () => boolean = () => true,
   ) {}
 
-  async syncNow(now = Date.now()): Promise<ChallengeSyncResult> {
+  syncNow(now = Date.now()): Promise<ChallengeSyncResult> {
+    this.pending ??= this.syncSnapshot(now).finally(() => { this.pending = undefined })
+    return this.pending
+  }
+
+  private async syncSnapshot(now: number): Promise<ChallengeSyncResult> {
     let payload: Record<string, LcuChallenge>
 
     try {
@@ -40,11 +49,12 @@ export class ChallengeSync {
     } catch (error) {
       // A closed or busy client is normal; the next sync will pick this up.
       console.warn(`Challenge sync skipped: ${(error as Error).message}`)
-      return { total: 0, changed: 0 }
+      return { total: 0, changed: 0, unavailable: true }
     }
 
+    if (!this.isCurrent()) return { total: 0, changed: 0, unavailable: true }
     const rows = Object.values(payload ?? {})
-      .filter((challenge) => challenge && typeof challenge.id === "number")
+      .filter((challenge) => challenge && Number.isSafeInteger(challenge.id) && challenge.id > 0)
       .map((challenge) => mapChallengeRow(challenge, this.puuid, now))
 
     if (rows.length === 0) return { total: 0, changed: 0 }
@@ -52,9 +62,10 @@ export class ChallengeSync {
     const previous = this.repository.getProgressSnapshot(this.puuid)
     const history = this.changedRows(rows, previous, now)
 
-    this.repository.saveSnapshot(rows, history)
-
-    return { total: rows.length, changed: history.length }
+    // A champion list or milestone may change without a new score. Notify
+    // readers, but keep the progress history limited to value/level changes.
+    const changed = this.repository.saveSnapshot(rows, history)
+    return { total: rows.length, changed }
   }
 
   private changedRows(

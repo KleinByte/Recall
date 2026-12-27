@@ -14,6 +14,8 @@ import { api } from "../helpers/api"
 import { useApiEvents } from "../helpers/use-api-events"
 import { useCoalescedTask } from "../helpers/use-coalesced-task"
 import {
+  championVariantName,
+  championNameById,
   formatDecimal,
   formatPercent,
 } from "../helpers/format"
@@ -43,6 +45,7 @@ const MODES: { value: TrackedMode; label: string }[] = [
   { value: "sr_normal", label: "Normal" },
   { value: "sr_quickplay", label: "Quickplay" },
   { value: "sr_swiftplay", label: "Swiftplay" },
+  { value: "urf", label: "URF" },
   { value: "aram", label: "ARAM" },
   { value: "mayhem", label: "Mayhem" },
   { value: "league_classic", label: "League Classic" },
@@ -77,7 +80,7 @@ const rangeDays = ref<number | null>(null)
 const result = ref<"win" | "loss" | undefined>(undefined)
 const championId = ref<number | undefined>(undefined)
 const minRecallScore = ref<number | undefined>(undefined)
-const excludeRemakes = ref(true)
+const hideShortGames = ref(true)
 const sortBy = ref<MatchQuery["sortBy"]>("played_at")
 const sortDir = ref<"asc" | "desc">("desc")
 const bookmarked = ref(false)
@@ -92,7 +95,8 @@ const rows = ref<MatchRow[]>([])
 const total = ref(0)
 const summary = ref<StatsSummary | null>(null)
 const playedChampionIds = ref<number[]>([])
-const loading = ref(false)
+const loading = ref(true)
+const loadFailed = ref(false)
 
 const query = computed<MatchQuery>(() => ({
   modes: selectedModes.value.length ? selectedModes.value : undefined,
@@ -103,7 +107,7 @@ const query = computed<MatchQuery>(() => ({
   result: result.value,
   championIds: championId.value ? [championId.value] : undefined,
   minRecallScore: minRecallScore.value,
-  minDurationSecs: excludeRemakes.value ? 300 : undefined,
+  minDurationSecs: hideShortGames.value ? 300 : undefined,
   sortBy: sortBy.value,
   sortDir: sortDir.value,
   bookmarked: bookmarked.value || undefined,
@@ -112,20 +116,28 @@ const query = computed<MatchQuery>(() => ({
 }))
 
 async function load() {
+  const requestedQuery = query.value
+  const requestedPage = page.value
+  const requestedSize = pageSize.value
+  const stillCurrent = () => requestedQuery === query.value &&
+    requestedPage === page.value && requestedSize === pageSize.value
   loading.value = true
+  loadFailed.value = false
   try {
     const [pageResult, summaryResult] = await Promise.all([
-      api.listMatches(query.value, page.value, pageSize.value),
-      // The summary uses the same query, so it always describes these rows.
-      api.getSummary(query.value),
+      api.listMatches(requestedQuery, requestedPage, requestedSize),
+      api.getSummary(requestedQuery).catch(() => null),
     ])
-
+    // A late, server-clamped page must not reset a newer filter or page choice.
+    if (!stillCurrent()) return
     rows.value = pageResult.rows
     total.value = pageResult.total
     page.value = pageResult.page
     summary.value = summaryResult
   } catch (error) {
+    if (!stillCurrent()) return
     console.warn("Could not load match history", error)
+    loadFailed.value = true
     rows.value = []
     total.value = 0
     summary.value = null
@@ -134,36 +146,40 @@ async function load() {
   }
 }
 
-async function loadPlayedChampions() {
-  try {
-    playedChampionIds.value = await api.getPlayedChampionIds()
-  } catch {
-    playedChampionIds.value = []
+async function loadFilterOptions() {
+  const [played, storedTags] = await Promise.allSettled([
+    api.getPlayedChampionIds(),
+    api.listTags(),
+  ])
+  if (played.status === "fulfilled") playedChampionIds.value = played.value
+  if (storedTags.status === "fulfilled") {
+    tags.value = storedTags.value
+    if (!tags.value.some((tag) => tag.id === tagId.value)) tagId.value = undefined
   }
 }
 
 const refreshMatches = useCoalescedTask(load)
-const refreshChampionIds = useCoalescedTask(loadPlayedChampions)
+const refreshFilterOptions = useCoalescedTask(loadFilterOptions)
 
-onMounted(async () => {
-  await refreshChampionIds()
+function refreshHistory() {
+  void refreshFilterOptions()
   void refreshMatches()
-  events.on("stats:updated", () => {
-    void refreshChampionIds()
-    void refreshMatches()
-  })
-  events.on("lcu:status", () => void refreshMatches())
-  void api.listTags().then((rows) => { tags.value = rows })
-  events.on("review:updated", () => void refreshMatches())
+}
+
+onMounted(() => {
+  refreshHistory()
+  events.on("stats:updated", refreshHistory)
+  events.on("lcu:status", refreshHistory)
+  events.on("review:updated", refreshHistory)
 })
 
 // Any filter change starts again from the first page.
-watch(query, () => {
+watch([query, pageSize], () => {
   if (page.value !== 1) page.value = 1
   else void refreshMatches()
 })
 
-watch([page, pageSize], () => void refreshMatches())
+watch(page, () => void refreshMatches())
 
 const toggleMode = (mode: TrackedMode) => {
   selectedModes.value = selectedModes.value.includes(mode)
@@ -172,10 +188,11 @@ const toggleMode = (mode: TrackedMode) => {
 }
 
 const championOptions = computed(() => {
-  if (!props.champions) return []
-  const played = new Set(playedChampionIds.value)
-  return props.champions
-    .filter((champion) => played.has(champion.id))
+  return playedChampionIds.value
+    .map((id) => ({
+      id,
+      name: championVariantName(championNameById(props.champions, id), id),
+    }))
     .sort((a, b) => a.name.localeCompare(b.name))
 })
 
@@ -186,6 +203,7 @@ const hasFilters = computed(
     result.value !== undefined ||
     championId.value !== undefined ||
     minRecallScore.value !== undefined ||
+    hideShortGames.value ||
     bookmarked.value ||
     hasNotes.value ||
     tagId.value !== undefined,
@@ -197,6 +215,7 @@ const clearFilters = () => {
   result.value = undefined
   championId.value = undefined
   minRecallScore.value = undefined
+  hideShortGames.value = false
   bookmarked.value = false
   hasNotes.value = false
   tagId.value = undefined
@@ -227,6 +246,7 @@ const averageGrade = computed(() => recallGradeFromRecallScore(summary.value?.av
           class="chip"
           size="compact"
           :active="selectedModes.includes(mode.value)"
+          :aria-pressed="selectedModes.includes(mode.value)"
           @click="toggleMode(mode.value)"
         >
           {{ mode.label }}
@@ -287,16 +307,16 @@ const averageGrade = computed(() => recallGradeFromRecallScore(summary.value?.av
           class="dir"
           size="compact"
           icon-only
-          :title="sortDir === 'desc' ? 'Descending' : 'Ascending'"
-          :aria-label="sortDir === 'desc' ? 'Sort descending' : 'Sort ascending'"
+          :title="sortDir === 'desc' ? 'Sort ascending' : 'Sort descending'"
+          :aria-label="sortDir === 'desc' ? 'Sort ascending' : 'Sort descending'"
           @click="sortDir = sortDir === 'desc' ? 'asc' : 'desc'"
         >
           {{ sortDir === "desc" ? "↓" : "↑" }}
         </Button>
 
         <label class="toggle">
-          <input type="checkbox" v-model="excludeRemakes" />
-          <span>Hide remakes</span>
+          <input type="checkbox" v-model="hideShortGames" />
+          <span>Hide games under 5 min</span>
         </label>
 
         <label class="toggle">
@@ -352,13 +372,21 @@ const averageGrade = computed(() => recallGradeFromRecallScore(summary.value?.av
       />
     </Surface>
 
+    <EmptyState v-if="loadFailed" compact tone="warning" role="alert"
+      title="Match history unavailable"
+      :description="connected ? 'Try loading your saved games again.' : 'Connect the League client if you have not loaded an account yet.'">
+      <template #actions>
+        <Button size="compact" @click="refreshHistory">Retry</Button>
+      </template>
+    </EmptyState>
+    <EmptyState v-else-if="loading && !rows.length" compact role="status" title="Loading matches…" />
     <EmptyState
-      v-if="total === 0 && !loading"
+      v-else-if="total === 0"
       class="notice"
-      :title="hasFilters ? 'No matches for these filters' : 'No matches recorded yet'"
-      :description="hasFilters
+      :title="hasFilters && playedChampionIds.length ? 'No matches for these filters' : 'No matches recorded yet'"
+      :description="hasFilters && playedChampionIds.length
         ? 'Nothing recorded matches the current selection.'
-        : 'Recall records games as you play and keeps them permanently. Add a Riot API key in Settings to import every older match Riot still exposes; without one, the League client fallback provides 20 games.'"
+        : 'Play a game or import older matches in Settings. The League client provides the most recent 20 games.'"
     >
       <template v-if="hasFilters" #actions>
         <Button size="compact" @click="clearFilters">Clear filters</Button>

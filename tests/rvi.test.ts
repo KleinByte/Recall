@@ -4,6 +4,7 @@ import {
   clusterFights,
   effectiveSampleSize,
   halfLifeWeight,
+  weightedQuantile,
   type RviMatchObservation,
   type RviMetricObservation,
 } from "../electron/main/matches/rvi-contract.js"
@@ -57,6 +58,18 @@ function metric(
 }
 
 describe("RVI profile aggregation", () => {
+  it("retains weighted quantiles and effective evidence across very old subgroups", () => {
+    for (const scale of [1, halfLifeWeight(600, 1), 2 ** 1000]) {
+      const weights = [scale, scale * 2, scale * 2]
+      expect(effectiveSampleSize(weights)).toBeCloseTo(25 / 9)
+      const scores = weights.map((weight, index) => ({ value: 30 * index, weight }))
+      expect(weightedQuantile(scores, .5)).toBe(30)
+      expect(weightedQuantile(scores, 1)).toBe(60)
+    }
+    expect(effectiveSampleSize([0, 0])).toBe(0)
+    expect(weightedQuantile([{ value: 20, weight: 0 }], .5)).toBeNull()
+  })
+
   it("preserves the pure-caller bootstrap seed across the identity-only rename", () => {
     const oldRecipeId =
       "recall.grade.v3.radar-arms.2026-08-10.r2@calibration:compatibility-lobby-rank-r1"

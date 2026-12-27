@@ -113,14 +113,6 @@ export class PostGamePathingAnalysisService {
       values.push(observation)
       grouped.set(observation.participantKey, values)
     }
-    const segments = [...grouped.entries()].flatMap(([participantKey, points]) =>
-      this.reconstructor.buildSegments({
-        policy: input.policy,
-        gameId: input.gameId,
-        participantKey,
-        observations: points,
-      }))
-    const coverage = coverageFor(grouped.size, observations.length, segments)
     const inputHash = stableInputHash(observations)
     const existing = this.repository.findPathingAnalysis({
       gameId: input.gameId,
@@ -130,13 +122,22 @@ export class PostGamePathingAnalysisService {
       modelVersion: PATH_RECONSTRUCTION_MODEL_VERSION,
     })
     if (existing?.status === "complete") {
+      const { segments } = this.repository.getReview(input.gameId, input.puuid, existing.analysisId)
       return {
         analysisId: existing.analysisId,
         reused: true,
-        coverage,
-        segments: this.repository.getReview(input.gameId, input.puuid).segments,
+        coverage: coverageFor(grouped.size, observations.length, segments),
+        segments,
       }
     }
+    const segments = [...grouped.entries()].flatMap(([participantKey, points]) =>
+      this.reconstructor.buildSegments({
+        policy: input.policy,
+        gameId: input.gameId,
+        participantKey,
+        observations: points,
+      }))
+    const coverage = coverageFor(grouped.size, observations.length, segments)
     const analysisId = this.repository.startPathingAnalysis({
       gameId: input.gameId,
       puuid: input.puuid,
@@ -157,5 +158,31 @@ export class PostGamePathingAnalysisService {
 
   review(gameId: number, puuid: string): PathingReviewData {
     return this.repository.getReview(gameId, puuid)
+  }
+
+  /** Recover flushed tracks when capture stopped before post-game analysis. */
+  reviewHistory(gameId: number, puuid: string, context: {
+    livePhase: PathingPolicyContext["livePhase"]
+    gameActive: boolean
+    collectionDisabled: boolean
+  }): PathingReviewData {
+    const saved = this.review(gameId, puuid)
+    // Participants are read from this owner's persisted track chunks. Skip
+    // decoding entirely on normal reviews, or when only camp events exist.
+    if (saved.analysis?.status === "complete" || !saved.participants.length ||
+        context.collectionDisabled !== false || context.gameActive !== false ||
+        (context.livePhase !== "Idle" && context.livePhase !== "PostGame")) return saved
+    try {
+      if (!this.repository.canRepairPathing(gameId, puuid)) return saved
+      this.run({
+        gameId, puuid,
+        policy: { gameId, livePhase: "PostGame", matchCompleted: true },
+      })
+      return this.review(gameId, puuid)
+    } catch {
+      // Preserve independently recorded camp evidence even if a track is corrupt.
+      this.repository.deferPathingRepair(gameId, puuid)
+      return saved
+    }
   }
 }

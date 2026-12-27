@@ -1,3 +1,5 @@
+import { isArenaMatch } from "../../../src/shared/league-queues.js"
+
 export const TIMELINE_MAPPER_VERSION = 11
 
 export type CompactTimelineParticipantField =
@@ -24,7 +26,7 @@ export interface CompactTimelineFrame {
   ownerLevel: number
   ownerXp: number
   ownerCs: number
-  /** False when any expected participant lacks total-gold evidence. */
+  /** False unless both five-player sides and all their gold values are known. */
   teamGoldComplete?: boolean
   participants: CompactTimelineParticipantFrame[]
 }
@@ -286,14 +288,106 @@ function inferLevelEvents(
   return inferred
 }
 
+interface TimelineMatch {
+  queueId: number
+  gameMode: string
+}
+
+/** Arena transport teams are not competing sides. Neither they nor a partial
+ * roster can establish a gold lead, even when every recorded value is present. */
+function teamEconomy(rows: CompactTimelineParticipantFrame[], arena: boolean) {
+  const complete = !arena && rows.length === 10 &&
+    new Set(rows.map((row) => row.participantId)).size === 10 &&
+    rows.filter((row) => row.teamId === 100).length === 5 &&
+    rows.filter((row) => row.teamId === 200).length === 5 &&
+    rows.every((row) => Number.isSafeInteger(row.participantId) && row.participantId > 0 &&
+      hasFiniteNumber(row.totalGold) && row.totalGold >= 0 &&
+      !row.missingFields?.includes("totalGold"))
+  if (!complete) return { teamGoldComplete: false, blueGold: 0, redGold: 0 }
+  let blueGold = 0
+  let redGold = 0
+  for (const row of rows) {
+    if (row.teamId === 100) blueGold += row.totalGold
+    else redGold += row.totalGold
+  }
+  return { teamGoldComplete: true, blueGold, redGold }
+}
+
+/** Restore missing team facts from an improved scoreboard without discarding
+ * enriched events, live life intervals, or any of the original measurements. */
+export function repairTimelineRoster(
+  timeline: CompactTimeline,
+  participantTeams: ReadonlyMap<number, number>,
+  match: TimelineMatch,
+): CompactTimeline | undefined {
+  const arena = isArenaMatch(match)
+  let changed = arena && timeline.turningPoints.length > 0
+  const frames = timeline.frames.map((frame) => {
+    let restored = false
+    const participants = frame.participants.map((row) => {
+      if (row.teamId) return row
+      const teamId = participantTeams.get(row.participantId)
+      if (!teamId) return row
+      restored = true
+      return { ...row, teamId }
+    })
+    const incomplete = frame.teamGoldComplete === true &&
+      (participants.length !== 10 || participants.some((row) => !row.teamId))
+    if (!restored && !arena && !incomplete) return frame
+    const economy = teamEconomy(participants, arena)
+    if (!restored && frame.teamGoldComplete === economy.teamGoldComplete &&
+        frame.blueGold === economy.blueGold && frame.redGold === economy.redGold) return frame
+    changed = true
+    return { ...frame, participants, ...economy }
+  })
+  if (!changed) return
+  const events = timeline.events.map((event) => {
+    if (event.teamId || !event.participantId) return event
+    const teamId = participantTeams.get(event.participantId)
+    if (!teamId) return event
+    return { ...event, teamId }
+  })
+  return { ...timeline, frames, events, turningPoints: findTurningPoints(frames) }
+}
+
+/** Apply the same completeness contract when importing or remapping Match-V5 data. */
+export function completeMappedTimeline(
+  timeline: CompactTimeline,
+  participantIds: readonly number[],
+  durationSecs: number,
+  match?: TimelineMatch,
+): boolean {
+  const expected = new Set(participantIds.filter((id) =>
+    Number.isSafeInteger(id) && id > 0))
+  if (expected.size === 0 || expected.size !== participantIds.length || timeline.frames.length === 0) return false
+  // A complete individual timeline is useful even where side totals do not
+  // apply. Keep checking the original per-participant facts for normal games.
+  const arena = isArenaMatch(match)
+  for (const frame of timeline.frames) {
+    if (frame.participants.length !== expected.size ||
+        (!arena && expected.size === 10 && frame.teamGoldComplete === false)) return false
+    const seen = new Set<number>()
+    for (const row of frame.participants) {
+      if (!expected.has(row.participantId) || seen.has(row.participantId) ||
+          (!arena && row.missingFields?.includes("totalGold"))) return false
+      seen.add(row.participantId)
+    }
+  }
+  const lastTimestamp = timeline.frames.at(-1)?.timestamp
+  return typeof lastTimestamp === "number" && Number.isFinite(lastTimestamp) &&
+    lastTimestamp >= Math.max(0, durationSecs * 1_000 - 90_000)
+}
+
 export function mapTimeline(
   frames: RawFrame[],
   ownerParticipantId: number,
   participantTeams: ReadonlyMap<number, number>,
+  match?: TimelineMatch,
 ): CompactTimeline {
   const compactFrames: CompactTimelineFrame[] = []
   const events: CompactTimelineEvent[] = []
   const seenEvents = new Set<string>()
+  const arena = isArenaMatch(match)
 
   for (const frame of frames) {
     const timestamp = numberOrZero(frame.timestamp)
@@ -302,56 +396,38 @@ export function mapTimeline(
         ...participant,
         participantId: participant.participantId ?? Number(key),
       }))
-    const participantsById = new Map(participantFrames.map((participant) => [
-      numberOrZero(participant.participantId),
-      participant,
-    ]))
-    const expectedTeamParticipants = [...participantTeams.entries()]
-      .filter(([, teamId]) => teamId === 100 || teamId === 200)
-    const teamGoldComplete = expectedTeamParticipants.length > 0 &&
-      expectedTeamParticipants.every(([participantId]) =>
-        hasFiniteNumber(participantsById.get(participantId)?.totalGold))
-    let blueGold = 0
-    let redGold = 0
-    for (const participant of participantFrames) {
-      const gold = numberOrZero(participant.totalGold)
-      const teamId = participantTeams.get(numberOrZero(participant.participantId))
-      if (teamId === 100) blueGold += gold
-      if (teamId === 200) redGold += gold
-    }
     const owner = participantFrames.find(
       (participant) => participant.participantId === ownerParticipantId,
     )
+    const participants = participantFrames.map((participant) => {
+      const participantId = numberOrZero(participant.participantId)
+      return {
+        participantId,
+        teamId: participantTeams.get(participantId),
+        currentGold: numberOrZero(participant.currentGold),
+        totalGold: numberOrZero(participant.totalGold),
+        level: numberOrZero(participant.level),
+        xp: numberOrZero(participant.xp),
+        minionsKilled: numberOrZero(participant.minionsKilled),
+        jungleMinionsKilled: numberOrZero(participant.jungleMinionsKilled),
+        missingFields: participantMissingFields(participant),
+        position: participant.position &&
+          typeof participant.position.x === "number" &&
+          typeof participant.position.y === "number"
+          ? { x: participant.position.x, y: participant.position.y }
+          : undefined,
+      }
+    })
     compactFrames.push({
       timestamp,
-      blueGold,
-      redGold,
+      ...teamEconomy(participants, arena),
       ownerGold: numberOrZero(owner?.totalGold),
       ownerLevel: numberOrZero(owner?.level),
       ownerXp: numberOrZero(owner?.xp),
       ownerCs:
         numberOrZero(owner?.minionsKilled) +
         numberOrZero(owner?.jungleMinionsKilled),
-      participants: participantFrames.map((participant) => {
-        const participantId = numberOrZero(participant.participantId)
-        return {
-          participantId,
-          teamId: participantTeams.get(participantId),
-          currentGold: numberOrZero(participant.currentGold),
-          totalGold: numberOrZero(participant.totalGold),
-          level: numberOrZero(participant.level),
-          xp: numberOrZero(participant.xp),
-          minionsKilled: numberOrZero(participant.minionsKilled),
-          jungleMinionsKilled: numberOrZero(participant.jungleMinionsKilled),
-          missingFields: participantMissingFields(participant),
-          position: participant.position &&
-            typeof participant.position.x === "number" &&
-            typeof participant.position.y === "number"
-            ? { x: participant.position.x, y: participant.position.y }
-            : undefined,
-        }
-      }),
-      teamGoldComplete,
+      participants,
     })
 
     for (const [eventIndex, event] of (frame.events ?? []).entries()) {

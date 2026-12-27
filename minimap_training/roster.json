@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "dataDragon": {
-    "patch": "16.16.1",
+    "patch": "16.24.1",
     "locale": "en_US",
-    "source": "https://ddragon.leagueoflegends.com/cdn/16.16.1",
-    "manifestSha256": "94caf77238ee47ccf0cd14a530cb2f05f47c8f85e7ab52f53fd19d4ddffdd11c"
+    "source": "https://ddragon.leagueoflegends.com/cdn/16.24.1",
+    "manifestSha256": "2654244d5af73547b04e82ceb623c033669d44c084210ac978e7f46c22391f20"
   },
   "upstreamToolkit": {
     "repository": "https://github.com/bsowlx/DeepestLeague",

@@ -70,6 +70,8 @@ describe("offline champion portrait provider", () => {
       }),
     })
 
+    read.mockRejectedValueOnce(new Error("portrait_manifest_unavailable"))
+    await expect(provider.load(roster)).rejects.toThrow("portrait_manifest_unavailable")
     const first = await provider.load(roster)
     const second = await provider.load(roster)
 

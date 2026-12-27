@@ -1,9 +1,12 @@
 import Database from "better-sqlite3"
 import {
+  closeSync,
   copyFileSync,
   createReadStream,
   existsSync,
   mkdirSync,
+  openSync,
+  readSync,
   readFileSync,
   readdirSync,
   renameSync,
@@ -22,6 +25,12 @@ import { createHash } from "node:crypto"
 import { createRequire } from "node:module"
 import path from "node:path"
 import { Worker } from "node:worker_threads"
+import {
+  assertStandaloneBackup,
+  RECALL_HISTORY_QUERY,
+  removeGeneration,
+  replaceFailedGeneration,
+} from "./sqlite-generation.js"
 import type {
   BackupCleanupItem,
   BackupCleanupPreview,
@@ -43,6 +52,7 @@ export type BackupManifest = Omit<ManagedBackupManifestLegacy, "integrity"> & {
 export interface BackupDetails {
   schemaVersion: number
   matchCount: number
+  recognizedHistory?: boolean
 }
 
 interface RestoreIntent {
@@ -52,6 +62,7 @@ interface RestoreIntent {
 }
 
 const MANIFEST_SUFFIX = ".manifest.json"
+const MANAGED_NAME = /^stats-(daily|manual|pre-update|pre-migration|pre-repair|pre-restore|pre-clear|pre-cleanup)-(\d+)\.db$/
 const RESTORE_INTENT = "restore-intent.json"
 const STALE_ARTIFACT_AGE_MS = 24 * 60 * 60 * 1_000
 const OLD_RECOVERY_ORIGINAL_AGE_MS = 30 * 24 * 60 * 60 * 1_000
@@ -75,15 +86,26 @@ export interface RecoveryBackupCatalog {
 }
 
 function sha256(filePath: string) {
-  return createHash("sha256").update(readFileSync(filePath)).digest("hex")
+  // A sizeable history can exceed Node's single-buffer file read limit.
+  const hash = createHash("sha256")
+  const buffer = Buffer.allocUnsafe(1024 * 1024)
+  const file = openSync(filePath, "r")
+  try {
+    let length: number
+    while ((length = readSync(file, buffer)) > 0) hash.update(buffer.subarray(0, length))
+    return hash.digest("hex")
+  } finally {
+    closeSync(file)
+  }
 }
 
-function parseManagedManifest(filePath: string): BackupManifest | undefined {
+export function parseBackupManifest(content: string): BackupManifest | undefined {
   try {
-    const raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>
+    const raw = JSON.parse(content) as Record<string, unknown>
     if (raw.format !== "recall-managed-backup" || raw.manifestVersion !== 2 ||
         typeof raw.fileName !== "string" || typeof raw.createdAt !== "number" ||
-        !Number.isFinite(raw.createdAt) || typeof raw.reason !== "string" ||
+        !Number.isSafeInteger(raw.createdAt) || !Number.isFinite(new Date(raw.createdAt).valueOf()) ||
+        typeof raw.reason !== "string" || MANAGED_NAME.exec(raw.fileName)?.[1] !== raw.reason ||
         typeof raw.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.sha256) ||
         typeof raw.schemaVersion !== "number" || !Number.isInteger(raw.schemaVersion) ||
         raw.schemaVersion < 0 || typeof raw.sizeBytes !== "number" ||
@@ -98,9 +120,33 @@ function parseManagedManifest(filePath: string): BackupManifest | undefined {
   }
 }
 
+function parseManagedManifest(filePath: string) {
+  try {
+    return parseBackupManifest(readFileSync(filePath, "utf8"))
+  } catch {
+    return undefined
+  }
+}
+
 function timestampFromBackupName(fileName: string): number {
   const match = /-(\d+)\.db$/.exec(fileName)
   return match ? Number(match[1]) : 0
+}
+
+/** Re-check the bytes actually copied for restoration, even if the file was
+ * already inspected while the user was choosing from the recovery catalog. */
+export function verifyBackupCopy(sourcePath: string, stagingPath: string, expectedHash?: string) {
+  const manifestPath = sourcePath + MANIFEST_SUFFIX
+  if (existsSync(manifestPath)) {
+    const manifest = parseManagedManifest(manifestPath)
+    if (!manifest || manifest.fileName !== path.basename(sourcePath) ||
+        manifest.sizeBytes !== statSync(stagingPath).size ||
+        (expectedHash && expectedHash !== manifest.sha256)) {
+      throw new Error("Backup manifest validation failed")
+    }
+    expectedHash = manifest.sha256
+  }
+  if (expectedHash && sha256(stagingPath) !== expectedHash) throw new Error("Backup hash mismatch")
 }
 
 /**
@@ -205,36 +251,32 @@ function inspect(filePath: string, DatabaseClass: typeof Database): BackupDetail
     }
   } finally {
     db.close()
-    rmSync(`${filePath}-wal`, { force: true })
-    rmSync(`${filePath}-shm`, { force: true })
   }
 }
 
 const inspectWorkerSource = String.raw`
   const { parentPort, workerData } = require("node:worker_threads")
-  const { rmSync } = require("node:fs")
-  try {
+  {
     const Database = require(workerData.databaseModulePath)
     const db = new Database(workerData.filePath, { readonly: true, fileMustExist: true })
+    let details
     try {
       const integrity = db.pragma("quick_check", { simple: true })
       if (integrity !== "ok") throw new Error("Backup failed SQLite integrity verification")
       const hasMatches = db.prepare(
         "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name='matches'",
       ).get().count
-      parentPort.postMessage({
+      details = {
+        recognizedHistory: Boolean(db.prepare(workerData.historyQuery).get()),
         schemaVersion: db.pragma("user_version", { simple: true }),
         matchCount: hasMatches
           ? db.prepare("SELECT COUNT(*) AS count FROM matches").get().count
           : 0,
-      })
+      }
     } finally {
       db.close()
-      rmSync(workerData.filePath + "-wal", { force: true })
-      rmSync(workerData.filePath + "-shm", { force: true })
     }
-  } catch (error) {
-    throw error
+    parentPort.postMessage(details)
   }
 `
 
@@ -243,12 +285,13 @@ function inspectAsync(filePath: string): Promise<BackupDetails> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(inspectWorkerSource, {
       eval: true,
-      workerData: { databaseModulePath, filePath },
+      workerData: { databaseModulePath, filePath, historyQuery: RECALL_HISTORY_QUERY },
     })
     worker.once("message", (details: BackupDetails) => resolve(details))
     worker.once("error", reject)
     worker.once("exit", (code) => {
-      if (code !== 0) reject(new Error(`Backup verification worker exited with code ${code}`))
+      // A message resolves this promise first on a successful inspection.
+      reject(new Error(`Backup verification worker exited without a result (code ${code})`))
     })
   })
 }
@@ -306,8 +349,17 @@ export class BackupManager {
     return path.join(this.backupDir, RESTORE_INTENT)
   }
 
+  private availableTimestamp(reason: BackupReason) {
+    let timestamp = this.now()
+    while (true) {
+      const destination = resolvedChild(this.backupDir, `stats-${reason}-${timestamp}.db`)
+      if (!existsSync(destination) && !existsSync(destination + MANIFEST_SUFFIX)) return timestamp
+      timestamp += 1
+    }
+  }
+
   create(db: Database.Database, reason: BackupReason): BackupManifest {
-    const createdAt = this.now()
+    const createdAt = this.availableTimestamp(reason)
     mkdirSync(this.backupDir, { recursive: true })
     const checkpoint = db.pragma("wal_checkpoint(TRUNCATE)") as { busy: number }[]
     if (checkpoint[0]?.busy) throw new Error("Database is busy; backup was not created")
@@ -317,6 +369,7 @@ export class BackupManager {
     const manifestPath = `${destination}${MANIFEST_SUFFIX}`
     const manifestStaging = `${manifestPath}.tmp-${process.pid}`
     try {
+      removeGeneration(staging)
       copyFileSync(this.databasePath, staging)
       const details = inspect(staging, this.DatabaseClass)
       const manifest: BackupManifest = {
@@ -340,7 +393,7 @@ export class BackupManager {
       renameSync(manifestStaging, manifestPath)
       return manifest
     } finally {
-      rmSync(staging, { force: true })
+      removeGeneration(staging)
       rmSync(manifestStaging, { force: true })
     }
   }
@@ -355,7 +408,7 @@ export class BackupManager {
     db: Database.Database,
     reason: BackupReason,
   ): Promise<BackupManifest> {
-    const createdAt = this.now()
+    const createdAt = this.availableTimestamp(reason)
     await mkdir(this.backupDir, { recursive: true })
     const fileName = `stats-${reason}-${createdAt}.db`
     const destination = resolvedChild(this.backupDir, fileName)
@@ -404,7 +457,7 @@ export class BackupManager {
       .flatMap((name) => {
         try {
           const raw = parseManagedManifest(path.join(this.backupDir, name))
-          if (!raw) return []
+          if (!raw || name !== raw.fileName + MANIFEST_SUFFIX) return []
           const database = resolvedChild(this.backupDir, raw.fileName)
           if (!existsSync(database)) return []
           const sizeMatches = statSync(database).size === raw.sizeBytes
@@ -425,7 +478,11 @@ export class BackupManager {
 
   delete(fileName: string): boolean {
     const filePath = resolvedChild(this.backupDir, fileName)
+    if (!MANAGED_NAME.test(fileName)) throw new Error("Invalid backup path")
     if (!existsSync(filePath)) return false
+    if (parseManagedManifest(filePath + MANIFEST_SUFFIX)?.fileName !== fileName) {
+      throw new Error("Backup manifest is missing or invalid")
+    }
     rmSync(filePath)
     rmSync(`${filePath}${MANIFEST_SUFFIX}`, { force: true })
     return true
@@ -436,6 +493,7 @@ export class BackupManager {
     const manifest = this.list().find((entry) => entry.fileName === fileName)
     if (!manifest || !existsSync(sourcePath)) throw new Error("Backup not found")
     if (manifest.integrity !== "ok") throw new Error("Backup integrity check failed")
+    assertStandaloneBackup(sourcePath)
     const [digest] = await Promise.all([
       this.hashFileAsync(sourcePath),
       this.inspectAsync(sourcePath),
@@ -450,41 +508,36 @@ export class BackupManager {
     await writeFile(this.intentPath, JSON.stringify(intent), "utf8")
   }
 
-  applyRestoreIntent(latestSupportedSchema: number): boolean {
+  applyRestoreIntent(latestSupportedSchema: number, prepareStaging?: (filePath: string) => void): boolean {
     if (!existsSync(this.intentPath)) return false
     const raw = JSON.parse(readFileSync(this.intentPath, "utf8")) as RestoreIntent
     const sourcePath = resolvedChild(this.backupDir, path.basename(raw.sourcePath))
+    assertStandaloneBackup(sourcePath)
     if (
       sourcePath !== path.resolve(raw.sourcePath) ||
       path.resolve(raw.databasePath) !== path.resolve(this.databasePath) ||
-      sha256(sourcePath) !== raw.expectedHash
+      !MANAGED_NAME.test(path.basename(sourcePath)) || !/^[a-f0-9]{64}$/.test(raw.expectedHash)
     ) throw new Error("Restore intent validation failed")
-    const details = inspect(sourcePath, this.DatabaseClass)
-    if (details.schemaVersion > latestSupportedSchema) {
-      throw new Error("This backup was created by a newer version of Recall")
-    }
     const staging = `${this.databasePath}.restore-${process.pid}`
-    const previous = `${this.databasePath}.restore-previous-${process.pid}`
     try {
+      removeGeneration(staging)
       copyFileSync(sourcePath, staging)
-      inspect(staging, this.DatabaseClass)
-      // The live database is not open at startup. Keep the previous generation
-      // alongside it until the replacement has been published, so a failed
-      // rename can always be rolled back.
-      if (existsSync(this.databasePath)) renameSync(this.databasePath, previous)
+      verifyBackupCopy(sourcePath, staging, raw.expectedHash)
+      const details = inspect(staging, this.DatabaseClass)
+      if (details.schemaVersion > latestSupportedSchema) {
+        throw new Error("This backup was created by a newer version of Recall")
+      }
+      prepareStaging?.(staging)
+      const replacement = replaceFailedGeneration(this.databasePath, staging, this.now())
       try {
-        renameSync(staging, this.databasePath)
+        rmSync(this.intentPath, { force: true })
       } catch (error) {
-        if (existsSync(previous)) renameSync(previous, this.databasePath)
+        replacement.rollback()
         throw error
       }
-      rmSync(`${this.databasePath}-wal`, { force: true })
-      rmSync(`${this.databasePath}-shm`, { force: true })
-      rmSync(previous, { force: true })
-      rmSync(this.intentPath, { force: true })
       return true
     } finally {
-      rmSync(staging, { force: true })
+      removeGeneration(staging)
     }
   }
 
@@ -509,10 +562,13 @@ export class BackupManager {
         }
         if (!details.isFile() || now - details.mtimeMs < STALE_ARTIFACT_AGE_MS) continue
 
-        const temporary = fileName.includes(".tmp-")
-        const orphanSidecar = /-(?:wal|shm)$/.test(fileName) &&
-          !existsSync(filePath.replace(/-(?:wal|shm)$/, ""))
+        const temporaryBase = fileName.replace(/(?:\.manifest\.json)?\.tmp-\d+(?:-(?:wal|shm|journal))?$/, "")
+        const temporary = temporaryBase !== fileName && MANAGED_NAME.test(temporaryBase)
+        const sidecarBase = fileName.replace(/-(?:wal|shm)$/, "")
+        const orphanSidecar = sidecarBase !== fileName && MANAGED_NAME.test(sidecarBase) &&
+          !existsSync(path.join(this.backupDir, sidecarBase))
         const orphanManifest = fileName.endsWith(MANIFEST_SUFFIX) &&
+          MANAGED_NAME.test(fileName.slice(0, -MANIFEST_SUFFIX.length)) &&
           !existsSync(filePath.slice(0, -MANIFEST_SUFFIX.length))
         const reason = temporary ? "stale_temporary" as const
           : orphanSidecar ? "orphan_sidecar" as const
@@ -533,10 +589,10 @@ export class BackupManager {
     if (existsSync(databaseDir)) {
       for (const fileName of readdirSync(databaseDir)) {
         const match = new RegExp(
-          `^${databaseName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.recovery-original-(\\d+)(?:-\\d+)?(?:-(?:wal|shm))?$`,
+          `^${databaseName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.recovery-original-(\\d+)(?:-\\d+)?(?:-(?:wal|shm|journal))?$`,
         ).exec(fileName)
         if (!match) continue
-        const generation = fileName.replace(/-(?:wal|shm)$/, "")
+        const generation = fileName.replace(/-(?:wal|shm|journal)$/, "")
         const filePath = resolvedChild(databaseDir, fileName)
         const details = statSync(filePath)
         const current = generations.get(generation) ?? {
@@ -600,7 +656,7 @@ export class BackupManager {
           path.dirname(this.databasePath),
           item.id.slice("database-artifact:".length),
         )
-        for (const suffix of ["", "-wal", "-shm"]) rmSync(`${base}${suffix}`, { force: true })
+        removeGeneration(base)
         deleted += 1
         reclaimedBytes += item.sizeBytes
       }

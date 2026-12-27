@@ -36,7 +36,12 @@ import {
 import type { TrackedMode, ModeFamily } from "./types.js"
 import { buildPredictiveSection, type PredictiveSection, type PredictiveSignal } from "./predictive-insights.js"
 export { buildPredictiveSection, type PredictiveSection, type PredictiveSignal }
-export { conditionFinding, benjaminiHochberg } from "./statistical-contract.js"
+import {
+  benjaminiHochberg,
+  conditionFinding,
+  CONDITION_MINIMUM_ARM_GAMES,
+} from "./statistical-contract.js"
+export { conditionFinding, benjaminiHochberg }
 
 export type EvidenceLevel = "descriptive" | "comparative" | "experimental"
 export type EvidenceConfidence = "insufficient" | "low" | "medium" | "high"
@@ -54,6 +59,7 @@ export interface InsightFinding {
   unit: "grade" | "probability" | "percentile" | "rate"
   scoreScale?: "recall_score_0_100"
   interval?: Interval
+  conditionTest?: { pValue: number; adjustedPValue: number; passes: boolean }
   rateInterval?: Interval
   scope: string
   caveat?: string
@@ -94,7 +100,7 @@ const STRONG_GAME_MIN_GRADED = 30
 const STRONG_GAME_MIN_EACH_SIDE = 8
 const CONDITIONS_MIN_GRADED = 30
 const ROLE_MIN_GRADED = 20
-const BUCKET_MIN_GRADED = 8
+const BUCKET_MIN_GRADED = CONDITION_MINIMUM_ARM_GAMES
 
 /**
  * Identify performance patterns in strong games
@@ -174,7 +180,8 @@ export function buildBestGamePattern(
       }
     }
 
-    if (strongPercentiles.length === 0 || nonStrongPercentiles.length === 0) {
+    if (strongPercentiles.length < STRONG_GAME_MIN_EACH_SIDE ||
+        nonStrongPercentiles.length < STRONG_GAME_MIN_EACH_SIDE) {
       continue
     }
 
@@ -288,7 +295,16 @@ export function buildPlayingConditions(
   // callers without that context still get deterministic local sessionization.
   const sessions = sessionizedInsightObservations(observations)
 
-  const graded = sessions.filter((s) => s.observation.recallScore !== undefined)
+  // Resolve the preceding game before removing ungraded matches. A missing
+  // grade does not erase the outcome of the game the player just finished.
+  const graded = sessions.flatMap((entry, index) => {
+    if (!Number.isFinite(entry.observation.recallScore)) return []
+    const previous = sessions[index - 1]
+    const previousWin = entry.sessionGame === 1 ? undefined : entry.observation.previousWin ??
+      (previous?.session === entry.session && previous.sessionGame + 1 === entry.sessionGame
+        ? previous.observation.win : undefined)
+    return [{ ...entry, previousWin }]
+  })
 
   // Require at least 30 graded games overall
   if (graded.length < CONDITIONS_MIN_GRADED) {
@@ -352,11 +368,32 @@ export function buildPlayingConditions(
   sections.push(buildSessionGameSection(graded, scopeWinRate))
 
   // Previous result condition
-  sections.push(buildPreviousResultSection(graded, scopeWinRate))
+  sections.push(buildPreviousResultSection(graded))
 
   // Rest time buckets (<15, 15-45, 45-90, new session)
   sections.push(buildRestTimeSection(graded, scopeWinRate))
 
+  // Correct all supported playing conditions together. A non-zero interval
+  // alone is not sufficient evidence after inspecting this many buckets.
+  const tested = sections.flatMap((section) =>
+    section.findings.filter((finding) => finding.conditionTest !== undefined))
+  const corrections = benjaminiHochberg(tested.map((finding) => ({
+    key: finding.key,
+    pValue: finding.conditionTest!.pValue,
+  })))
+  for (const [index, finding] of tested.entries()) {
+    const { adjustedPValue, passes } = corrections[index]
+    finding.conditionTest = { pValue: finding.conditionTest!.pValue, adjustedPValue, passes }
+    const interval = finding.interval!
+    if (passes && (interval.low > 0 || interval.high < 0)) {
+      finding.summary = `${finding.title} associated with ${finding.effect > 0 ? "higher" : "lower"} Recall Scores.`
+    } else {
+      finding.summary = `${finding.title} games show no clear Recall Score difference.`
+      finding.caveat = passes
+        ? "The estimated range includes zero."
+        : "The difference may be due to chance across the conditions tested."
+    }
+  }
   return { sections }
 }
 
@@ -453,8 +490,12 @@ export function buildDurationInsights(
 
 // Helper functions
 
+type GradedConditionGame = ReturnType<typeof sessionizedInsightObservations>[number] & {
+  previousWin?: boolean
+}
+
 function buildTimeOfDaySection(
-  sessions: ReturnType<typeof sessionize<any>>,
+  sessions: GradedConditionGame[],
   scopeWinRate: number,
 ): InsightSection {
   // 8 three-hour blocks using device local time
@@ -496,7 +537,7 @@ function buildTimeOfDaySection(
 }
 
 function buildDayOfWeekSection(
-  sessions: ReturnType<typeof sessionize<any>>,
+  sessions: GradedConditionGame[],
   scopeWinRate: number,
 ): InsightSection {
   const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
@@ -524,7 +565,7 @@ function buildDayOfWeekSection(
 }
 
 function buildSessionGameSection(
-  sessions: ReturnType<typeof sessionize<any>>,
+  sessions: GradedConditionGame[],
   scopeWinRate: number,
 ): InsightSection {
   const buckets = [
@@ -558,34 +599,16 @@ function buildSessionGameSection(
 }
 
 function buildPreviousResultSection(
-  sessions: ReturnType<typeof sessionize<any>>,
-  scopeWinRate: number,
+  sessions: GradedConditionGame[],
 ): InsightSection {
-  const buckets = [
-    {
-      label: "After win",
-      filter: (s: typeof sessions[0], index: number) =>
-        s.sessionGame > 1 && (s.observation.previousWin === true ||
-          (s.observation.previousWin === undefined && index > 0 &&
-            sessions[index - 1].observation.win && sessions[index - 1].session === s.session)),
-    },
-    {
-      label: "After loss",
-      filter: (s: typeof sessions[0], index: number) =>
-        s.sessionGame > 1 && (s.observation.previousWin === false ||
-          (s.observation.previousWin === undefined && index > 0 &&
-            !sessions[index - 1].observation.win && sessions[index - 1].session === s.session)),
-    },
-  ]
+  const known = sessions.filter((entry) => entry.previousWin !== undefined)
+  const scopeWinRate = known.length ? known.filter((entry) => entry.observation.win).length / known.length : 0
 
   const findings: InsightFinding[] = []
 
-  for (const bucket of buckets) {
-    const games = sessions.filter((s, i) => bucket.filter(s, i))
-
-    // Include all fixed buckets, even sparse ones (<8 games)
-    const finding = buildConditionFinding(bucket.label, games, scopeWinRate, sessions)
-    findings.push(finding)
+  for (const win of [true, false]) {
+    const games = known.filter((entry) => entry.previousWin === win)
+    findings.push(buildConditionFinding(win ? "After win" : "After loss", games, scopeWinRate, known))
   }
 
   // Section is eligible if at least one bucket has >=8 graded games
@@ -602,18 +625,24 @@ function buildPreviousResultSection(
 }
 
 function buildRestTimeSection(
-  sessions: ReturnType<typeof sessionize<any>>,
+  sessions: GradedConditionGame[],
   scopeWinRate: number,
 ): InsightSection {
   const buckets = [
-    { label: "Rest <15 min", filter: (s: typeof sessions[0]) => s.restMinutes !== undefined && s.restMinutes < 15 },
+    {
+      label: "Rest <15 min",
+      filter: (s: typeof sessions[0]) => s.sessionGame > 1 &&
+        s.restMinutes !== undefined && s.restMinutes < 15,
+    },
     {
       label: "Rest 15-45 min",
-      filter: (s: typeof sessions[0]) => s.restMinutes !== undefined && s.restMinutes >= 15 && s.restMinutes < 45,
+      filter: (s: typeof sessions[0]) => s.sessionGame > 1 &&
+        s.restMinutes !== undefined && s.restMinutes >= 15 && s.restMinutes < 45,
     },
     {
       label: "Rest 45-90 min",
-      filter: (s: typeof sessions[0]) => s.restMinutes !== undefined && s.restMinutes >= 45 && s.restMinutes < 90,
+      filter: (s: typeof sessions[0]) => s.sessionGame > 1 &&
+        s.restMinutes !== undefined && s.restMinutes >= 45 && s.restMinutes < 90,
     },
     {
       label: "New session",
@@ -646,9 +675,9 @@ function buildRestTimeSection(
 
 function buildConditionFinding(
   label: string,
-  games: Array<{ observation: InsightObservation }>,
+  games: GradedConditionGame[],
   scopeWinRate: number,
-  allSessions: Array<{ observation: InsightObservation }>,
+  allSessions: GradedConditionGame[],
 ): InsightFinding {
   const wins = games.filter((g) => g.observation.win).length
   const count = games.length
@@ -658,49 +687,32 @@ function buildConditionFinding(
   const rateInterval = wilsonInterval(wins, count)
   const adjustedRate = count === 0 ? scopeWinRate : shrinkRate(wins, count, scopeWinRate)
 
-  const grades = games
-    .filter((g) => g.observation.recallScore !== undefined)
-    .map((g) => g.observation.recallScore!)
-
-  const bucketGameIds = new Set(games.map((game) => game.observation.gameId))
-  const complementGrades = allSessions
-    .filter((session) => !bucketGameIds.has(session.observation.gameId))
-    .flatMap((session) => session.observation.recallScore === undefined
-      ? [] : [session.observation.recallScore])
-  const gradeDelta = grades.length && complementGrades.length
-    ? (quantile(grades, 0.5) ?? 0) - (quantile(complementGrades, 0.5) ?? 0)
-    : 0
-
-  // Only infer with at least eight bucket games. Both the point and interval
-  // compare the bucket median with the non-overlapping complement median.
-  const gradeInterval = grades.length >= BUCKET_MIN_GRADED && complementGrades.length > 0
-    ? bootstrapDifference(grades, complementGrades, `condition:${label}`)
-    : undefined
-
-  // Directional copy only if bucket has >=8 graded games and grade interval excludes zero
-  const includesZero = !gradeInterval || (gradeInterval.low <= 0 && gradeInterval.high >= 0)
-  const hasEnoughGames = grades.length >= BUCKET_MIN_GRADED
-
-  const summary =
-    !hasEnoughGames || includesZero
-      ? `${label}: ${count} games, insufficient data for Recall Score comparison.`
-      : `${label} associated with ${gradeDelta > 0 ? "higher" : "lower"} Recall Scores.`
+  const selected = new Set(games)
+  const comparison = conditionFinding(allSessions.map((entry) => ({
+    id: entry.gameId,
+    sessionId: entry.session,
+    selected: selected.has(entry),
+    gradeScore: entry.observation.recallScore!,
+  })), label, undefined, "median_difference")
+  const gradeInterval = comparison.interval ?? undefined
 
   return {
     key: label,
     title: label,
-    summary,
-    evidenceLevel: "descriptive",
-    confidence: assessConfidence(count, gradeInterval, "grade"),
+    summary: `Too few games or separate sessions to compare ${label} games.`,
+    evidenceLevel: gradeInterval ? "comparative" : "descriptive",
+    confidence: assessConfidence(Math.min(count, comparison.complementGames), gradeInterval, "grade"),
     games: count,
     eligibleGames: allSessions.length,
-    effect: gradeDelta,
+    effect: comparison.effect ?? 0,
     unit: "grade",
     scoreScale: "recall_score_0_100",
     interval: gradeInterval,
+    ...(comparison.pValue === null ? {} : {
+      conditionTest: { pValue: comparison.pValue, adjustedPValue: 1, passes: false },
+    }),
     rateInterval,
-    scope: `${count} games (raw rate ${(rawRate * 100).toFixed(1)}%, adjusted rate ${(adjustedRate * 100).toFixed(1)}%)`,
-    caveat: hasEnoughGames && includesZero ? "Recall Score difference may be due to chance" : undefined,
+    scope: `${count} games vs ${comparison.complementGames} other games across ${comparison.sessions} sessions (raw rate ${(rawRate * 100).toFixed(1)}%, adjusted rate ${(adjustedRate * 100).toFixed(1)}%)`,
   }
 }
 
@@ -1368,7 +1380,7 @@ export function buildSkillReport(input: SkillReportInput): SkillReport {
   const conditions: InsightSection = {
     key: "conditions",
     title: "Playing Conditions",
-    method: "Condition-based Recall Score comparison",
+    method: "Median Recall Score differences with session bootstrap intervals and a false discovery rate of 10%",
     eligible: conds.sections.some((s) => s.eligible),
     neededGames: conds.sections.some((s) => s.eligible) ? 0 : CONDITIONS_MIN_GRADED,
     findings: conds.sections.flatMap((s) => s.findings),

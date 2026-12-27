@@ -104,35 +104,13 @@ function verifyPackagedNativeRuntime(context, nativeBinaryPath, minimapModelPath
   }
 
   const executable = packagedExecutable(context)
-  // SQLite exposes nativeBinding, so its workspace wrapper can target the
-  // packaged binary explicitly. ONNX Runtime is also required directly from
-  // app.asar below, exercising its packaged JavaScript/native lookup and model.
-  const modulePath = path.join(
-    __dirname,
-    "..",
-    "node_modules",
-    "better-sqlite3"
-  )
-  const analysisWorkerPath = path.join(
-    __dirname,
-    "..",
-    "dist-electron",
-    "main",
-    "analysis-worker.js"
-  )
-  const visionWorkerPath = path.join(
-    __dirname,
-    "..",
-    "dist-electron",
-    "main",
-    "vision-worker.js"
-  )
-  const packagedOnnxRuntimePath = path.join(
-    packagedResourcesDirectory(context),
-    "app.asar",
-    "node_modules",
-    "onnxruntime-node"
-  )
+  // Execute the shipped modules and worker entry points. Their workspace
+  // counterparts can resolve chunks and native dependencies missing in ASAR.
+  const archive = path.join(packagedResourcesDirectory(context), "app.asar")
+  const modulePath = path.join(archive, "node_modules", "better-sqlite3")
+  const analysisWorkerPath = path.join(archive, "dist-electron", "main", "analysis-worker.js")
+  const visionWorkerPath = path.join(archive, "dist-electron", "main", "vision-worker.js")
+  const packagedOnnxRuntimePath = path.join(archive, "node_modules", "onnxruntime-node")
   const probe = [
     `const Database = require(${JSON.stringify(modulePath)})`,
     `const ort = require(${JSON.stringify(packagedOnnxRuntimePath)})`,
@@ -186,6 +164,17 @@ module.exports = async context => {
       portraitManifest.championCount !== packagedPortraits.length ||
       portraitManifest.championCount < 150) {
     throw new Error("Packaged champion portrait bank is missing or incomplete.")
+  }
+  const remainingPortraits = new Set(packagedPortraits)
+  for (const portrait of portraitManifest.champions) {
+    if (!remainingPortraits.delete(portrait.file)) {
+      throw new Error(`Missing or duplicate packaged portrait: ${portrait.file}`)
+    }
+    const bytes = fs.readFileSync(path.join(portraitDirectory, portrait.file))
+    if (bytes.length !== portrait.bytes ||
+        createHash("sha256").update(bytes).digest("hex") !== portrait.sha256) {
+      throw new Error(`Packaged portrait checksum mismatch: ${portrait.file}`)
+    }
   }
   const modelDirectory = path.join(resourcesDirectory, "minimap-model")
   const modelManifestPath = path.join(modelDirectory, "manifest.json")

@@ -10,6 +10,7 @@ import {
   TelemetryGrid,
 } from "../components/ui"
 import { api } from "../helpers/api"
+import { useApiEvents } from "../helpers/use-api-events"
 import {
   canGoBack,
   goBack,
@@ -19,6 +20,7 @@ import {
 import {
   championIconUrl,
   championNameById,
+  championVariantName,
   formatCompact,
   formatDecimal,
   formatDuration,
@@ -90,6 +92,18 @@ const availableFamilies = ref<FamilyOption[]>([])
 const loading = ref(true)
 const loadFailed = ref(false)
 let requestGeneration = 0
+let needsGeneration = 0
+
+async function refreshNeeds() {
+  const request = ++needsGeneration
+  const id = props.championId
+  const result = await api.getChampionNeeds([id]).catch(
+    (): Record<number, ChampionNeed[]> => ({}),
+  )
+  if (request === needsGeneration && id === props.championId) needs.value = result[id] ?? []
+}
+
+useApiEvents().on("challenges:updated", () => void refreshNeeds())
 
 function clearScopedPerformance() {
   summary.value = null
@@ -146,12 +160,13 @@ async function loadChampion(championId: number) {
   clearScopedPerformance()
   profile.value = null
   needs.value = []
+  void refreshNeeds()
   jungleClears.value = null
   availableFamilies.value = []
 
   try {
     const baseFilter = { championIds: [championId] }
-    const [summaries, nextProfile, championNeeds, nextJungleClears] = await Promise.all([
+    const [summaries, nextProfile, nextJungleClears] = await Promise.all([
       Promise.all(FAMILY_OPTIONS.map(async (option) => ({
         ...option,
         games: (await api.getSummary({
@@ -160,9 +175,6 @@ async function loadChampion(championId: number) {
         })).games,
       }))),
       api.getProfile().catch(() => null),
-      api.getChampionNeeds([championId]).catch(
-        (): Record<number, ChampionNeed[]> => ({}),
-      ),
       api.getChampionJungleClearStats(championId).catch((error) => {
         console.warn("Could not load champion jungle clears", error)
         return null
@@ -171,7 +183,6 @@ async function loadChampion(championId: number) {
 
     if (request !== requestGeneration) return
     profile.value = nextProfile
-    needs.value = championNeeds[championId] ?? []
     jungleClears.value = nextJungleClears
     availableFamilies.value = summaries.filter((option) => option.games > 0)
     const selected = summaries.reduce((leader, option) =>
@@ -210,7 +221,9 @@ watch(() => props.championId, loadChampion, { immediate: true })
 
 const champion = computed(() =>
   props.champions?.find((entry) => entry.id === props.championId))
-const name = computed(() => championNameById(props.champions, props.championId))
+const name = computed(() => championVariantName(
+  championNameById(props.champions, props.championId), props.championId,
+))
 const familyLabel = computed(() =>
   FAMILY_OPTIONS.find((option) => option.family === family.value)?.label ?? "League")
 const averageGrade = computed(() => recallGradeFromRecallScore(summary.value?.averageRecallScore))

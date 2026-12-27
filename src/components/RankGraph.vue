@@ -4,6 +4,9 @@ import type { EChartsCoreOption } from "echarts/core"
 import BaseEChart from "./charts/BaseEChart.vue"
 import { CHART_COLOURS } from "../charts/recall-chart-theme"
 import { escapeTooltip } from "../charts/formatters"
+import { displayTimezone, formatDisplayTime } from "../helpers/display-time"
+import { calendarDayKey } from "../helpers/time-contract-core"
+import { DIVISIONS, POINTS_PER_DIVISION, RANK_GOAL_TIERS, tierFloor } from "../shared/ranked-ladder"
 import type { RankedPoint } from "../types/stats"
 
 const props = withDefaults(defineProps<{
@@ -16,22 +19,20 @@ const props = withDefaults(defineProps<{
 const DAY_MS = 24 * 60 * 60 * 1_000
 
 const dateLabel = (value: number, options?: Intl.DateTimeFormatOptions) =>
-  new Intl.DateTimeFormat(undefined, options ?? {
+  formatDisplayTime(value, options ?? {
     month: "short",
     day: "numeric",
-  }).format(new Date(value))
+  })
 
+const tiers = ["IRON", ...RANK_GOAL_TIERS]
+const apex = tierFloor("MASTER")
 const labelFor = (value: number) => {
-  const nearest = props.points.reduce((best, point) =>
-    Math.abs(point.points - value) < Math.abs(best.points - value) ? point : best,
-  )
-  const estimatedLeaguePoints = Math.round(
-    nearest.leaguePoints + value - nearest.points,
-  )
-
-  return estimatedLeaguePoints >= 0 && estimatedLeaguePoints <= 100
-    ? `${nearest.label} · ${estimatedLeaguePoints}`
-    : nearest.label
+  const points = Math.round(value)
+  // Apex titles vary with standings. Only snapshots carry the actual title.
+  if (points >= apex) return `${points - apex} LP`
+  const division = Math.floor(points / POINTS_PER_DIVISION)
+  const tier = tiers[Math.floor(division / DIVISIONS.length)]
+  return `${tier[0]}${tier.slice(1).toLowerCase()} ${DIVISIONS[division % DIVISIONS.length]} · ${points % POINTS_PER_DIVISION}`
 }
 
 const option = computed<EChartsCoreOption>(() => {
@@ -41,6 +42,9 @@ const option = computed<EChartsCoreOption>(() => {
   const highest = Math.max(...pointValues)
   const verticalPadding = Math.max(25, Math.ceil((highest - lowest) * 0.15))
   const onlyTimestamp = timestamps[0]
+  const zone = displayTimezone.value
+  const sameDay = timestamps.length > 1 &&
+    calendarDayKey(onlyTimestamp, zone) === calendarDayKey(timestamps.at(-1)!, zone)
 
   return {
     grid: { left: 86, right: 18, top: 18, bottom: 34 },
@@ -57,6 +61,8 @@ const option = computed<EChartsCoreOption>(() => {
             month: "short",
             day: "numeric",
             year: "numeric",
+            hour: "numeric",
+            minute: "2-digit",
           })),
           `${point.wins}W ${point.losses}L`,
         ].join("<br>")
@@ -70,7 +76,7 @@ const option = computed<EChartsCoreOption>(() => {
       axisLabel: {
         fontSize: 11,
         hideOverlap: true,
-        formatter: (value: number) => dateLabel(value),
+        formatter: (value: number) => dateLabel(value, sameDay ? { hour: "numeric", minute: "2-digit" } : undefined),
       },
     },
     yAxis: {

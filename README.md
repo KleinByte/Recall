@@ -34,9 +34,27 @@ next month.
   playstyle trends, lobby comparisons, and a mode-specific Recall Vector Index
   with mode-appropriate match arms, a career Range arm, and inspectable evidence.
 - Provides a review journal with bookmarks, notes, tags, session boundaries,
-  and timeline events.
+  and timeline events. The map player can combine saved timeline frames with
+  confirmed minimap positions from a Summoner's Rift recording.
 - Stores everything on your machine and includes integrity checks, verified
   backups, and safe restoration in the Data Trust Center.
+
+## League compatibility
+
+Recall 3.7.3 targets [League patch 26.24](https://www.leagueoflegends.com/en-us/news/game-updates/league-of-legends-patch-26-24-notes/).
+The sidebar shows the connected game build family, which League reports as
+`16.24` for this patch. The [League Client API](https://developer.riotgames.com/docs/lol)
+can change between versions. Recall uses local catalogs when available and
+keeps bundled champion portraits, lane icons, items, runes and spells for offline review.
+See the [maintenance checks](docs/maintenance-2026-12-27.md) for compatibility,
+playback recovery and measured minimap accuracy.
+
+Open **Settings → Gameplay** to check minimap tracking or refresh challenges
+and ARAM modifiers. Tracking starts on Summoner’s Rift when Recall can identify
+the game and read the minimap. Enable Advanced jungle timers in League for
+camp tracking. The ARAM reference comes from the
+[League of Legends Wiki](https://wiki.leagueoflegends.com/en-us/Module:ChampionData/data)
+and is separate from Mayhem. Recall shows the source date when available.
 
 ## Challenges you can actually work with
 
@@ -54,7 +72,8 @@ champion select without making you dig through the client.
 
 Challenge rows and dashboard shortcuts open the details that matter: the
 current and next tier, exact progress, points, percentile, supported modes, and
-champion completion count.
+champion completion count. Recorded changes appear once there is more than
+one progress snapshot.
 
 ## Match history and review
 
@@ -263,7 +282,8 @@ The container cannot discover or connect to a League client running on Windows,
 so use this profile for UI and database debugging with test data. For a local
 desktop debug run that still talks to League, set `RECALL_USER_DATA_DIR` to an
 empty directory before running `pnpm dev`; that uses the same isolated-profile
-guard without Docker.
+guard without Docker. Packaged runs with an isolated profile also leave the
+installed app's Windows login entry and automatic updates alone.
 
 To let the Docker development app connect to League on Windows, first enable
 Docker Desktop's opt-in **host networking** feature and restart Docker Desktop.

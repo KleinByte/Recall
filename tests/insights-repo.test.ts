@@ -346,6 +346,22 @@ describe("getBuildPatterns", () => {
 })
 
 describe("getObservations", () => {
+  it("requires two teams of five and exactly one owner before calculating team shares", () => {
+    for (const gameId of [1, 2, 3, 4]) {
+      matches.insertMany([buildMatchRow({ gameId })])
+      participants.insertMany(Array.from({ length: gameId === 3 ? 11 : 10 }, (_, index) => player({
+        gameId, participantId: index + 1,
+        teamId: index < (gameId === 1 ? 6 : 5) ? 100 : 200,
+        isPlayer: index === 0 || (gameId === 2 && index === 5) ? 1 : 0,
+        assists: 50,
+      })))
+    }
+    const rows = insights.getObservations({ puuid: PUUID })
+    expect(rows.map((row) => row.completeLobby)).toEqual([false, false, false, true])
+    expect(rows.map((row) => row.metrics.killParticipation)).toEqual([undefined, undefined, undefined, 1])
+    expect(rows.map((row) => row.metrics.teamDamageShare)).toEqual([undefined, undefined, undefined, .2])
+  })
+
   it("requires both teams and at least 10 participants for completeLobby", () => {
     matches.insertMany([
       buildMatchRow({
@@ -426,6 +442,9 @@ describe("getObservations", () => {
     expect(rows[1].completeLobby).toBe(true)
     expect(rows[1].metrics.killParticipation).toBeCloseTo((6 + 4) / 12)
     expect(rows[1].metrics.teamDamageShare).toBeCloseTo(12000 / 32000)
+    const contribution = insights.getTeamContribution({ puuid: PUUID, modes: ["sr_ranked_solo"] })
+    expect(contribution?.games).toBe(1)
+    expect(contribution?.damageShare).toBeCloseTo(12000 / 32000)
   })
 
   it("returns a bounded observation set for scoped matches", () => {
@@ -745,7 +764,7 @@ describe("getObservations", () => {
     expect(missing.styleAxes).toEqual({})
   })
 
-  it("parses extended JSON defensively for heal/shield metrics", () => {
+  it("requires both protection facts, preferring stored values and preserving observed zero", () => {
     matches.insertMany([
       buildMatchRow({ gameId: 1, mode: "aram", modeFamily: "aram", durationSecs: 900 }),
     ])
@@ -772,10 +791,17 @@ describe("getObservations", () => {
     const rows = insights.getObservations({ puuid: PUUID, modes: ["aram"] })
 
     expect(rows[0].completeLobby).toBe(true)
-    expect(rows[0].metrics.allyHealShieldPerMinute).toBeCloseTo(1200 / 15)
+    expect(rows[0].metrics.allyHealShieldPerMinute).toBeUndefined()
+    const protection = () => insights.getObservations({ puuid: PUUID })[0].metrics.allyHealShieldPerMinute
+    insights.db.prepare("UPDATE match_participants SET total_damage_shielded_on_teammates = 0").run()
+    expect(protection()).toBeCloseTo(1200 / 15)
+    insights.db.prepare("UPDATE match_participants SET extended_metrics_json = 'null'").run()
+    expect(protection()).toBeUndefined()
+    insights.db.prepare("UPDATE match_participants SET total_heals_on_teammates = 0").run()
+    expect(protection()).toBe(0)
   })
 
-  it("uses MAX(1, duration_secs) for rate calculations", () => {
+  it("withholds pace instead of fabricating a one-second denominator", () => {
     matches.insertMany([
       buildMatchRow({
         gameId: 1,
@@ -789,8 +815,9 @@ describe("getObservations", () => {
 
     const rows = insights.getObservations({ puuid: PUUID, modes: ["aram"] })
 
-    expect(rows[0].metrics.damagePerMinute).toBeCloseTo(5000 * 60)
-    expect(rows[0].metrics.goldPerMinute).toBeCloseTo(3000 * 60)
+    expect(rows[0].metrics.damagePerMinute).toBeUndefined()
+    expect(rows[0].metrics.goldPerMinute).toBeUndefined()
+    expect(rows[0].metrics.csPerMinute).toBeUndefined()
   })
 
   it("sets endedAt to undefined when duration is zero", () => {

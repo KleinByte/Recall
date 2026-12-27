@@ -6,6 +6,7 @@ import { registerInsightCharts } from "../../charts/register-insights"
 import { escapeTooltip } from "../../charts/formatters"
 import { CHART_COLOURS, CHART_SCORE_RAMP, CHART_STYLES } from "../../charts/recall-chart-theme"
 import { championNameById } from "../../helpers/format"
+import { formatDisplayTime } from "../../helpers/display-time"
 import type { SkillGradeComponentPoint, SkillHistoryPoint } from "../../types/stats"
 import type { Champion } from "../../types/lol"
 
@@ -60,7 +61,7 @@ const option = computed<EChartsCoreOption>(() => ({
           `Arm score ${score.toFixed(1)} / 100`,
           `Grade share ${share.toFixed(1)}%`,
           `Influence on the Grade mix ${contribution.toFixed(1)} points`,
-          `${escapeTooltip(scope)} comparison · ${escapeTooltip(game.grade ?? "–")} · ${new Date(game.playedAt).toLocaleDateString()}`,
+          `${escapeTooltip(scope)} comparison · ${escapeTooltip(game.grade ?? "–")} · ${formatDisplayTime(game.playedAt)}`,
           history ? `${escapeTooltip(championNameById(props.champions, history.championId))} · ${history.win ? "Win" : "Loss"}` : "",
         ].join("<br/>")
         : ""

@@ -31,6 +31,14 @@ function group(key: string, findings: InsightFinding[]): PatternReviewSourceGrou
 }
 
 describe("pattern review queue", () => {
+  it("does not highlight a nonzero interval rejected by the condition-family correction", () => {
+    const rejected = finding({ conditionTest: { pValue: .03, adjustedPValue: .15, passes: false } })
+    expect(isClearPattern(rejected)).toBe(false)
+    expect(patternReviewCounts([group("conditions", [rejected])])).toEqual({
+      standouts: 0, learning: 1, total: 1,
+    })
+  })
+
   it("separates clear patterns from results that still need evidence", () => {
     const clear = finding()
     const crossesZero = finding({ key: "unclear", interval: { low: -2, high: 5, level: 0.95 } })

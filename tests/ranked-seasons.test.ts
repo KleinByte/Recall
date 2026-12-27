@@ -51,6 +51,18 @@ describe("ranked season boundaries", () => {
     expect(seasons.map((season) => season.id)).toEqual(["2026-s3", "2025-s2"])
   })
 
+  it("does not overlap an annual fallback with published splits or include a split ending at the start", () => {
+    const firstDay = new Date(2025, 0, 1).getTime()
+    const transition = new Date(2025, 0, 9, 12).getTime()
+    const seasons = rankedSeasonsBetween(firstDay, transition)
+    expect(seasons.map((season) => season.id)).toEqual(["2025-s1", "2025-ranked-year"])
+    expect(pointsForSeason([point(firstDay), point(transition)], seasons[1])).toEqual([point(firstDay)])
+    const last = new Date(2026, 6, 29, 12).getTime()
+    expect(rankedSeasonsBetween(last, last).map((season) => season.id)).toEqual(["2026-s3"])
+    const january = new Date(2026, 0, 1).getTime()
+    expect(rankedSeasonsBetween(january, january).map((season) => season.id)).toEqual(["2025-s3"])
+  })
+
   it("resolves saved season IDs and offers the current split for Skill filters", () => {
     expect(rankedSeasonById("2026-s3")).toMatchObject({
       startMs: new Date(2026, 6, 29, 12).getTime(),

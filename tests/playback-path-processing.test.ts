@@ -5,6 +5,7 @@ import {
   preparePathRuns,
   simplifyTimedPath,
   smoothTimedPath,
+  timedPathPoints,
   visibleTimedPath,
   type TimedPathPoint,
 } from "../src/shared/minimap/path-processing.js"
@@ -18,6 +19,29 @@ function length(samples: TimedPathPoint[]) {
 }
 
 describe("playback path processing", () => {
+  it("does not blend a distant jump into the two preceding samples", () => {
+    const samples = [.1, .1, .1, .9].map((x, index) => ({
+      timestamp: index * 250, point: { x, y: .5 },
+    }))
+    expect(smoothTimedPath(samples)[1].point.x).toBeCloseTo(.1)
+  })
+
+  it("keeps adjacent players separate and discards times outside a segment", () => {
+    const first: PathSegment = {
+      gameId: 1, participantKey: "ally:one", startTimeMs: 0, endTimeMs: 250,
+      points: [{ x: .1, y: .9 }, { x: .2, y: .8 }], confidence: .9,
+      kind: "observed", modelVersion: 4, pointTimesMs: [500, 750],
+    }
+    expect(timedPathPoints(first).map((sample) => sample.timestamp)).toEqual([0, 250])
+    const second = {
+      ...first, participantKey: "ally:two", startTimeMs: 250, endTimeMs: 500,
+      points: [{ x: .2, y: .8 }, { x: .3, y: .7 }],
+    }
+    expect(preparePathRuns([first, second])).toHaveLength(2)
+    expect(compactObservedPathSegments([first, { ...second, participantKey: "ally:one", gameId: 2 }]))
+      .toHaveLength(2)
+  })
+
   it("suppresses micro-reversals while preserving evidence endpoints", () => {
     const samples: TimedPathPoint[] = [
       { timestamp: 0, point: { x: .2, y: .8 } },

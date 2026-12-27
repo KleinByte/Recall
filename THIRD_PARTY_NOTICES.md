@@ -31,8 +31,19 @@ licensed under the MIT License, for local model inference.
 
 ## Riot Games assets
 
-Recall includes champion portrait assets distributed through Riot Games Data
-Dragon. Recall is not endorsed by Riot Games and does not reflect the views or
+Recall includes champion portraits, items, spells and other game icons from
+Riot Games Data Dragon and the League client. The offline lane icons come
+from the [CommunityDragon 16.24 champion-select export](https://raw.communitydragon.org/16.24/plugins/rcp-fe-lol-champ-select/global/default/svg/)
+with the external stylesheet reference removed.
+
+Recall is not endorsed by Riot Games and does not reflect the views or
 opinions of Riot Games or anyone officially involved in producing or managing
 Riot Games properties. Riot Games and all associated properties are trademarks
 or registered trademarks of Riot Games, Inc.
+
+## ARAM balance reference
+
+The optional ARAM reference uses [ChampionData](https://wiki.leagueoflegends.com/en-us/Module:ChampionData/data)
+by League of Legends Wiki contributors. Recall extracts numerical modifiers
+by champion ID and displays multipliers as percentage changes. The adapted
+reference data is available under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/).

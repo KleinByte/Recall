@@ -57,6 +57,8 @@ export function createUpdaterService({
 }: UpdaterServiceOptions): UpdaterService {
   let current: UpdateStatus = { kind: "up-to-date" }
   let checkInProgress = false
+  let installInProgress = false
+  let listenersRegistered = false
   let checkTimer: NodeJS.Timeout | undefined
 
   function set(next: UpdateStatus) {
@@ -65,6 +67,8 @@ export function createUpdaterService({
   }
 
   function registerListeners() {
+    if (listenersRegistered) return
+    listenersRegistered = true
     updater.on("checking-for-update", () => {
       set({ kind: "checking" })
     })
@@ -101,7 +105,7 @@ export function createUpdaterService({
   }
 
   async function checkForUpdates() {
-    if (checkInProgress) return
+    if (checkInProgress || installInProgress) return
 
     if (!isPackaged) {
       set({ kind: "up-to-date" })
@@ -111,7 +115,10 @@ export function createUpdaterService({
     checkInProgress = true
     set({ kind: "checking" })
     try {
-      await updater.checkForUpdates().catch(() => undefined)
+      await updater.checkForUpdates()
+    } catch {
+      // The updater can reject before emitting its usual error event.
+      if (current.kind === "checking") set({ kind: "error", message: ERROR_MESSAGE })
     } finally {
       checkInProgress = false
     }
@@ -119,7 +126,7 @@ export function createUpdaterService({
 
   return {
     async start() {
-      if (!isPackaged) return
+      if (!isPackaged || checkTimer) return
 
       updater.autoDownload = true
       // electron-updater otherwise installs a downloaded release on an
@@ -150,7 +157,8 @@ export function createUpdaterService({
     },
 
     async install() {
-      if (current.kind !== "downloaded") return false
+      if (installInProgress || current.kind !== "downloaded") return false
+      installInProgress = true
       const version = current.version
       try {
         // Persist the cross-version guard while this process still owns the
@@ -168,6 +176,7 @@ export function createUpdaterService({
           console.warn("[updater] could not clear update guard:", cleanupError)
         }
         console.error("[updater] could not prepare database for install:", error)
+        installInProgress = false
         set({
           kind: "error",
           message:

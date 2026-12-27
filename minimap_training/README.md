@@ -6,7 +6,9 @@ The implementation is adapted from [bsowlx/DeepestLeague](https://github.com/bso
 
 ## Current roster update
 
-The pinned upstream checkpoint has 170 classes. Recall's local Data Dragon 16.16.1 catalog has 173. The exact additions are:
+The pinned upstream checkpoint has 170 classes. Recall's Data Dragon 16.24.1
+catalog has the same 173 champions and portrait checksums as the 16.16.1
+catalog used to train the bundled model. The additions to the upstream roster are
 
 - Locke
 - Yunara
@@ -76,6 +78,55 @@ pnpm minimap:evaluate -- --weights .minimap-training/runs/RUN_ID/weights/best.pt
 The public object tier covers the 170 legacy champions. Locke, Yunara, and
 Zaahen are present in the roster tier but require target-only, baseline, or
 human-reviewed box annotations before their object recall can be gated.
+
+### Replay vision check
+
+Run this optional CPU diagnostic to compare the shipped ONNX detector and
+OpenCV pipeline across revisions. It reads only public replay labels and
+minimap images, the packaged model and champion portraits. It prints one JSON
+summary and never starts Recall, captures the desktop, trains a model or
+reads the private roster tier.
+
+Use the project's Node version and installed dependencies. For image and YAML
+decoding, use the Python environment from `pnpm minimap:setup` or set
+`RECALL_TRAINING_PYTHON` to a Python executable with Pillow and PyYAML.
+The command prefers `.minimap-training/data/live-regression/recall-live-v1/object`
+when its `config.yaml` exists. Otherwise, unpack the
+[AAAI26 replays](https://huggingface.co/datasets/lusung33/AAAI26_LoL_MinimapDetection_Dataset)
+under `.minimap-training/data/live-regression/sources/aaai26/replays` with
+`config.yaml`, `test/images` and `test/labels`. This public-only setup skips
+`minimap:live:build` entirely. Original class indices map to model assets by
+case-insensitive name. The prepared dataset must match the model class order.
+
+```powershell
+pnpm minimap:vision:evaluate -- --games=1
+pnpm minimap:vision:evaluate
+```
+
+`--games=N` caps the run at the first N games in sorted filename order.
+Omit the flag to score the full test split. Compare runs using the dataset,
+model checksum, portrait patch and frame and label counts in the report.
+
+- Each replay must contain a frame with ten distinct labels. The first such
+  frame supplies the game roster. The first five slots are assumed blue
+  (ally), the last five red (enemy), with no designated local player.
+  All other frames must preserve the relative order of the visible slots.
+- Each 256px square crop is resized to 320px using the worker's OpenCV
+  helpers. `allClasses` counts ONNX proposals across the model roster,
+  `activeRoster` restricts proposals to the game's ten champions, and
+  `filtered` scores the final observations after visual validation and
+  portrait matching. Rejected frames still count toward recall.
+- Each visible label can match once per stage. The champion must match and
+  the centers must be within eight pixels on the 320px map. Precision divides
+  matches by predictions and recall divides matches by labels. `gained` and
+  `lost` count label matches added or removed after the active-roster stage.
+  `crowded` reports filtered recall for labels with another center closer
+  than the mean of their box widths. `isolated` covers the remaining labels.
+
+These are frame-level point metrics. The sparse spectator crops cannot
+establish desktop calibration, local-player tracking, recorded path accuracy
+or camp attribution. The three champions absent from the public object tier
+have no recall measurement here.
 
 ## Why checkpoint expansion matters
 

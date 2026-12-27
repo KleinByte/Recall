@@ -1,4 +1,6 @@
 import type { ChallengeRow } from "./types.js"
+import { isChampionChallenge } from "./pinned.js"
+import { challengeChampionLists } from "../../../src/shared/challenge-eligibility.js"
 
 export interface ChampionNeed {
   challengeId: number
@@ -24,24 +26,13 @@ export function championsNeededFor(
 ): Map<number, ChampionNeed[]> {
   const needs = new Map<number, ChampionNeed[]>()
 
-  const relevant = challenges.filter(
-    (challenge) =>
-      challenge.idListType === "CHAMPION" && challenge.isRetired === 0,
-  )
+  const relevant = challenges.filter(isChampionChallenge)
+  const requested = new Set(allChampionIds)
 
   for (const challenge of relevant) {
-    let completed: number[]
-
-    try {
-      completed = JSON.parse(challenge.completedIds) as number[]
-    } catch {
-      continue
-    }
-
-    const done = new Set(completed)
-
-    for (const championId of allChampionIds) {
-      if (done.has(championId)) continue
+    const { needed } = challengeChampionLists(challenge)
+    for (const championId of requested) {
+      if (!needed(championId)) continue
 
       const entry: ChampionNeed = {
         challengeId: challenge.challengeId,

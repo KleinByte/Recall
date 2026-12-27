@@ -153,16 +153,100 @@ export function evaluateMinimapVisualCv(cv: OpenCv, input: RgbaFrame | any): Min
   }
 }
 
-interface Candidate {
+interface Outline {
   rect: PixelRect
   placement: MinimapPlacement
+}
+
+interface Candidate extends Outline {
   score: number
   visual: MinimapVisualEvidence
   sizeDifference: number
 }
 
+function expectedFraction(hints: MinimapCalibrationHints) {
+  return clamp(hints.expectedMinimapFraction ?? expectedMinimapFraction(hints.minimapScale), 0.11, 0.4)
+}
+
+// A crop of just the middle of a map can pass every texture check. Look for
+// the thin, straight HUD trim on all four sides, independently of the scale
+// setting. A single edge (chat, health bar, terrain) is insufficient.
+export function findMinimapOutlines(frame: RgbaFrame, hints: MinimapCalibrationHints): Outline[] {
+  assertFrame(frame)
+  const { data, width, height } = frame
+  const shortest = Math.min(width, height)
+  const expected = Math.round(shortest * expectedFraction(hints))
+  const minSize = Math.max(96, Math.round(shortest * 0.11))
+  const maxSize = Math.round(shortest * 0.4)
+  const maxMargin = Math.round(shortest * 0.025)
+  const maxRadius = Math.max(2, Math.round(shortest * 0.003))
+  const samples = 24
+  const required = samples * 0.75
+  const luma = (i: number) => (data[i] + 2 * data[i + 1] + data[i + 2]) / 4
+  const contrast = (index: number, step: number) => {
+    const center = luma(index)
+    const before = luma(index - step)
+    const after = luma(index + step)
+    if (center - Math.max(before, after) >= 24) return 1
+    if (Math.min(before, after) - center >= 24) return -1
+    return 0
+  }
+  const outlines: Outline[] = []
+  for (const placement of ["left", "right"] as const) {
+    // Work in pixels measured inward from the lower corner on both axes.
+    const origin = ((height - 1) * width + (placement === "left" ? 0 : width - 1)) * 4
+    const dx = placement === "left" ? 4 : -4
+    const dy = -width * 4
+    const trim = (offset: number, extent: number, radius: number) => {
+      let bright = 0
+      let dark = 0
+      for (let i = 0; i < samples; i++) {
+        // Avoid the ends of the trim, which can carry HUD buttons.
+        const along = Math.round(extent * (0.2 + 0.6 * i / samples))
+        const horizontal = contrast(origin + offset * dy + along * dx, radius * dy)
+        const vertical = contrast(origin + offset * dx + along * dy, radius * dx)
+        if (horizontal === 1 && vertical === 1) bright++
+        if (horizontal === -1 && vertical === -1) dark++
+        if (Math.max(bright, dark) + samples - i - 1 < required) return 0
+      }
+      return bright >= required ? 1 : -1
+    }
+
+    // Only a narrow band of the two bottom corners is inspected, on full
+    // frames only. Match the polarity and thickness of opposite trim lines.
+    let found: PixelRect | undefined
+    for (let radius = 1; radius <= maxRadius && !found; radius++) {
+      for (let far = minSize - radius * 2; far <= maxSize + maxMargin; far++) {
+        const polarity = trim(far, far, radius)
+        if (!polarity) continue
+        for (let near = maxMargin + radius; near >= radius; near--) {
+          let size = far - near + 2 * radius + 1
+          if (size < minSize || size > maxSize || trim(near, far, radius) !== polarity) continue
+          let margin = near - radius
+          // The visible line can run inside the border. If centered on the
+          // expected corner map, keep its extent to avoid a second inset.
+          if (Math.abs(size + 2 * margin - expected) <= radius && margin <= expected * 0.05) {
+            size = expected
+            margin = 0
+          }
+          found = {
+            x: placement === "left" ? margin : width - size - margin,
+            y: height - size - margin,
+            width: size,
+            height: size,
+          }
+          break
+        }
+        if (found) break
+      }
+    }
+    if (found) outlines.push({ placement, rect: found })
+  }
+  return outlines
+}
+
 function candidateFractions(hints: MinimapCalibrationHints) {
-  const expected = clamp(hints.expectedMinimapFraction ?? expectedMinimapFraction(hints.minimapScale), 0.11, 0.4)
+  const expected = expectedFraction(hints)
   const fractions = new Set<number>()
   const hasScaleHint = hints.expectedMinimapFraction !== undefined || hints.minimapScale !== undefined
   const searchRadius = hasScaleHint ? 0.06 : 0.12
@@ -181,7 +265,11 @@ export class OpenCvMinimapLocator {
   constructor(private readonly cv: OpenCv, private readonly canonicalSize = 320) {}
   getDiagnostics(): MinimapLocatorDiagnostics { return structuredClone(this.diagnostics) }
 
-  locate(frame: RgbaFrame, inputHints: MinimapCalibrationHints = {}): {
+  locate(
+    frame: RgbaFrame,
+    inputHints: MinimapCalibrationHints = {},
+    outlines = findMinimapOutlines(frame, inputHints),
+  ): {
     calibration?: MinimapCalibration
     minimap?: RgbaFrame
     visual?: MinimapVisualEvidence
@@ -193,9 +281,37 @@ export class OpenCvMinimapLocator {
       const shortest = Math.min(frame.width, frame.height)
       const { expected, fractions } = candidateFractions(hints)
       const placements: MinimapPlacement[] = hints.placement ? [hints.placement] : ["left", "right"]
-      const candidates: Candidate[] = []
+      let candidates: Candidate[] = []
       let evaluatedCandidates = 0
-      for (const fraction of fractions) {
+      for (const { rect, placement } of outlines) {
+        // Check the interior, so the outline itself cannot supply the marker
+        // colors or texture that make a candidate look like a minimap.
+        const calibration = createCalibration({
+          sourceWidth: frame.width, sourceHeight: frame.height, minimapRect: rect, placement,
+        })
+        const sample = cropAndResize(this.cv, source, calibration.innerMapRect, 80, 80)
+        evaluatedCandidates++
+        try {
+          const visual = evaluateMinimapVisualCv(this.cv, sample)
+          if (!visual.valid) continue
+          const sizeDifference = Math.abs(rect.width / shortest - expected)
+          candidates.push({ rect, placement, score: visual.score, visual, sizeDifference })
+        } finally { sample.delete() }
+      }
+      if (candidates.length > 1) {
+        if (!hints.placement) {
+          this.diagnostics = {
+            evaluatedCandidates,
+            visuallyValidCandidates: candidates.length,
+            expectedFraction: expected,
+            failureReason: "ambiguous_corner",
+          }
+          return {}
+        }
+        candidates = candidates.filter((candidate) => candidate.placement === hints.placement)
+      }
+      // Borderless and occluded maps still use the existing visual search.
+      for (const fraction of candidates.length ? [] : fractions) {
         const size = Math.round(shortest * fraction)
         if (size < 96) continue
         for (const placement of placements) {

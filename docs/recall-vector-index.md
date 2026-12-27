@@ -68,13 +68,13 @@ Metric percentiles come from an immutable calibration snapshot built from comple
 
 Calibration is separated by tracked mode and rules key. It starts at the mode scope, uses position and primary-archetype child cohorts where available, shrinks sparse child cohorts toward their parent, excludes the match being scored, and treats a complete match as the independent cluster rather than counting its ten participants as ten independent matches. A mode/rules scope needs at least ten independent complete matches before it can be frozen.
 
-New games in an already frozen scope use the selected snapshot without mutating it, so playing one more game does not silently rewrite earlier grades. A newly represented scope remains **Calibrating** until an explicit recalibration includes it. Manual recalibration creates new Grade and RVI recipe identities and rebuilds stored derived results together.
+New games in an already frozen scope use the selected snapshot. New modes freeze automatically once they have enough evidence and the timeline sync has finished. Manual recalibration builds a reference for future games from up to 100 recent complete matches per eligible mode. The rebuild preserves the reference used by earlier games and keeps the Grade and RVI recipes linked.
 
 Because each installation has a different local reference population, RoleFit and RVI are stable within that installation and recipe, but they are not advertised as cross-user absolute scores.
 
 ## Scopes and sample descriptors
 
-Recall exposes Overall, Position, and the two most-played Primary Archetype scopes from exact-recipe observations. Champion-position scope cards are intentionally omitted. A recent view uses the newest measured window without changing the career aggregate or frozen calibration.
+Recall exposes Overall, Position, and the two most-played Primary Archetype scopes from exact-recipe observations. Champion-position scope cards are intentionally omitted. The recent view uses up to 20 of the newest measured games, including measured zeroes. Games without a Recall Score still count toward career coverage. Later metric evidence can explain a game but cannot add a scored arm omitted by its frozen Grade.
 
 The career-only Range arm requires at least 20 measured RoleFit observations. Its consistency half combines the lower quartile with a MAD-based repeatability score. Its versatility half combines performance floors and Hill-diversity breadth across eligible categories; Summoner's Rift uses position, archetype, and champion domains, while Abyss profiles use archetype and champion domains. Raw consistency and diversity summaries remain available as evidence for that arm.
 

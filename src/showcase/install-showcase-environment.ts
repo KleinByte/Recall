@@ -1064,8 +1064,13 @@ function channelValue(channel: string, args: unknown[]) {
     case "champions:catalog": return champions
     case "settings:ui:get": return { isColoredWhenDone: true, showChampionNames: true, sidebarCollapsed: false }
     case "settings:ui:set": return args[0]
+    case "settings:launch-at-login:set":
+    case "settings:minimap-telemetry:set":
+    case "settings:minimap-vision-debug:set":
+    case "settings:minimap-vision-overlay:set": return args[0]
     case "settings:launch-at-login:get": return true
     case "settings:minimap-telemetry:get": return true
+    case "minimap-telemetry:health": return { state: "idle", processedFrames: 0, confirmedObservations: 0 }
     case "settings:minimap-vision-debug:get": return false
     case "settings:minimap-vision-overlay:get": return false
     case "settings:display-timezone:get": return { timeZone: "America/Chicago" }
@@ -1073,10 +1078,12 @@ function channelValue(channel: string, args: unknown[]) {
     case "settings:last-seen-patch-notes-version:set": return args[0]
     case "cache:aram-stats:get": return {}
     case "cache:aram-stats:set": return args[0]
-    case "cache:ddragon-version:get": return "16.14.1"
+    case "cache:ddragon-version:get": return "16.24.1"
     case "cache:ddragon-version:set": return args[0]
     case "app:update-status": return { kind: "up-to-date" }
     case "app:refresh-all": return { fetched: 0, inserted: 0 }
+    case "lcu:request": return args[0] === "/lol-patch/v1/game-version" ? "16.24.1" : []
+    case "challenges:refresh": return { total: challenges.length, changed: 0 }
     case "live:get": return currentLiveSession
     case "tempo-overlay:status": return { visible: true, locked: false, shortcutRegistered: true }
     case "tempo-overlay:lock": return { visible: true, locked: true, shortcutRegistered: true }
@@ -1098,6 +1105,10 @@ function channelValue(channel: string, args: unknown[]) {
     case "stats:records": return personalRecords
     case "champions:ranked": return { ranked: rankingRows, earlySignals: [], best: rankingRows.slice(0, 3), worst: [...rankingRows].reverse().slice(0, 3) }
     case "profile:summary": return profile
+    case "profile:trend": return [
+      { recordedAt: Date.now() - 14 * 86_400_000, totalScore: 8_450 },
+      { recordedAt: Date.now(), totalScore: profile.challenges.totalScore },
+    ]
     case "challenges:list": return challenges
     case "challenges:champion-needs": return Object.fromEntries(champions.map((champion, index) => [champion.id, index < 4 ? [{ challengeId: 101 + (index % 3), name: challenges[index % 3].name, currentLevel: challenges[index % 3].currentLevel, currentValue: challenges[index % 3].currentValue, nextThreshold: challenges[index % 3].nextThreshold }] : []]))
     case "ranked:history": return rankedHistory

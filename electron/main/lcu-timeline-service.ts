@@ -5,6 +5,7 @@ import type {
 } from "./database/live-game-capture-repo.js"
 import { LcuRequestError, type LcuClient } from "./lcu-client.js"
 import {
+  completeMappedTimeline,
   mapTimeline,
   TIMELINE_MAPPER_VERSION,
   type CompactTimeline,
@@ -22,13 +23,14 @@ import { deriveParticipantLifeIntervals } from "./matches/participant-life-inter
 type TimelineFrames = Parameters<typeof mapTimeline>[0]
 
 interface LcuTimelineDto {
+  metadata?: { matchId?: string }
   frames?: TimelineFrames
   info?: { frames?: TimelineFrames }
 }
 
 type LcuTimelineResponse = LcuTimelineDto | TimelineFrames
 
-type TimelineStatus = "pending" | "loading" | "ready" | "unavailable" | "error"
+type TimelineStatus = "pending" | "loading" | "unavailable" | "error"
 
 export const LCU_TIMELINE_MAX_ATTEMPTS = 3
 export const LCU_TIMELINE_RETRY_DELAY_MS = 200
@@ -68,8 +70,11 @@ function retryableTimelineError(error: unknown): boolean {
  * enrichment remain local and keyless.
  */
 export class LcuTimelineService {
+  private readonly requests = new Map<string, Promise<TimelineState>>()
   private readonly drainingAccounts = new Set<string>()
   private readonly drainingTasks = new Map<string, Promise<void>>()
+  private readonly reviewedAccounts = new Set<string>()
+  private readonly reviewedGames = new Map<string, Set<number>>()
 
   constructor(
     private readonly db: Database,
@@ -85,47 +90,51 @@ export class LcuTimelineService {
     private readonly requestTimeoutMs = LCU_TIMELINE_REQUEST_TIMEOUT_MS,
   ) {}
 
-  get(gameId: number, puuid: string) {
+  get(gameId: number, puuid: string): TimelineState {
     const timelines = new TimelineRepository(this.db)
-    const current = this.withParticipantLifeIntervals(
-      gameId,
-      puuid,
-      timelines.state(gameId, puuid),
-    )
-    if (current.status !== "not_requested") return current
-
-    const local = timelines.source(gameId, puuid, "league_client")
-    if (!local || (local.status === "ready" &&
-        local.mapperVersion !== TIMELINE_MAPPER_VERSION)) {
-      const remapped = this.remapRetained(gameId, puuid)
-      if (!remapped) return current
+    const candidates = timelines.remappingCandidates(gameId, puuid)
+    if (candidates.length) {
       const sources = new MatchSourceRepository(this.db)
-      this.db.transaction(() => {
+      const remapped = this.remapRetained(gameId, puuid, sources, candidates)
+      if (remapped) {
         sources.persistTimelineSource({
           gameId,
           puuid,
-          source: "league_client",
-          sourceMatchId: String(gameId),
+          source: remapped.sourcePayload.source,
+          sourceMatchId: remapped.sourcePayload.sourceMatchId,
           mapperVersion: TIMELINE_MAPPER_VERSION,
           timeline: remapped.summary,
           sourcePayload: remapped.sourcePayload,
           capturedAt: remapped.fetchedAt,
         })
-        sources.setMappingResult(remapped.sourcePayload, "mapped", Date.now(), {
-          gameId,
-          mapperVersion: TIMELINE_MAPPER_VERSION,
+        void Promise.resolve(this.onReady?.(gameId, puuid, remapped.summary)).catch((error) => {
+          console.warn(`Timeline labels could not be reevaluated: ${(error as Error).message}`)
         })
-      })()
-      void Promise.resolve(this.onReady?.(gameId, puuid, remapped.summary)).catch((error) => {
+      }
+    }
+    const state = timelines.state(gameId, puuid)
+    if (state.status === "ready" && !this.reviewedAccounts.has(puuid)) {
+      const repaired = this.repairStoredTimeline(timelines, gameId, puuid)
+      if (repaired) state.summary = repaired
+    }
+    if (state.status === "loading" && !this.requests.has(`${gameId}:${puuid}`)) {
+      return { status: "error", error: "Timeline loading was interrupted. Try loading it again." }
+    }
+    return this.withParticipantLifeIntervals(gameId, puuid, state)
+  }
+
+  private repairStoredTimeline(timelines: TimelineRepository, gameId: number, puuid: string) {
+    const checked = this.reviewedGames.get(puuid) ?? new Set<number>()
+    if (checked.has(gameId)) return
+    checked.add(gameId)
+    this.reviewedGames.set(puuid, checked)
+    const repaired = timelines.repairRoster(gameId, puuid)
+    if (repaired) {
+      void Promise.resolve(this.onReady?.(gameId, puuid, repaired)).catch((error) => {
         console.warn(`Timeline labels could not be reevaluated: ${(error as Error).message}`)
       })
-      return this.withParticipantLifeIntervals(
-        gameId,
-        puuid,
-        timelines.state(gameId, puuid),
-      )
     }
-    return current
+    return repaired
   }
 
   /** Adds durable live life-state to whichever authoritative timeline wins. */
@@ -152,19 +161,32 @@ export class LcuTimelineService {
     }
   }
 
-  async request(gameId: number, puuid: string, manualRetry = false) {
+  request(gameId: number, puuid: string, manualRetry = false) {
+    const key = `${gameId}:${puuid}`
+    const active = this.requests.get(key)
+    if (active) return active
+    const task = Promise.resolve()
+      .then(() => this.requestOnce(gameId, puuid, manualRetry))
+      .finally(() => this.requests.delete(key))
+    this.requests.set(key, task)
+    return task
+  }
+
+  private async requestOnce(gameId: number, puuid: string, manualRetry: boolean) {
     const current = this.get(gameId, puuid)
     if (current.status === "ready") return current
     if (current.status === "unavailable" && !manualRetry) return current
 
     const match = this.db.prepare(
       `SELECT riot_match_id AS riotMatchId, played_at AS playedAt,
-              duration_secs AS durationSecs FROM matches
+              duration_secs AS durationSecs, queue_id AS queueId, game_mode AS gameMode FROM matches
        WHERE game_id = ? AND puuid = ?`,
     ).get(gameId, puuid) as {
       riotMatchId?: string
       playedAt: number
       durationSecs: number
+      queueId: number
+      gameMode: string
     } | undefined
     if (!match) throw new Error("Match not found")
 
@@ -217,6 +239,7 @@ export class LcuTimelineService {
           participant.participantId,
           participant.teamId,
         ])),
+        match,
       )
       summary = this.liveCaptures?.enrichTimeline(
         gameId,
@@ -224,14 +247,16 @@ export class LcuTimelineService {
         summary,
         participants,
       ) ?? summary
-      this.db.transaction(() => {
-        this.write(gameId, puuid, "ready", {
-          fetchedAt,
-          data: summary,
-          sourcePayload: rawPayload,
-        })
-        sourceRepository!.setMappingResult(rawPayload!, "mapped", fetchedAt, { gameId })
-      })()
+      sourceRepository.persistTimelineSource({
+        gameId,
+        puuid,
+        source: "league_client",
+        sourceMatchId: String(gameId),
+        mapperVersion: TIMELINE_MAPPER_VERSION,
+        timeline: summary,
+        sourcePayload: rawPayload,
+        capturedAt: fetchedAt,
+      })
       try {
         await this.onReady?.(gameId, puuid, summary)
       } catch (error) {
@@ -247,15 +272,18 @@ export class LcuTimelineService {
       const status = error instanceof IncompleteLcuTimelineError ? "unavailable" :
         missingRecentlyFinishedTimeline ? "error" :
         error instanceof LcuRequestError && error.status === 404 ? "unavailable" : "error"
+      // Leave archived input pending on contention. The get() below can
+      // immediately remap it without consuming another client request.
+      const busy = /^(SQLITE_BUSY|SQLITE_LOCKED)/.test(String((error as { code?: string })?.code))
       this.db.transaction(() => {
-        if (rawPayload && sourceRepository) {
+        if (rawPayload && sourceRepository && !busy) {
           sourceRepository.setMappingResult(rawPayload, "unmappable", Date.now(), {
             gameId,
             error: errorMessage,
           })
         }
-        this.write(gameId, puuid, status, { error: errorMessage })
-      })()
+        this.write(gameId, puuid, status, errorMessage)
+      }).immediate()
     }
 
     this.onUpdated(gameId)
@@ -275,6 +303,15 @@ export class LcuTimelineService {
         // rebuild every such artifact before spending the client's short
         // history window on network requests for the newest uncached games.
         const timelines = new TimelineRepository(this.db)
+        if (!this.reviewedAccounts.has(puuid)) {
+          const candidates = timelines.legacyRosterCandidates(puuid)
+          for (const [index, gameId] of candidates.entries()) {
+            if (index && index % 20 === 0) await new Promise<void>((resolve) => setImmediate(resolve))
+            this.repairStoredTimeline(timelines, gameId, puuid)
+          }
+          this.reviewedAccounts.add(puuid)
+          this.reviewedGames.delete(puuid)
+        }
         for (const gameId of timelines.staleLocalReadyGames(puuid)) this.get(gameId, puuid)
         const gameIds = timelines.captureCandidates(
           puuid,
@@ -294,52 +331,47 @@ export class LcuTimelineService {
     return task
   }
 
-  /** Reprocesses durable raw LCU data when mapping logic gains richer fields. */
-  private remapRetained(gameId: number, puuid: string): {
-    summary: CompactTimeline
-    sourcePayload: RawPayloadIdentity
-    fetchedAt: number
-  } | undefined {
-    try {
-      const retained = new MatchSourceRepository(this.db).readLatestPayloadRecord({
-        ownerPuuid: puuid,
-        source: "league_client",
-        sourceMatchId: String(gameId),
-        kind: "timeline",
-      })
-      if (!retained) return undefined
-      const dto = retained.body as LcuTimelineResponse
-      const frames = Array.isArray(dto) ? dto : dto.frames ?? dto.info?.frames
-      if (!frames?.length) return undefined
-      const participants = this.db.prepare(
-        `SELECT participant_id AS participantId, team_id AS teamId,
-                is_player AS isPlayer, summoner_name AS summonerName
-         FROM match_participants WHERE game_id = ? AND puuid = ?`,
-      ).all(gameId, puuid) as LiveCaptureParticipant[]
-      const owner = participants.find((participant) => participant.isPlayer === 1)
-      if (!owner) return undefined
-      let summary = mapTimeline(
-        frames,
-        owner.participantId,
-        new Map(participants.map((participant) => [
-          participant.participantId,
-          participant.teamId,
-        ])),
-      )
-      summary = this.liveCaptures?.enrichTimeline(
-        gameId,
-        puuid,
-        summary,
-        participants,
-      ) ?? summary
-      return {
-        summary,
-        sourcePayload: retained.identity,
-        fetchedAt: retained.fetchedAt,
+  /** Rebuild from retained payloads even after a match leaves the client's history. */
+  private remapRetained(
+    gameId: number,
+    puuid: string,
+    sources: MatchSourceRepository,
+    candidates: ReturnType<TimelineRepository["remappingCandidates"]>,
+  ) {
+    const participants = this.db.prepare(
+      `SELECT participant_id AS participantId, team_id AS teamId,
+              is_player AS isPlayer, summoner_name AS summonerName
+       FROM match_participants WHERE game_id = ? AND puuid = ?`,
+    ).all(gameId, puuid) as LiveCaptureParticipant[]
+    const owner = participants.find((participant) => participant.isPlayer === 1)
+    if (!owner) return undefined
+    const teams = new Map(participants.map((entry) => [entry.participantId, entry.teamId]))
+    for (const candidate of candidates) {
+      const { source, sourceMatchId, sha256, fetchedAt, durationSecs } = candidate
+      const sourcePayload: RawPayloadIdentity = {
+        ownerPuuid: puuid, source, sourceMatchId, kind: "timeline", sha256,
       }
-    } catch {
-      return undefined
+      try {
+        const dto = sources.read(sourcePayload) as LcuTimelineResponse
+        if (source === "match_v5" && !Array.isArray(dto) &&
+            dto.metadata?.matchId && dto.metadata.matchId !== sourceMatchId) continue
+        const frames = Array.isArray(dto) ? dto : dto.frames ?? dto.info?.frames
+        if (!frames?.length) continue
+        let summary = mapTimeline(frames, owner.participantId, teams, candidate)
+        if (source === "match_v5") {
+          if (!completeMappedTimeline(summary, [...teams.keys()], durationSecs, candidate)) continue
+        } else {
+          summary = this.liveCaptures?.enrichTimeline(
+            gameId, puuid, summary, participants,
+          ) ?? summary
+        }
+        return { summary, sourcePayload, fetchedAt }
+      } catch {
+        // A corrupt or unsupported payload must not mask another usable copy.
+        continue
+      }
     }
+    return undefined
   }
 
   private async fetchTimelineWithRetry(
@@ -392,29 +424,8 @@ export class LcuTimelineService {
     gameId: number,
     puuid: string,
     status: TimelineStatus,
-    values: {
-      fetchedAt?: number
-      error?: string
-      data?: CompactTimeline
-      sourcePayload?: RawPayloadIdentity
-    } = {},
+    error?: string,
   ) {
-    if (status === "ready") {
-      if (!values.data) throw new Error("ready_timeline_requires_data")
-      const capturedAt = values.fetchedAt ?? Date.now()
-      new TimelineRepository(this.db).persistReady({
-        gameId,
-        puuid,
-        source: "league_client",
-        sourceMatchId: String(gameId),
-        mapperVersion: TIMELINE_MAPPER_VERSION,
-        timeline: values.data,
-        sourcePayloadSha256: values.sourcePayload?.sha256,
-        capturedAt,
-        fetchedAt: values.fetchedAt,
-      })
-      return
-    }
     new TimelineRepository(this.db).persistStatus({
       gameId,
       puuid,
@@ -422,9 +433,8 @@ export class LcuTimelineService {
       sourceMatchId: String(gameId),
       mapperVersion: TIMELINE_MAPPER_VERSION,
       status,
-      capturedAt: values.fetchedAt ?? Date.now(),
-      fetchedAt: values.fetchedAt,
-      error: values.error,
+      capturedAt: Date.now(),
+      error,
     })
   }
 }

@@ -46,13 +46,11 @@ describe("rankToPoints", () => {
     )
   })
 
-  it("keeps the apex tiers above diamond", () => {
-    expect(rankToPoints("MASTER", "I", 0)).toBeGreaterThan(
-      rankToPoints("DIAMOND", "I", 99),
-    )
-    expect(rankToPoints("CHALLENGER", "I", 500)).toBeGreaterThan(
-      rankToPoints("GRANDMASTER", "I", 500),
-    )
+  it("tracks continuous LP through apex promotions without counting phantom divisions", () => {
+    expect(rankToPoints("MASTER", "I", 0)).toBe(rankToPoints("DIAMOND", "I", 99) + 1)
+    expect(rankToPoints("MASTER", "", 0)).toBe(2800)
+    expect(rankToPoints("GRANDMASTER", "I", 500)).toBe(3300)
+    expect(rankToPoints("CHALLENGER", "I", 500)).toBe(3300)
   })
 
   it("treats an unranked player as zero", () => {

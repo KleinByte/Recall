@@ -43,6 +43,7 @@ yarn.lock
 !/docs/refactor-implementation-2026-08-12.md
 !/docs/data-integrity-and-analytics-methodology.md
 !/docs/recall-vector-index.md
+!/docs/maintenance-2026-12-27.md
 !/docs/screenshots/
 !/docs/screenshots/**
 minimap_training/capture_riot_replay_dataset.py

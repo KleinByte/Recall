@@ -12,6 +12,7 @@ import type {
   PathSegmentKind,
 } from "../shared/minimap/contracts"
 import {
+  DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE,
   pointAtTimedPath,
   simplifyTimedPath,
   smoothTimedPath,
@@ -26,7 +27,7 @@ import type {
 } from "../types/review"
 import type { ParticipantRow } from "../types/stats"
 
-export const DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE = 0.68
+export { DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE }
 export const MIN_MINIMAP_PLAYBACK_CONFIDENCE = 0.5
 export const MAX_MINIMAP_PLAYBACK_CONFIDENCE = 0.95
 export const DEFAULT_PLAYBACK_TRAIL_LOOKBACK_MS = 30_000
@@ -36,7 +37,6 @@ const INSTANT_SEGMENT_HOLD_MS = 1_500
 const RESPAWN_SOON_MS = 30_000
 const CAMP_CLEAR_PULSE_MS = 3_000
 const ROUTE_TIME_EPSILON_MS = 2
-const ROUTE_POINT_EPSILON = 0.0001
 const MAXIMUM_CONTINUOUS_CV_GAP_MS = 1_000
 const BASE_TRAVEL_ALLOWANCE = 0.035
 const TRAVEL_ALLOWANCE_PER_SECOND = 0.045
@@ -159,6 +159,11 @@ interface UnifiedParticipantRoute {
   controls: UnifiedRouteControl[]
   timestamps: number[]
   teamId?: number
+  life?: {
+    events: TimelineEvent[]
+    intervals?: ParticipantLifeInterval[]
+    windows: PlaybackLifeWindow[]
+  }
 }
 
 interface PlaybackLifeWindow {
@@ -179,11 +184,18 @@ function normalizeIdentity(value?: string) {
   return value?.trim().toLocaleLowerCase().replaceAll(" ", "") ?? ""
 }
 
-function identityVariants(value?: string) {
-  const normalized = normalizeIdentity(value)
-  if (!normalized) return []
-  const gameName = normalized.split("#")[0]
-  return gameName && gameName !== normalized ? [normalized, gameName] : [normalized]
+function resolveRiotId(value: string, candidates: ParticipantRow[]) {
+  const wanted = normalizeIdentity(value)
+  if (!wanted) return undefined
+  const exact = candidates.filter((entry) => normalizeIdentity(entry.summonerName) === wanted)
+  if (exact.length === 1 && wanted.includes("#")) return exact[0]
+  // Older scoreboards omitted tags. Never collapse two distinct full Riot IDs.
+  const matches = candidates.filter((entry) => {
+    const name = normalizeIdentity(entry.summonerName)
+    return (!name.includes("#") || !wanted.includes("#")) &&
+      name.split("#")[0] === wanted.split("#")[0]
+  })
+  return matches.length === 1 ? matches[0] : undefined
 }
 
 function normalizeChampionName(value?: string) {
@@ -280,7 +292,6 @@ export function bindMinimapParticipants(
   if (!review || scoreboard.length === 0) return []
   const owner = scoreboard.find((participant) => participant.isPlayer === 1)
   const ownerTeamId = owner?.teamId
-  const ownerIdentities = new Set(identityVariants(owner?.summonerName))
   const unused = new Set(scoreboard.map((participant) => participant.participantId))
   const bindings: MinimapParticipantBinding[] = []
 
@@ -310,11 +321,7 @@ export function bindMinimapParticipants(
       participantKey,
       championName: parsed.championName ?? "",
       team: parsed.team,
-      isLocal: Boolean(
-        parsed.riotId && identityVariants(parsed.riotId).some((identity) =>
-          ownerIdentities.has(identity),
-        ),
-      ),
+      isLocal: false,
     })
   }
 
@@ -326,10 +333,7 @@ export function bindMinimapParticipants(
   for (const participant of metadata) {
     const parsed = participantKeyMetadata(participant.participantKey)
     const keyIdentity = parsed?.riotId
-    const localByIdentity = Boolean(
-      keyIdentity && identityVariants(keyIdentity).some((identity) => ownerIdentities.has(identity)),
-    )
-    if ((participant.isLocal || localByIdentity) &&
+    if (participant.team === "ally" && participant.isLocal &&
         bind(participant.participantKey, owner, "local")) continue
 
     const expectedTeamId = teamFor(participant.team, ownerTeamId)
@@ -339,12 +343,8 @@ export function bindMinimapParticipants(
     )
 
     if (keyIdentity) {
-      const wanted = new Set(identityVariants(keyIdentity))
-      const identityMatches = teamCandidates.filter((candidate) =>
-        identityVariants(candidate.summonerName).some((identity) => wanted.has(identity)),
-      )
-      if (identityMatches.length === 1 &&
-          bind(participant.participantKey, identityMatches[0], "riot_id")) continue
+      const match = resolveRiotId(keyIdentity, teamCandidates)
+      if (match && bind(participant.participantKey, match, match === owner ? "local" : "riot_id")) continue
     }
 
     const wantedChampion = normalizeChampionName(
@@ -387,6 +387,16 @@ function usableNormalizedPoint(point: NormalizedPoint | undefined): point is Nor
   )
 }
 
+function usableRouteSegment(segment: PathSegment, minimumConfidence: number) {
+  if (segment.kind === "observed") {
+    return segment.modelVersion >= 2 && segment.confidence >= minimumConfidence &&
+      segment.points.length > 0 && segment.points.every(usableNormalizedPoint)
+  }
+  return segment.kind === "inferred" && segment.modelVersion >= 3 &&
+    segment.confidence >= Math.max(0.35, minimumConfidence * 0.65) &&
+    segment.points.length >= 2 && segment.points.every(usableNormalizedPoint)
+}
+
 function interpolatePoint(left: NormalizedPoint, right: NormalizedPoint, amount: number) {
   return {
     x: left.x + (right.x - left.x) * amount,
@@ -405,40 +415,13 @@ function segmentContainsTimestamp(segment: PathSegment, timestamp: number) {
   return Math.abs(timestamp - segment.startTimeMs) <= INSTANT_SEGMENT_HOLD_MS
 }
 
-function pointAtSegmentTime(segment: PathSegment, timestamp: number): NormalizedPoint | undefined {
-  const points = segment.points
-  if (points.length === 0 || points.some((point) => !usableNormalizedPoint(point))) return undefined
-  if (points.length === 1 || segment.endTimeMs <= segment.startTimeMs) return points[0]
-  if (segment.pointTimesMs?.length === points.length) {
-    let timed = timedSegmentCache.get(segment)
-    if (!timed) {
-      timed = timedPathPoints(segment)
-      timedSegmentCache.set(segment, timed)
-    }
-    return pointAtTimedPath(timed, timestamp)?.point
+function timedSegment(segment: PathSegment) {
+  let timed = timedSegmentCache.get(segment)
+  if (!timed) {
+    timed = timedPathPoints(segment)
+    timedSegmentCache.set(segment, timed)
   }
-  const progress = Math.max(0, Math.min(
-    1,
-    (timestamp - segment.startTimeMs) / (segment.endTimeMs - segment.startTimeMs),
-  ))
-  const distances = points.slice(1).map((point, index) =>
-    pointDistance(points[index], point),
-  )
-  const totalDistance = distances.reduce((sum, distance) => sum + distance, 0)
-  if (totalDistance <= ROUTE_POINT_EPSILON) return points[0]
-  const targetDistance = progress * totalDistance
-  let traversed = 0
-  for (let index = 0; index < distances.length; index += 1) {
-    const next = traversed + distances[index]
-    if (targetDistance <= next || index === distances.length - 1) {
-      const amount = distances[index] <= ROUTE_POINT_EPSILON
-        ? 0
-        : (targetDistance - traversed) / distances[index]
-      return interpolatePoint(points[index], points[index + 1], amount)
-    }
-    traversed = next
-  }
-  return points.at(-1)
+  return timed
 }
 
 function normalizedPercent(value: number) {
@@ -472,7 +455,8 @@ function normalizeRouteControls(controls: UnifiedRouteControl[]) {
   controls.sort((left, right) => left.timestamp - right.timestamp)
   const normalized: UnifiedRouteControl[] = []
   for (const control of controls) appendRouteControl(normalized, control)
-  controls.splice(0, controls.length, ...normalized)
+  controls.length = 0
+  for (const control of normalized) controls.push(control)
 }
 
 function timelineRouteControls(
@@ -521,10 +505,8 @@ function observedCvRouteRuns(
   if (!index) return []
   const runs: CvRouteRun[] = []
   for (const segment of index.segments) {
-    if (segment.modelVersion < 2 || segment.kind !== "observed" ||
-        segment.confidence < minimumConfidence || segment.points.length === 0 ||
-        segment.points.some((point) => !usableNormalizedPoint(point))) continue
-    const segmentControls = timedPathPoints(segment).map((sample) => ({
+    if (segment.kind !== "observed" || !usableRouteSegment(segment, minimumConfidence)) continue
+    const segmentControls = timedSegment(segment).map((sample) => ({
       timestamp: sample.timestamp,
       point: sample.point,
       source: "cv_observed" as const,
@@ -536,7 +518,7 @@ function observedCvRouteRuns(
     const firstControl = segmentControls[0]
     const continuous = Boolean(
       previous && previousControl &&
-      firstControl.timestamp - previousControl.timestamp <= ROUTE_TIME_EPSILON_MS &&
+      Math.abs(firstControl.timestamp - previousControl.timestamp) <= ROUTE_TIME_EPSILON_MS &&
       pointDistance(previousControl.point, firstControl.point) <= 0.005,
     )
     const run = continuous ? previous! : {
@@ -582,20 +564,23 @@ function cvRunReward(run: CvRouteRun) {
 }
 
 /**
- * Selects the coherent CV runs between two mandatory Riot anchors. Short CV
+ * Selects coherent CV runs between mandatory Riot anchors, or to either
+ * side of the first and last positioned snapshots. Short CV
  * sightings are valuable, but a map-wide two-frame identity swap costs more
  * than it contributes. This turns missing/rejected runs into an estimated
  * bridge instead of snapping the token to each detector decision.
  */
 function coherentCvRunsBetween(
   runs: CvRouteRun[],
-  left: UnifiedRouteControl,
-  right: UnifiedRouteControl,
+  left: UnifiedRouteControl | undefined,
+  right: UnifiedRouteControl | undefined,
 ) {
+  const earliest = left ? left.timestamp + ROUTE_TIME_EPSILON_MS : Number.NEGATIVE_INFINITY
+  const latest = right ? right.timestamp - ROUTE_TIME_EPSILON_MS : Number.POSITIVE_INFINITY
   const candidates = runs.flatMap((run) => {
+    if (run.controls[0].timestamp >= latest || run.controls.at(-1)!.timestamp <= earliest) return []
     const controls = run.controls.filter((control) =>
-      control.timestamp > left.timestamp + ROUTE_TIME_EPSILON_MS &&
-      control.timestamp < right.timestamp - ROUTE_TIME_EPSILON_MS,
+      control.timestamp > earliest && control.timestamp < latest,
     )
     return controls.length ? [{ ...run, controls }] : []
   }).sort((first, second) =>
@@ -604,7 +589,7 @@ function coherentCvRunsBetween(
   if (candidates.length === 0) return []
 
   const scores = candidates.map((run) =>
-    cvRunReward(run) - transitionPenalty(left, run.controls[0]),
+    cvRunReward(run) - (left ? transitionPenalty(left, run.controls[0]) : 0),
   )
   const previous = candidates.map(() => -1)
   for (let current = 0; current < candidates.length; current += 1) {
@@ -624,10 +609,9 @@ function coherentCvRunsBetween(
   let bestScore = 0
   let bestIndex = -1
   for (let index = 0; index < candidates.length; index += 1) {
-    const score = scores[index] - transitionPenalty(
-      candidates[index].controls.at(-1)!,
-      right,
-    )
+    const score = scores[index] - (right
+      ? transitionPenalty(candidates[index].controls.at(-1)!, right)
+      : 0)
     if (score > bestScore) {
       bestScore = score
       bestIndex = index
@@ -641,55 +625,12 @@ function coherentCvRunsBetween(
   return selected
 }
 
-function coherentCvRunsAfter(
-  runs: CvRouteRun[],
-  left: UnifiedRouteControl,
-) {
-  const candidates = runs.flatMap((run) => {
-    const controls = run.controls.filter((control) =>
-      control.timestamp > left.timestamp + ROUTE_TIME_EPSILON_MS,
-    )
-    return controls.length ? [{ ...run, controls }] : []
-  }).sort((first, second) =>
-    first.controls[0].timestamp - second.controls[0].timestamp,
-  )
-  const scores = candidates.map((run) =>
-    cvRunReward(run) - transitionPenalty(left, run.controls[0]),
-  )
-  const previous = candidates.map(() => -1)
-  let bestScore = 0
-  let bestIndex = -1
-  for (let current = 0; current < candidates.length; current += 1) {
-    const reward = cvRunReward(candidates[current])
-    for (let candidate = 0; candidate < current; candidate += 1) {
-      const from = candidates[candidate].controls.at(-1)!
-      const to = candidates[current].controls[0]
-      if (to.timestamp <= from.timestamp) continue
-      const score = scores[candidate] + reward - transitionPenalty(from, to)
-      if (score > scores[current]) {
-        scores[current] = score
-        previous[current] = candidate
-      }
-    }
-    if (scores[current] > bestScore) {
-      bestScore = scores[current]
-      bestIndex = current
-    }
-  }
-  const selected: CvRouteRun[] = []
-  while (bestIndex >= 0) {
-    selected.unshift(candidates[bestIndex])
-    bestIndex = previous[bestIndex]
-  }
-  return selected
-}
-
 function routeControlPointAt(
   controls: UnifiedRouteControl[],
+  timestamps: number[],
   timestamp: number,
 ) {
   if (controls.length === 0) return undefined
-  const timestamps = controls.map((control) => control.timestamp)
   const afterIndex = upperBound(timestamps, timestamp)
   const before = afterIndex > 0 ? controls[afterIndex - 1] : undefined
   if (before && Math.abs(before.timestamp - timestamp) <= ROUTE_TIME_EPSILON_MS) {
@@ -704,20 +645,6 @@ function routeControlPointAt(
   )
 }
 
-function inferredPointTimestamp(segment: PathSegment, pointIndex: number) {
-  if (segment.points.length <= 1 || segment.endTimeMs <= segment.startTimeMs) {
-    return segment.startTimeMs
-  }
-  const distances = segment.points.slice(1).map((point, index) =>
-    pointDistance(segment.points[index], point),
-  )
-  const totalDistance = distances.reduce((sum, distance) => sum + distance, 0)
-  if (totalDistance <= ROUTE_POINT_EPSILON) return pointTimestamp(segment, pointIndex)
-  const traversed = distances.slice(0, pointIndex).reduce((sum, distance) => sum + distance, 0)
-  return segment.startTimeMs +
-    (segment.endTimeMs - segment.startTimeMs) * traversed / totalDistance
-}
-
 /**
  * Adds graph-backed model-three inference only when it agrees with the
  * already-selected evidence endpoints. This preserves the navigation shape
@@ -730,35 +657,35 @@ function appendCoherentInferredControls(input: {
   minimumConfidence: number
 }) {
   const inferredSegments = input.segmentIndex?.segments.filter((segment) =>
-    segment.modelVersion >= 3 &&
-    segment.kind === "inferred" &&
-    segment.confidence >= Math.max(0.35, input.minimumConfidence * 0.65) &&
-    segment.points.length >= 2 &&
-    segment.points.every(usableNormalizedPoint),
+    segment.kind === "inferred" && usableRouteSegment(segment, input.minimumConfidence),
   ) ?? []
   if (inferredSegments.length === 0) return
   normalizeRouteControls(input.controls)
+  // Validate every estimate against the original evidence. An earlier
+  // estimate must not legitimize a later conflicting route.
+  const timestamps = input.controls.map((control) => control.timestamp)
+  const accepted: UnifiedRouteControl[] = []
   for (const [segmentIndex, segment] of inferredSegments.entries()) {
     const first = segment.points[0]
     const last = segment.points.at(-1)!
-    const baselineStart = routeControlPointAt(input.controls, segment.startTimeMs)
-    const baselineEnd = routeControlPointAt(input.controls, segment.endTimeMs)
+    const baselineStart = routeControlPointAt(input.controls, timestamps, segment.startTimeMs)
+    const baselineEnd = routeControlPointAt(input.controls, timestamps, segment.endTimeMs)
     if (input.hasObservedCvRuns && (
       !baselineStart || !baselineEnd ||
       pointDistance(baselineStart, first) > 0.065 ||
       pointDistance(baselineEnd, last) > 0.065
     )) continue
     const runKey = `cv-inferred:${segmentIndex}:${Math.round(segment.startTimeMs)}`
-    segment.points.forEach((point, pointIndex) => appendRouteControl(input.controls, {
-      timestamp: inferredPointTimestamp(segment, pointIndex),
+    for (const { timestamp, point } of timedSegment(segment)) accepted.push({
+      timestamp,
       point,
       source: "cv_estimated",
       origin: "minimap_cv",
       confidence: segment.confidence,
       runKey,
-    }))
-    normalizeRouteControls(input.controls)
+    })
   }
+  for (const control of accepted) input.controls.push(control)
 }
 
 function buildUnifiedParticipantRoute(input: {
@@ -776,21 +703,16 @@ function buildUnifiedParticipantRoute(input: {
   const cvRuns = observedCvRouteRuns(segmentIndex, input.minimumConfidence)
   const controls: UnifiedRouteControl[] = []
 
-  if (riot.length >= 2) {
-    for (let index = 1; index < riot.length; index += 1) {
+  if (riot.length) {
+    for (let index = 0; index <= riot.length; index += 1) {
       const left = riot[index - 1]
       const right = riot[index]
-      appendRouteControl(controls, left)
       for (const run of coherentCvRunsBetween(cvRuns, left, right)) {
         for (const control of run.controls) appendRouteControl(controls, control)
       }
-      appendRouteControl(controls, right)
-    }
-    for (const run of coherentCvRunsAfter(cvRuns, riot.at(-1)!)) {
-      for (const control of run.controls) appendRouteControl(controls, control)
+      if (right) appendRouteControl(controls, right)
     }
   } else {
-    for (const control of riot) appendRouteControl(controls, control)
     for (const run of cvRuns) {
       for (const control of run.controls) appendRouteControl(controls, control)
     }
@@ -836,7 +758,7 @@ function cachedUnifiedParticipantRoute(input: {
     input.participantId,
     input.participantKey ?? "riot-only",
     input.mapId,
-    input.minimumConfidence.toFixed(3),
+    input.minimumConfidence,
     input.frames.length,
     input.minimapReview?.segments.length ?? 0,
   ].join(":")
@@ -924,6 +846,11 @@ function participantLifeWindows(input: {
   participantId: number
   mapId: ReviewMapId
 }) {
+  // The same route supplies every token and trail sample until review data changes.
+  const cached = input.route.life
+  if (cached && cached.events === input.events && cached.intervals === input.lifeIntervals) {
+    return cached.windows
+  }
   const deaths = indexedParticipantDeaths(input.events, input.participantId).events
   const explicit = (input.lifeIntervals ?? []).filter((interval) =>
     interval.participantId === input.participantId &&
@@ -971,11 +898,12 @@ function participantLifeWindows(input: {
       respawnEvidence: "explicit",
     })
   }
-  return windows.sort((left, right) => left.diedAtMs - right.diedAtMs)
-    .map((window) => ({
-      ...window,
-      renderableRespawnAtMs: renderableRespawnAt(input.route, window, input.mapId),
-    }))
+  windows.sort((left, right) => left.diedAtMs - right.diedAtMs)
+  for (const window of windows) {
+    window.renderableRespawnAtMs = renderableRespawnAt(input.route, window, input.mapId)
+  }
+  input.route.life = { events: input.events, intervals: input.lifeIntervals, windows }
+  return windows
 }
 
 function renderableRespawnAt(
@@ -1000,8 +928,7 @@ function renderableRespawnAt(
 }
 
 function latestLifeWindowAt(windows: PlaybackLifeWindow[], timestamp: number) {
-  const index = upperBound(windows.map((window) => window.diedAtMs), timestamp) - 1
-  return index >= 0 ? windows[index] : undefined
+  return windows.findLast((window) => window.diedAtMs <= timestamp)
 }
 
 function routePositionAt(input: {
@@ -1286,17 +1213,6 @@ export function unifiedPlaybackTrailSegments(input: {
   return segments
 }
 
-function pointTimestamp(segment: PathSegment, index: number) {
-  if (segment.pointTimesMs?.length === segment.points.length) {
-    return segment.pointTimesMs[index] ?? segment.startTimeMs
-  }
-  if (segment.points.length <= 1 || segment.endTimeMs <= segment.startTimeMs) {
-    return segment.startTimeMs
-  }
-  return segment.startTimeMs +
-    (segment.endTimeMs - segment.startTimeMs) * index / (segment.points.length - 1)
-}
-
 function dedupePoints(points: NormalizedPoint[]) {
   return points.filter((point, index) => {
     if (index === 0) return true
@@ -1326,13 +1242,13 @@ function segmentPointsBetween(
   if (end < start) return []
 
   const points: NormalizedPoint[] = []
-  const startPoint = pointAtSegmentTime(segment, start)
+  const timed = timedSegment(segment)
+  const startPoint = pointAtTimedPath(timed, start)?.point
   if (startPoint) points.push(startPoint)
-  segment.points.forEach((point, index) => {
-    const timestamp = pointTimestamp(segment, index)
+  for (const { timestamp, point } of timed) {
     if (timestamp > start && timestamp < end) points.push(point)
-  })
-  const endPoint = pointAtSegmentTime(segment, end)
+  }
+  const endPoint = pointAtTimedPath(timed, end)?.point
   if (endPoint) points.push(endPoint)
   return decimate(dedupePoints(points))
 }
@@ -1522,13 +1438,7 @@ export function reliableMinimapSegments(
   minimumConfidence?: number,
 ) {
   const threshold = clampMinimapPlaybackConfidence(minimumConfidence)
-  return (review?.segments ?? []).filter((segment) =>
-    segment.modelVersion >= 2 &&
-    segment.kind !== "unknown" &&
-    segment.confidence >= threshold &&
-    segment.points.length > 0 &&
-    segment.points.every(usableNormalizedPoint),
-  )
+  return (review?.segments ?? []).filter((segment) => usableRouteSegment(segment, threshold))
 }
 
 export function minimapPlaybackDuration(review: MinimapPathingReview | undefined) {

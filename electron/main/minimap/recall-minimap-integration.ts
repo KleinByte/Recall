@@ -30,6 +30,8 @@ interface RecallLiveGamePlayerLike {
   isLocal: boolean
 }
 
+const CALIBRATION_HINT_REFRESH_MS = 30_000
+
 interface RecallLiveGameLike {
   mapNumber?: number
   gameMode?: string
@@ -85,6 +87,9 @@ function participantKey(
 function rosterFor(session: RecallLiveSessionLike): ChampionTemplateDescriptor[] {
   const game = session.game
   if (!game) return []
+  // While the local player is unresolved GameClient keeps the entire roster
+  // in allies. Wait for team assignment before generating identity templates.
+  if (!game.enemies.length && !game.allies.some((player) => player.isLocal)) return []
   return [
     ...game.allies.map((player, index) => ({
       participantKey: participantKey("ally", player, index),
@@ -136,7 +141,9 @@ export class RecallMinimapIntegration {
   private lastGameId?: number
   private activeCaptureGameId?: number
   private lastCalibrationHintsGameId?: number
+  private nextCalibrationHintRefreshAt = 0
   private nextTemplateRetryAt = 0
+  private captureRevision = 0
   private operation = Promise.resolve()
 
   constructor(private readonly options: RecallMinimapIntegrationOptions) {
@@ -159,9 +166,17 @@ export class RecallMinimapIntegration {
   }
 
   update(session: RecallLiveSessionLike) {
+    // Observe toggles when requested. A later "on" must not erase a pending
+    // "off", even if the previous HUD or template read is still in flight.
+    if (!this.options.getEnabled()) return this.stop()
+    const revision = this.captureRevision
     this.operation = this.operation
       .catch(() => undefined)
-      .then(() => this.applySession(session))
+      .then(() => {
+        if (revision !== this.captureRevision) return
+        if (!this.options.getEnabled()) return this.abortCapture()
+        return this.applySession(session, revision)
+      })
     return this.operation
   }
 
@@ -186,15 +201,22 @@ export class RecallMinimapIntegration {
   }
 
   stop() {
-    this.operation = this.operation
-      .catch(() => undefined)
-      .then(async () => {
-        await this.coordinator.stop("aborted")
-        this.lastGameId = undefined
-        this.activeCaptureGameId = undefined
-        this.lastCalibrationHintsGameId = undefined
-      })
+    this.captureRevision++
+    // Signal cancellation immediately, including while a window is being
+    // acquired. Future updates still wait for both operations to settle.
+    this.operation = Promise.all([
+      this.operation.catch(() => undefined),
+      this.abortCapture(),
+    ]).then(() => undefined)
     return this.operation
+  }
+
+  private async abortCapture() {
+    await this.coordinator.stop("aborted")
+    this.lastGameId = undefined
+    this.activeCaptureGameId = undefined
+    this.lastCalibrationHintsGameId = undefined
+    this.nextTemplateRetryAt = 0
   }
 
   getHealth() {
@@ -205,12 +227,7 @@ export class RecallMinimapIntegration {
     return this.postGame.review(gameId, this.options.puuid)
   }
 
-  private async applySession(session: RecallLiveSessionLike) {
-    if (!this.options.getEnabled()) {
-      await this.coordinator.stop("aborted")
-      this.coordinator.resetFailedStart()
-      return
-    }
+  private async applySession(session: RecallLiveSessionLike, revision: number) {
     const roster = rosterFor(session)
     const gameMode = session.gameMode ?? session.game?.gameMode
     const gameType = session.gameType ?? session.game?.gameType
@@ -218,8 +235,10 @@ export class RecallMinimapIntegration {
     const captureClassificationReady =
       hasAuthoritativeCaptureClassification(session)
     const mapNumber = session.game?.mapNumber ?? session.mapId
+    const validGameId = session.gameId !== undefined &&
+      Number.isSafeInteger(session.gameId) && session.gameId > 0
     const nextCaptureGameId = session.phase === "InProgress" &&
-        session.gameId !== undefined && mapNumber === 11 &&
+        validGameId && mapNumber === 11 &&
         captureClassificationReady
       ? session.gameId
       : undefined
@@ -229,19 +248,27 @@ export class RecallMinimapIntegration {
       await this.coordinator.stop("complete")
       this.activeCaptureGameId = undefined
     }
-    if (session.phase === "InProgress" && session.gameId !== undefined &&
+    if (session.phase === "InProgress" && validGameId &&
         captureClassificationReady &&
-        this.lastCalibrationHintsGameId !== session.gameId) {
+        (this.lastCalibrationHintsGameId !== session.gameId ||
+          Date.now() >= this.nextCalibrationHintRefreshAt)) {
+      // League can persist a new HUD scale or placement during a match.
+      // Refresh on the same cadence as full-frame capture, not every live poll.
+      this.nextCalibrationHintRefreshAt = Date.now() + CALIBRATION_HINT_REFRESH_MS
       try {
-        this.coordinator.setCalibrationHints(
-          await this.options.getCalibrationHints?.() ?? {},
-        )
+        const hints = await this.options.getCalibrationHints?.() ?? {}
+        if (revision !== this.captureRevision) return
+        this.coordinator.setCalibrationHints(hints)
         this.lastCalibrationHintsGameId = session.gameId
       } catch {
-        // The visual locator remains conservative when game.cfg is unavailable.
-        this.coordinator.setCalibrationHints({})
+        if (revision !== this.captureRevision) return
+        // A transient lock must not discard verified hints for this game.
+        if (this.lastCalibrationHintsGameId !== session.gameId) {
+          this.coordinator.setCalibrationHints({})
+        }
       }
     }
+    if (revision !== this.captureRevision || !this.options.getEnabled()) return
     const rosterSignature = JSON.stringify({
       gameId: session.gameId ?? null,
       roster: roster.map((entry) => [
@@ -277,6 +304,7 @@ export class RecallMinimapIntegration {
           roster,
           await this.templates.load(roster),
         )
+        if (revision !== this.captureRevision) return
         const complete = templates.length === roster.length
         this.coordinator.setTemplates(templates, {
           rosterCount: roster.length,
@@ -291,6 +319,7 @@ export class RecallMinimapIntegration {
             (this.options.templateRetryIntervalMs ?? 5_000)
         }
       } catch (error) {
+        if (revision !== this.captureRevision) return
         this.coordinator.setTemplateStatus({
           rosterCount: roster.length,
           localParticipantKey,
@@ -300,6 +329,7 @@ export class RecallMinimapIntegration {
           (this.options.templateRetryIntervalMs ?? 5_000)
       }
     }
+    if (revision !== this.captureRevision || !this.options.getEnabled()) return
     if (session.phase === "InProgress") {
       this.lastGameId = nextCaptureGameId
     }
@@ -334,7 +364,7 @@ export class RecallMinimapIntegration {
       routePlan: this.options.getRoutePlan?.(session),
     }
     await this.coordinator.updateContext(context)
-    this.activeCaptureGameId = nextCaptureGameId
+    if (revision === this.captureRevision) this.activeCaptureGameId = nextCaptureGameId
   }
 }
 

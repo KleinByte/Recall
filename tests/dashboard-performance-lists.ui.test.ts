@@ -45,7 +45,8 @@ describe("dashboard performance lists", () => {
       props: { games: [recentGame], champions },
     })
 
-    const row = wrapper.get("li.game")
+    const row = wrapper.get("button.game")
+    expect(row.attributes("aria-label")).toContain("Review Akali victory")
     expect(row.classes()).toContain("won")
     expect(row.text()).toContain("Akali")
     expect(row.text()).toContain("ARAM · 20:34")

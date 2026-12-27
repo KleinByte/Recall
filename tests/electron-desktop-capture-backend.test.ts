@@ -451,6 +451,16 @@ describe("ElectronDesktopCaptureBackend persistent stream", () => {
         lastPaintSize: "320x320",
         snapshotCaptureCount: 2,
       })
+      await backend.captureRegion({
+        sourceRect: { x: 300.75, y: 20.75, width: 318.5, height: 318.5 },
+        outputWidth: 320,
+        outputHeight: 320,
+      })
+      expect(captureWindow.webContents.executedScripts.at(-1))
+        .toContain('"sourceRect":{"x":300,"y":20,"width":320,"height":320}')
+      await expect(backend.captureRegion({
+        sourceRect: { x: -0.1, y: 20, width: 320, height: 320 },
+      })).rejects.toThrow("capture_region_invalid")
     } finally {
       await backend.stop()
       if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor)

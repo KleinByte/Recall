@@ -1,5 +1,6 @@
 import { Agent, request } from "node:https"
 import type { LiveGameAnalysis } from "./live-analysis.js"
+import { localPlayerIndex, preferredRiotId, type LiveClientIdentity } from "./live-player-identity.js"
 
 export interface LiveGameItem {
   itemId: number
@@ -37,6 +38,8 @@ export interface LiveGamePlayer {
   respawnTimer: number
   isLocal: boolean
   scores: LiveGameScores
+  /** Partial feeds use numeric placeholders for storage. Exclude them from live estimates. */
+  missingScores?: ("kills" | "deaths" | "assists" | "creepScore")[]
   items: LiveGameItem[]
   summonerSpells: string[]
   keystone?: string
@@ -65,7 +68,7 @@ export interface LiveGameSnapshot {
   activePlayer?: {
     riotId?: string
     championName?: string
-    currentGold: number
+    currentGold?: number
     level: number
     abilityHaste: number
     /** Full local rune page from Riot's in-game Active Player feed. */
@@ -93,12 +96,8 @@ interface RawItem {
   consumable?: boolean
 }
 
-interface RawPlayer {
+interface RawPlayer extends LiveClientIdentity {
   championName?: string
-  riotId?: string
-  riotIdGameName?: string
-  riotIdTagLine?: string
-  summonerName?: string
   team?: string
   position?: string
   level?: number
@@ -113,11 +112,7 @@ interface RawPlayer {
   runes?: { keystone?: { displayName?: string } }
 }
 
-interface RawActivePlayer {
-  riotId?: string
-  riotIdGameName?: string
-  riotIdTagLine?: string
-  summonerName?: string
+interface RawActivePlayer extends LiveClientIdentity {
   currentGold?: number
   level?: number
   championStats?: { abilityHaste?: number }
@@ -185,67 +180,14 @@ function mapRunePage(value?: RawFullRunes): LiveGameRunePage | undefined {
   }
 }
 
-function riotId(value: {
-  riotId?: string
-  riotIdGameName?: string
-  riotIdTagLine?: string
-  summonerName?: string
-}) {
-  const gameName = text(value.riotIdGameName)
-  const tagLine = text(value.riotIdTagLine)
-  return text(value.riotId) ??
-    (gameName && tagLine ? `${gameName}#${tagLine}` : gameName) ??
-    text(value.summonerName)
-}
-
-function identity(value?: string) {
-  return value?.trim().toLocaleLowerCase()
-}
-
-function identityCandidates(value: {
-  riotId?: string
-  riotIdGameName?: string
-  riotIdTagLine?: string
-  summonerName?: string
-}) {
-  const explicitRiotId = text(value.riotId)
-  const gameName = text(value.riotIdGameName)
-  const tagLine = text(value.riotIdTagLine)
-  const summonerName = text(value.summonerName)
-  const candidates = [
-    explicitRiotId,
-    gameName && tagLine ? `${gameName}#${tagLine}` : undefined,
-    gameName,
-    summonerName,
-  ].flatMap((entry) => identity(entry) ?? [])
-  return [...new Set(candidates)]
-}
-
-function baseIdentity(value: string) {
-  return value.split("#", 1)[0]
-}
-
-/** Uses exact identifiers first and only falls back to a unique game name. */
-function localPlayerIndex(active: RawActivePlayer, players: RawPlayer[]) {
-  const activeCandidates = new Set(identityCandidates(active))
-  const playerCandidates = players.map(identityCandidates)
-  const exact = playerCandidates.flatMap((candidates, index) =>
-    candidates.some((candidate) => activeCandidates.has(candidate)) ? [index] : [])
-  if (exact.length === 1) return exact[0]
-  if (exact.length > 1) return undefined
-
-  const activeBases = new Set([...activeCandidates].map(baseIdentity))
-  const baseMatches = playerCandidates.flatMap((candidates, index) =>
-    candidates.some((candidate) => activeBases.has(baseIdentity(candidate))) ? [index] : [])
-  return baseMatches.length === 1 ? baseMatches[0] : undefined
-}
-
 function mapPlayer(entry: RawPlayer, isLocal: boolean): LiveGamePlayer {
   const spells = [
     entry.summonerSpells?.summonerSpellOne?.displayName,
     entry.summonerSpells?.summonerSpellTwo?.displayName,
   ].filter((value): value is string => Boolean(value))
-  const entryRiotId = riotId(entry)
+  const entryRiotId = preferredRiotId(entry)
+  const missingScores = (["kills", "deaths", "assists", "creepScore"] as const)
+    .filter((key) => !Number.isFinite(entry.scores?.[key]))
 
   return {
     championName: text(entry.championName) ?? "Unknown",
@@ -256,6 +198,7 @@ function mapPlayer(entry: RawPlayer, isLocal: boolean): LiveGamePlayer {
     isDead: entry.isDead === true,
     respawnTimer: number(entry.respawnTimer),
     isLocal,
+    ...(missingScores.length ? { missingScores } : {}),
     scores: {
       kills: number(entry.scores?.kills),
       deaths: number(entry.scores?.deaths),
@@ -282,7 +225,7 @@ function mapLiveGameSnapshot(
   players: RawPlayer[],
   eventData: { Events?: RawEvent[] },
 ): LiveGameSnapshot {
-  const activeRiotId = riotId(active)
+  const activeRiotId = preferredRiotId(active)
   const runePage = mapRunePage(active.fullRunes)
   const localIndex = localPlayerIndex(active, players)
   const mappedPlayers = players.map((entry, index) => mapPlayer(entry, index === localIndex))
@@ -305,14 +248,14 @@ function mapLiveGameSnapshot(
     activePlayer: {
       riotId: activeRiotId,
       championName: local?.championName,
-      currentGold: number(active.currentGold),
+      currentGold: Number.isFinite(active.currentGold) ? active.currentGold : undefined,
       level: number(active.level),
       abilityHaste: number(active.championStats?.abilityHaste),
       ...(runePage ? { runes: runePage } : {}),
     },
     allies,
     enemies,
-    events: (eventData.Events ?? []).map((event, index) => ({
+    events: (Array.isArray(eventData?.Events) ? eventData.Events : []).map((event, index) => ({
       id: number(event.EventID, index),
       name: text(event.EventName) ?? "Event",
       time: number(event.EventTime),
@@ -384,6 +327,7 @@ export class GameClient {
           const status = res.statusCode ?? 0
           const chunks: Buffer[] = []
           res.on("data", (chunk: Buffer) => chunks.push(chunk))
+          res.on("error", reject)
           res.on("end", () => {
             if (status < 200 || status >= 300) {
               reject(new Error(`Game Client returned ${status} for ${path}`))

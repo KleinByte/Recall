@@ -3,6 +3,58 @@ import { readJungleEvidenceSample } from
   "../electron/main/jungle/live-jungle-evidence.js"
 
 describe("readJungleEvidenceSample", () => {
+  it("does not convert null fields into a clock reset or invented CS baseline", async () => {
+    const fallback = await readJungleEvidenceSample({
+      request: async <T>(path: string) => {
+        if (path.endsWith("/allgamedata")) return {
+          gameData: { gameTime: null }, activePlayer: { currentGold: null },
+        } as T
+        if (path.endsWith("/gamestats")) return { gameTime: 100 } as T
+        return { currentGold: 700 } as T
+      },
+    }, 1_000)
+    expect(fallback).toMatchObject({ gameTimeMs: 100_000, currentGold: 700 })
+    const sample = await readJungleEvidenceSample({
+      request: async <T>() => ({
+        gameData: { gameTime: 101 }, activePlayer: { riotId: "Owner#NA1", currentGold: 701 },
+        allPlayers: [{ riotId: "Owner#NA1", scores: { creepScore: null } }],
+      } as T),
+    }, 2_000)
+    expect(sample.creepScore).toBeUndefined()
+  })
+
+  it.each([
+    [{ riotId: "Shared#NA1", riotIdGameName: "Shared" }, "Shared#EUW"],
+    [{ summonerName: "Shared" }, "Shared#NA1"],
+  ] as const)("resolves duplicate game names with the current or last known tag", async (active, previous) => {
+    const sample = await readJungleEvidenceSample({
+      request: async <T>() => ({
+        gameData: { gameTime: 104 },
+        activePlayer: { currentGold: 550, ...active },
+        allPlayers: [
+          { riotIdGameName: "Shared", riotIdTagLine: "EUW", isDead: true, scores: { creepScore: 33 } },
+          { riotIdGameName: "Shared", riotIdTagLine: "NA1", isDead: false, scores: { creepScore: 12 } },
+        ],
+      } as T),
+    }, 23_000, previous)
+    expect(sample).toMatchObject({ creepScore: 12, localPlayerDead: false })
+  })
+
+  it("omits local evidence from a conflicting tagged player", async () => {
+    const sample = await readJungleEvidenceSample({
+      request: async <T>() => ({
+        gameData: { gameTime: 104 },
+        activePlayer: { currentGold: 550, riotId: "Shared#NA1" },
+        allPlayers: [
+          { riotId: "Shared#EUW", isDead: true, scores: { creepScore: 33 } },
+        ],
+      } as T),
+    }, 23_000)
+    expect(sample.currentGold).toBe(550)
+    expect(sample.creepScore).toBeUndefined()
+    expect(sample.localPlayerDead).toBeUndefined()
+  })
+
   it("uses one aggregate snapshot and resolves legacy active names to Riot ID fields", async () => {
     const calls: string[] = []
     const sample = await readJungleEvidenceSample({

@@ -20,7 +20,8 @@ describe("League data-source boundary", () => {
 
     expect(main).not.toContain("RecentMatchEnricher")
     expect(sync).not.toContain("MatchEnricher")
-    expect(sync).toContain("evaluateMatchLabels")
+    expect(sync).toContain("refreshPerformanceLabels")
+    expect(read("electron/main/database/matches-repo.ts")).toContain("evaluateMatchLabels")
   })
 
   it("keeps developer-api requests inside the explicit history importer", () => {

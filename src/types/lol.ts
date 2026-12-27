@@ -40,13 +40,6 @@ export interface Challenge {
 
 export type GameMode = "Arena" | "Aram" | "Rift"
 
-export interface Stat {
-  flat: number
-  percent: number
-  perLevel: number
-  percentPerLevel: number
-}
-
 export interface ChampionStats {
   aramAbilityHaste: number
   aramAttackSpeed: number
@@ -58,4 +51,4 @@ export interface ChampionStats {
   aramTenacity: number
 }
 
-export type AramStats = Record<string, ChampionStats>
+export type AramStats = Record<number, ChampionStats>

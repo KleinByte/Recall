@@ -1,10 +1,21 @@
 // @vitest-environment happy-dom
 
-import { mount } from "@vue/test-utils"
+import { flushPromises, mount } from "@vue/test-utils"
 import { defineComponent, ref } from "vue"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import ChallengeRow from "../src/components/ChallengeRow.vue"
+import ChallengesPage from "../src/pages/ChallengesPage.vue"
+import { focusChallengeId } from "../src/helpers/navigation"
 import type { ChallengeRow as ChallengeRowType } from "../src/types/stats"
+
+const listChallenges = vi.hoisted(() => vi.fn())
+vi.mock("../src/helpers/api", () => ({
+  api: { listChallenges, getPinnedChallenges: async () => [], on: () => () => undefined },
+}))
+vi.mock("../src/helpers/navigation", async () => ({
+  focusChallengeId: (await import("vue")).ref(null),
+  openChampion: vi.fn(),
+}))
 
 const challenge: ChallengeRowType = {
   challengeId: 101_301,
@@ -32,6 +43,41 @@ const challenge: ChallengeRowType = {
 }
 
 describe("ChallengeRow disclosure", () => {
+  it("counts unique eligible picks and shows Classic entries even without a live roster", async () => {
+    listChallenges.mockResolvedValue([{
+      ...challenge, availableIds: "[22,60022,51]", completedIds: "[22,22]",
+    }])
+    const wrapper = mount(ChallengesPage, {
+      props: { champions: null, connected: false, showChampionNames: true },
+      global: { stubs: { FontAwesomeIcon: true } },
+    })
+    await flushPromises()
+    await wrapper.get("button.row-main").trigger("click")
+    expect(wrapper.get(".facts").text()).toContain("1 / 3")
+    expect(wrapper.get(".champion-section").text()).toContain("Still needed (2)")
+    expect(wrapper.findAll(".champion:not(.done)").map((button) => button.text()))
+      .toEqual(["Ashe (Classic)", "Caitlyn"])
+    expect(wrapper.get(".champion.done").text()).toBe("Ashe")
+    wrapper.unmount()
+  })
+
+  it("opens a filtered-out archived row for reference without listing still-needed champions", async () => {
+    listChallenges.mockResolvedValue([{
+      ...challenge, category: "LEGACY", availableIds: "[]", completedIds: "[60022]",
+    }])
+    const wrapper = mount(ChallengesPage, {
+      props: { champions: null, connected: false, showChampionNames: true },
+      global: { stubs: { FontAwesomeIcon: true } },
+    })
+    await flushPromises()
+    expect(wrapper.find("button.row-main").exists()).toBe(false)
+    focusChallengeId.value = challenge.challengeId
+    await flushPromises()
+    expect(wrapper.get(".champion.done").text()).toBe("Ashe (Classic)")
+    expect(wrapper.text()).not.toContain("Still needed")
+    wrapper.unmount()
+  })
+
   it("keeps its button and details region linked while it opens and closes", async () => {
     const Harness = defineComponent({
       components: { ChallengeRow },

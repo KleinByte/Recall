@@ -8,6 +8,7 @@ import type { Champion } from "../src/types/lol"
 import type { ModeFamily, StatsSummary } from "../src/types/stats"
 
 const apiMocks = vi.hoisted(() => ({
+  on: vi.fn((_channel: string, _listener: () => void) => () => undefined),
   getSummary: vi.fn(),
   getChampionPerformanceSnapshot: vi.fn(),
   getGradeDistribution: vi.fn(),
@@ -192,5 +193,24 @@ describe("ChampionDetailPage RVI scope", () => {
     expect(source).toContain("getRviProfile")
     expect(source).toContain("PerformanceRadar")
     expect(source).not.toContain("UiDialog")
+  })
+
+  it("refreshes eligible challenges without reloading game performance", async () => {
+    const wrapper = mount(ChampionDetailPage, {
+      props: { championId: 103, champions: [champion] },
+      global: { stubs: { PerformanceRadar: true } },
+    })
+    await flushPromises()
+    const calls = apiMocks.getRviProfile.mock.calls.length
+    apiMocks.getChampionNeeds.mockResolvedValue({
+      103: [{ challengeId: 1, name: "Any role", currentValue: 2, nextThreshold: 5 }],
+    })
+    const [channel, listener] = apiMocks.on.mock.calls.at(-1)!
+    expect(channel).toBe("challenges:updated")
+    listener()
+    await flushPromises()
+    expect(wrapper.get(".need-list").text()).toContain("Any role")
+    expect(apiMocks.getRviProfile.mock.calls).toHaveLength(calls)
+    wrapper.unmount()
   })
 })

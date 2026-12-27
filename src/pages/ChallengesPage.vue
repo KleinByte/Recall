@@ -29,7 +29,9 @@ import {
   type ChallengeSortDirection,
   type ChallengeSortKey,
 } from "../helpers/challenges"
-import { championIconUrl } from "../helpers/format"
+import { championIconUrl, championNameById, championVariantName } from "../helpers/format"
+import { challengeChampionLists } from "../shared/challenge-eligibility"
+import championCatalog from "../data/champions.json"
 import { focusChallengeId, openChampion } from "../helpers/navigation"
 import type { Champion } from "../types/lol"
 import type { ChallengeRow } from "../types/stats"
@@ -155,6 +157,8 @@ async function focusOn(challengeId: number) {
   hideCompleted.value = !isChallengeCompleted(challenge)
   category.value = challenge.category === "LEGACY" ? "LEGACY" : "All"
 
+  // The filter watcher resets both pagination and the expanded row.
+  await nextTick()
   // Make sure the row is inside the rendered window before scrolling to it.
   const index = filtered.value.findIndex(
     (entry) => entry.challengeId === challengeId,
@@ -293,12 +297,7 @@ const resetFilters = () => {
 }
 
 const pinnedChallenges = computed(() =>
-  (hideCompleted.value ? incompleteChallenges.value : challenges.value).filter(
-    (challenge) =>
-      pinned.value.includes(challenge.challengeId) &&
-      challengeMatchesCategory(challenge, category.value) &&
-      (showRetired.value || challenge.isRetired !== 1),
-  ),
+  filtered.value.filter((challenge) => pinned.value.includes(challenge.challengeId)),
 )
 
 watch(groupOptions, (options) => {
@@ -340,25 +339,26 @@ const toggle = (challengeId: number) => {
   expandedId.value = expandedId.value === challengeId ? null : challengeId
 }
 
-const splitChampions = (challenge: ChallengeRow) => {
-  if (challenge.idListType !== "CHAMPION" || !props.champions) {
-    return { missing: [], done: [] }
-  }
-
-  let completed: number[] = []
-  try {
-    completed = JSON.parse(challenge.completedIds) as number[]
-  } catch {
-    return { missing: [], done: [] }
-  }
-
-  const completedSet = new Set(completed)
-
+const championLists = computed(() => {
+  const challenge = challenges.value.find((row) => row.challengeId === expandedId.value)
+  if (challenge?.idListType !== "CHAMPION") return undefined
+  const { available, completed, needed } = challengeChampionLists(challenge)
+  const roster = available?.size
+    ? [...available]
+    : props.champions?.length
+      ? props.champions.map(({ id }) => id)
+      : Object.keys(championCatalog).map(Number)
+  const byName = (ids: number[]) => ids.map((id) => ({
+    id,
+    name: championVariantName(championNameById(props.champions, id), id),
+  })).sort((a, b) => a.name.localeCompare(b.name))
+  const active = challenge.isRetired !== 1 && challenge.category !== "LEGACY"
   return {
-    missing: props.champions.filter((c) => !completedSet.has(c.id)),
-    done: props.champions.filter((c) => completedSet.has(c.id)),
+    active,
+    missing: active && available && completed ? byName(roster.filter(needed)) : undefined,
+    done: completed ? byName([...completed]) : undefined,
   }
-}
+})
 </script>
 
 <template>
@@ -549,7 +549,7 @@ const splitChampions = (challenge: ChallengeRow) => {
         <span class="pinned-kicker">Pinned goals</span>
         <h2>Chasing {{ pinnedChallenges.length }}</h2>
         <p class="muted note">
-          Champion select checks the champion you are holding against these.
+          Champion select checks eligible picks for pinned champion challenges.
         </p>
       </div>
       <div class="pinned-list">
@@ -603,15 +603,18 @@ const splitChampions = (challenge: ChallengeRow) => {
       >
         <template #champions>
           <div
-            v-if="challenge.idListType === 'CHAMPION' && champions"
+            v-if="challenge.challengeId === expandedId && championLists"
             class="champion-section"
           >
-            <div class="muted grid-label">
-              Still needed ({{ splitChampions(challenge).missing.length }})
+            <div v-if="championLists.missing" class="muted grid-label">
+              Still needed ({{ championLists.missing.length }})
             </div>
-            <div class="grid" :class="{ named: showChampionNames }">
+            <div v-else-if="championLists.active" class="muted grid-label">
+              Refresh challenges with League open to see eligible champions.
+            </div>
+            <div v-if="championLists.missing?.length" class="grid" :class="{ named: showChampionNames }">
               <button
-                v-for="champion in splitChampions(challenge).missing"
+                v-for="champion in championLists.missing"
                 :key="champion.id"
                 class="champion"
                 :title="`${champion.name} — still needed`"
@@ -628,12 +631,12 @@ const splitChampions = (challenge: ChallengeRow) => {
               </button>
             </div>
 
-            <div class="muted grid-label">
-              Completed ({{ splitChampions(challenge).done.length }})
+            <div v-if="championLists.done" class="muted grid-label">
+              Completed ({{ championLists.done.length }})
             </div>
-            <div class="grid" :class="{ named: showChampionNames }">
+            <div v-if="championLists.done?.length" class="grid" :class="{ named: showChampionNames }">
               <button
-                v-for="champion in splitChampions(challenge).done"
+                v-for="champion in championLists.done"
                 :key="champion.id"
                 class="champion done"
                 :class="{ colored: isColoredWhenDone }"

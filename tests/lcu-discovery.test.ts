@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import {
   configuredLcuLockfilePath,
+  LcuDiscovery,
   leagueInstallDirectoryFromLockfilePath,
   parseLeagueClientInstallPath,
   parseLcuLockfile,
@@ -48,6 +51,41 @@ describe("parseLcuLockfile", () => {
 
   it("rejects malformed lockfile content", () => {
     expect(parseLcuLockfile("not-a-lockfile")).toBeUndefined()
+    expect(parseLcuLockfile("LeagueClient:0:12345:test:https")).toBeUndefined()
+    expect(parseLcuLockfile("LeagueClient:1:65536:test:https")).toBeUndefined()
+    expect(parseLcuLockfile("LeagueClient:1:12345:test:http")).toBeUndefined()
+    expect(parseLcuLockfile("LeagueClient:1:1e3:test:https")).toBeUndefined()
+    expect(parseLcuLockfile("LeagueClient:1:1:test:https:more")).toBeUndefined()
+  })
+
+  it("recovers from an incomplete initial read without a second filesystem event", () => {
+    vi.useFakeTimers()
+    const root = mkdtempSync(path.join(tmpdir(), "recall-lcu-"))
+    const file = path.join(root, "lockfile")
+    const discovery = new LcuDiscovery()
+    const connect = vi.fn()
+    try {
+      vi.stubEnv("RECALL_LCU_LOCKFILE", file)
+      discovery.on("connect", connect)
+      writeFileSync(file, "LeagueClient:8675:")
+      discovery.start()
+      expect(connect).not.toHaveBeenCalled()
+      writeFileSync(file, "LeagueClient:8675:12345:test:https")
+      vi.advanceTimersByTime(250)
+      expect(connect).toHaveBeenCalledOnce()
+      discovery.stop()
+      writeFileSync(file, "")
+      discovery.start()
+      discovery.stop()
+      writeFileSync(file, "LeagueClient:8675:12345:test:https")
+      vi.advanceTimersByTime(4_000)
+      expect(connect).toHaveBeenCalledOnce()
+    } finally {
+      discovery.stop()
+      vi.unstubAllEnvs()
+      vi.useRealTimers()
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
 

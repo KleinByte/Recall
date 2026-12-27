@@ -97,6 +97,7 @@ const runeCatalog = {
   classic: classicRunes.map((perk) => ({
     id: perk.id,
     name: perk.title || perk.statName,
+    ...(!perk.iconPath ? { hasIcon: false } : {}),
     type: perk.type,
     statName: perk.statName,
     tooltip: perk.tooltip,
@@ -114,12 +115,13 @@ const runeCatalog = {
 const spellCatalog = spells.map((spell) => ({ id: spell.id, name: spell.name }))
 
 const jobs = [
-  ...perks.map((perk) => download(perk.iconPath, resolve(runeDirectory, `${perk.id}.png`))),
-  ...classicRunes.map((perk) => download(perk.iconPath, resolve(runeDirectory, `${perk.id}.png`))),
-  ...spells.map((spell) => download(spell.iconPath, resolve(spellDirectory, `${spell.id}.png`))),
-  ...styles.map((style) => download(style.iconPath, resolve(styleDirectory, `${style.id}.png`))),
+  ...[...perks, ...classicRunes].map((perk) => () => download(perk.iconPath, resolve(runeDirectory, `${perk.id}.png`))),
+  ...spells.map((spell) => () => download(spell.iconPath, resolve(spellDirectory, `${spell.id}.png`))),
+  ...styles.map((style) => () => download(style.iconPath, resolve(styleDirectory, `${style.id}.png`))),
 ]
-for (let index = 0; index < jobs.length; index += 4) await Promise.all(jobs.slice(index, index + 4))
+for (let index = 0; index < jobs.length; index += 4) {
+  await Promise.all(jobs.slice(index, index + 4).map((run) => run()))
+}
 
 await writeFile(resolve(root, "src/data/rune-catalog.json"), `${JSON.stringify(runeCatalog, null, 2)}\n`)
 await writeFile(resolve(root, "src/data/spell-catalog.json"), `${JSON.stringify(spellCatalog, null, 2)}\n`)

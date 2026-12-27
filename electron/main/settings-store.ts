@@ -214,7 +214,7 @@ export class SettingsStore {
     const raw = this.store.get(key)
     if (raw === undefined) return undefined
     const value = SETTINGS_REGISTRY[key].validate(raw)
-    if (value !== undefined && raw !== value &&
+    if (value !== undefined && typeof raw === "string" &&
         (key === "settings" || key === "aram-stats")) this.store.set(key, value)
     return value
   }

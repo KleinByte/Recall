@@ -48,6 +48,25 @@ const mayhemGame = (overrides: Partial<LcuGame> = {}): LcuGame =>
   }) as LcuGame
 
 describe("mapMatchRow", () => {
+  it("selects the owner in expanded rows and preserves termination evidence", () => {
+    const [owner] = mayhemGame().participants
+    const game = mayhemGame({
+      endOfGameResult: "Abort_AntiCheatExit",
+      participantIdentities: [{ participantId: 7, player: { puuid: PUUID } }],
+      participants: [{ ...owner, championId: 22, participantId: 1 }, { ...owner, participantId: 7 }],
+    })
+    expect(mapMatchRow(game, PUUID)).toMatchObject({
+      championId: 84, endOfGameResult: "Abort_AntiCheatExit",
+    })
+    expect(mapMatchRow(game, "other")).toBeUndefined()
+    expect(mapMatchRow({ ...game, participantIdentities: [] }, PUUID)).toBeUndefined()
+  })
+
+  it.each([860, 4210, 4220, 4240, 4250, 4260, 4320])(
+    "excludes bot queue %i when the queue catalog is unavailable",
+    (queueId) => expect(mapMatchRow(mayhemGame({ queueId }), PUUID)?.isMatched).toBe(0),
+  )
+
   it("maps a Mayhem game into a database row", () => {
     const row = mapMatchRow(mayhemGame(), PUUID)
 

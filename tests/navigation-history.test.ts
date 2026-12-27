@@ -3,6 +3,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 beforeEach(() => vi.resetModules())
 
 describe("application navigation history", () => {
+  it("clears account-specific links and Back history on account switch", async () => {
+    const navigation = await import("../src/helpers/navigation")
+    navigation.openChallenge(101)
+    navigation.reviewMatch(777)
+    navigation.resetAccountNavigation()
+    expect(navigation.page.value).toBe("dashboard")
+    expect(navigation.focusReviewGameId.value).toBeNull()
+    expect(navigation.focusChallengeId.value).toBeNull()
+    expect(navigation.canGoBack.value).toBe(false)
+    expect(navigation.canGoForward.value).toBe(false)
+  })
   it("restores the exact reviewed match when moving back and forward", async () => {
     const navigation = await import("../src/helpers/navigation")
     navigation.goTo("matches")

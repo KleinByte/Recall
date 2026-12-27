@@ -221,6 +221,7 @@ export interface LcuTimeline {
 }
 
 export interface LcuParticipant {
+  participantId?: number
   championId: number
   spell1Id?: number
   spell2Id?: number
@@ -232,19 +233,21 @@ export interface LcuParticipant {
  * A single game from
  * `/lol-match-history/v1/products/lol/{puuid}/matches`.
  *
- * This endpoint returns only the local player's participant, so
- * `participants[0]` is always the player whose history was requested.
+ * Normally only the owner's row is returned. Resolve it by identity when
+ * available so an expanded roster cannot misattribute another player's game.
  */
 export interface LcuGame {
   gameId: number
   gameCreation: number
   gameDuration: number
+  endOfGameResult?: string
   gameMode: string
   gameType: string
   gameVersion: string
   queueId: number
   mapId: number
   participants: LcuParticipant[]
+  participantIdentities?: { participantId: number; player?: { puuid?: string } }[]
 }
 
 /** One row of the `matches` table. */

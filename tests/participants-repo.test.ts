@@ -184,6 +184,36 @@ describe("ParticipantsRepository", () => {
     expect(summary[0]).not.toHaveProperty("winRate")
   })
 
+  it("keeps Arena out of Mayhem samples and counts repeated choices once per game", () => {
+    matches.insertMany([
+      buildMatchRow({ gameId: 1, queueId: 2400, mode: "mayhem", durationSecs: 600 }),
+      buildMatchRow({ gameId: 2, queueId: 2450, mode: "mayhem", durationSecs: 1200 }),
+      buildMatchRow({ gameId: 3, queueId: 1750, gameMode: "CHERRY", mode: "other", modeFamily: "other" }),
+      buildMatchRow({ gameId: 4, queueId: 2400, mode: "mayhem", durationSecs: 0 }),
+    ])
+    const pick = { slot: 1, augmentId: 201, source: "league_client" as const, name: "Example" }
+    repo.insertMany([
+      participant({ gameId: 1, isPlayer: 1, kills: 6, deaths: 1, assists: 2, damageToChampions: 8_000,
+        augments: [pick, { ...pick, slot: 2 }] }),
+      participant({ gameId: 2, isPlayer: 1, kills: 2, deaths: 3, assists: 2, damageToChampions: 8_000,
+        augments: [pick] }),
+      participant({ gameId: 3, isPlayer: 1, kills: 30, augments: [pick] }),
+      participant({ gameId: 4, isPlayer: 1, kills: 12, augments: [pick] }),
+    ])
+    db.exec(`UPDATE match_participants SET grade_status = 'ready', grade_algorithm_version = 2,
+             grade = 'B', grade_score = 0, grade_composite_percentile = .5,
+             role_fit_score = CASE WHEN game_id = 1 THEN 80 ELSE 40 END WHERE game_id IN (1, 2)`)
+    const mayhem = repo.getOwnerAugmentSummaries(PUUID, 201, 84, "mayhem")
+    expect(mayhem).toHaveLength(1)
+    expect(mayhem[0]).toMatchObject({
+      name: "Example", games: 2, gradedGames: 2, averageRecallScore: 60, kda: 3,
+      damagePerMinute: 600, champions: [{ championId: 84, games: 2 }],
+    })
+    const arena = repo.getOwnerAugmentSummaries(PUUID, undefined, undefined, "arena")
+    expect(arena).toHaveLength(1)
+    expect(arena[0]).toMatchObject({ games: 1, gradedGames: 0, averageRecallScore: undefined })
+  })
+
   it("caches stable augment metadata and snapshots captured selections", () => {
     matches.insertMany([buildMatchRow({ gameId: 1 })])
     repo.insertMany([
@@ -205,6 +235,15 @@ describe("ParticipantsRepository", () => {
         name: "Measured Risk",
         rarity: "gold",
       })
+    repo.cacheAugmentCatalog("16.24.1", [{ augmentId: 101, name: "Renamed" }], "league_client")
+    expect(db.prepare("SELECT source FROM augment_catalog WHERE data_version = '16.24.1'").get())
+      .toEqual({ source: "league_client" })
+    expect(repo.getMatchDetail(1, PUUID).participants[0].augments?.[0].name).toBe("Measured Risk")
+    repo.insertMany([participant({
+      isPlayer: 1, augments: [{ slot: 1, augmentId: 202, source: "match_v5" }],
+    })])
+    expect(repo.getMatchDetail(1, PUUID).participants[0].augments?.[0])
+      .toMatchObject({ augmentId: 202, name: undefined, rarity: undefined, iconPath: undefined })
   })
 
   it("does not duplicate a lobby it already holds", () => {
@@ -411,6 +450,50 @@ describe("ParticipantsRepository", () => {
     const missing = repo.getGamesMissingLobby(PUUID, [1, 2, 3], 10)
 
     expect(missing).toEqual([2, 3])
+  })
+
+  it("retries partial 5v5s and excludes them from comparisons until repaired", () => {
+    matches.insertMany([1, 2, 3, 4, 5, 6].map((gameId) => buildMatchRow({ gameId })))
+    repo.insertMany([
+      ...lobby(1, 30000).slice(0, 1),
+      ...lobby(2, 30000).map((p, i) => i === 5 ? { ...p, teamId: 100 } : p),
+      ...lobby(3, 30000).map((p, i) => i === 5 ? { ...p, isPlayer: 1 as const } : p),
+      ...lobby(4, 30000).map((p, i) => i === 1 ? { ...p, participantId: 0 } : p),
+      ...lobby(5, 30000).map((p) => ({ ...p, isPlayer: 0 as const })),
+      ...lobby(6, 30000),
+    ])
+    repo.insertTeams([team(), team({ teamId: 200 })])
+    expect(repo.hasCurrentLobby(1, PUUID)).toBe(false)
+    expect(repo.getGamesMissingLobby(PUUID, [1, 2, 3, 4, 5, 6], 10)).toEqual([1, 2, 3, 4, 5])
+    expect(repo.getLobbyComparison({ puuid: PUUID })?.games).toBe(1)
+    repo.insertMany(lobby(1, 30000))
+    expect(repo.hasCurrentLobby(1, PUUID)).toBe(true)
+    expect(repo.getGamesMissingLobby(PUUID, [1, 6], 10)).toEqual([])
+    expect(repo.getLobbyComparison({ puuid: PUUID })?.games).toBe(2)
+  })
+
+  it("does not require a 5v5 roster for other modes", () => {
+    matches.insertMany([buildMatchRow({ mode: "other", modeFamily: "other", queueId: 1700 })])
+    repo.insertMany(lobby(1, 30000).slice(0, 2))
+    expect(repo.getGamesMissingLobby(PUUID, [1], 10)).toEqual([])
+    expect(repo.getLobbyComparison({ puuid: PUUID })?.games).toBe(1)
+  })
+
+  it("keeps richer metrics on narrow refreshes and repairs malformed stored JSON", () => {
+    repo.insertMany([participant({ extendedMetrics: {
+      teamPosition: "MIDDLE", totalTimeSpentDead: 94, totalTimeCCDealt: 20, "challenge.a": true,
+    } })])
+    repo.insertMany([participant({ extendedMetrics: {
+      totalTimeSpentDead: Number.NaN, totalTimeCCDealt: 0, "challenge.a": false,
+    } })])
+    repo.insertMany([participant({ extendedMetrics: {} })])
+    expect(repo.getMatchDetail(1, PUUID).participants[0].extendedMetrics).toEqual({
+      teamPosition: "MIDDLE", totalTimeSpentDead: 94, totalTimeCCDealt: 0, "challenge.a": false,
+    })
+    db.prepare("UPDATE match_participants SET extended_metrics_json = ?").run("{broken")
+    repo.insertMany([participant({ extendedMetrics: { totalTimeSpentDead: 0 } })])
+    expect(repo.getMatchDetail(1, PUUID).participants[0].extendedMetrics)
+      .toEqual({ totalTimeSpentDead: 0 })
   })
 
   it("treats a lobby stored before the full scoreboard as still missing", () => {

@@ -147,7 +147,13 @@ export class MinimapDebugSampler {
     this.sampleCount = 0
     this.lastError = undefined
     const directory = this.directory
-    this.pending = mkdir(directory, { recursive: true }).then(() => undefined)
+    this.pending = mkdir(directory, { recursive: true }).then(() => undefined).catch((error) => {
+      // Debug storage is optional. Handle failures even before a first frame
+      // is available, so an unwritable folder never interrupts live capture.
+      if (this.directory !== directory) return
+      this.directory = undefined
+      this.lastError = error instanceof Error ? error.message : "minimap_debug_directory_failed"
+    })
   }
 
   sample(frame: RgbaFrame, sample: MinimapDebugSample) {
@@ -176,6 +182,7 @@ export class MinimapDebugSampler {
       campStates: sample.campStates,
     }
     this.pending = this.pending.then(async () => {
+      if (this.directory !== directory) return
       await Promise.all([
         writeFile(path.join(directory, `${base}.png`), encodeMinimapDebugPng(frame)),
         writeFile(path.join(directory, `${base}.overlay.png`), encodeMinimapDebugPng(overlay)),

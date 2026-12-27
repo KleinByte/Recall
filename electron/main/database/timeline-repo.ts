@@ -1,7 +1,9 @@
 import type { Database } from "better-sqlite3"
 import { createHash } from "node:crypto"
 import { canonicalJson } from "./json-body-codec.js"
+import { ARENA_QUEUE_IDS, URF_QUEUE_IDS, isArenaMatch } from "../../../src/shared/league-queues.js"
 import {
+  repairTimelineRoster,
   TIMELINE_MAPPER_VERSION,
   type CompactTimeline,
 } from "../riot/timeline-mapper.js"
@@ -81,6 +83,7 @@ export function timelineEvidenceCounts(timeline: CompactTimeline) {
     participants: {
       expected: null,
       observed: timeline.frames[0]?.participants.length ?? 0,
+      missingTeams: timeline.frames.some((frame) => frame.participants.some((row) => !row.teamId)),
     },
     frames: {
       total: timeline.frames.length,
@@ -207,6 +210,90 @@ export class TimelineRepository {
     `).get(puuid) as { count: number }).count)
   }
 
+  /** A mapper upgrade can discard derived rows while retaining raw history.
+   * Only consider payloads that could improve the current source selection. */
+  remappingCandidates(gameId: number, puuid: string) {
+    return this.db.prepare(`
+      SELECT raw.source, raw.source_match_id AS sourceMatchId, raw.sha256,
+             raw.fetched_at AS fetchedAt, m.duration_secs AS durationSecs,
+             m.queue_id AS queueId, m.game_mode AS gameMode
+      FROM matches m
+      JOIN match_source_payloads raw
+        ON raw.owner_puuid = m.puuid AND raw.game_id = m.game_id
+      WHERE m.game_id = ? AND m.puuid = ? AND raw.kind = 'timeline'
+        AND ((raw.source = 'match_v5' AND raw.source_match_id = m.riot_match_id)
+          OR (raw.source = 'league_client' AND raw.source_match_id = CAST(m.game_id AS TEXT)))
+        AND (raw.mapping_status IN ('mapped', 'pending') OR raw.mapper_version < ?
+          -- Older releases marked valid input as unmappable on write contention.
+          OR (raw.mapping_status = 'unmappable' AND raw.mapping_error = 'database is locked'))
+        AND NOT EXISTS (
+          SELECT 1 FROM selected_match_timelines selected
+          WHERE selected.game_id = m.game_id AND selected.puuid = m.puuid
+            AND (selected.source = 'match_v5' OR selected.source = raw.source)
+        )
+      ORDER BY CASE raw.source WHEN 'match_v5' THEN 0 ELSE 1 END,
+               raw.fetched_at DESC, raw.rowid DESC
+    `).all(gameId, puuid, TIMELINE_MAPPER_VERSION) as Array<{
+      source: TimelineSource
+      sourceMatchId: string
+      sha256: string
+      fetchedAt: number
+      durationSecs: number
+      queueId: number
+      gameMode: string
+    }>
+  }
+
+  /** Pre-fix compact timelines did not record whether the roster was mapped.
+   * Enumerate IDs only. The caller checks these incrementally once per account. */
+  legacyRosterCandidates(puuid: string): number[] {
+    return (this.db.prepare(`
+      SELECT game_id AS gameId FROM selected_match_timelines
+      WHERE puuid = ? AND json_extract(evidence_counts_json, '$.participants.missingTeams') IS NOT 0
+      ORDER BY game_id DESC
+    `).all(puuid) as { gameId: number }[]).map((row) => row.gameId)
+  }
+
+  /** Update derived data only. Source identity, raw links and capture dates
+   * remain those of the original observation, including after offline repair. */
+  repairRoster(gameId: number, puuid: string): CompactTimeline | undefined {
+    const source = this.db.prepare(`
+      SELECT t.source, t.data_json AS dataJson, t.data_sha256 AS dataSha256,
+             m.queue_id AS queueId, m.game_mode AS gameMode
+      FROM selected_match_timelines t
+      JOIN matches m ON m.game_id = t.game_id AND m.puuid = t.puuid
+      WHERE t.game_id = ? AND t.puuid = ?
+        AND json_extract(t.evidence_counts_json, '$.participants.missingTeams') IS NOT 0
+    `).get(gameId, puuid) as {
+      source: TimelineSource; dataJson: string; dataSha256: string; queueId: number; gameMode: string
+    } | undefined
+    if (!source) return
+    const timeline = JSON.parse(source.dataJson) as CompactTimeline
+    // A normal legacy row needs no additional participant query or rewrite.
+    if (!Array.isArray(timeline.frames) || !Array.isArray(timeline.events) ||
+        !Array.isArray(timeline.turningPoints) ||
+        timeline.frames.some((frame) => !Array.isArray(frame?.participants))) return
+    if (!isArenaMatch(source) && !timeline.frames.some((frame) =>
+      frame.participants.some((row) => !row.teamId) ||
+      (frame.teamGoldComplete === true && frame.participants.length !== 10))) return
+    if (createHash("sha256").update(source.dataJson).digest("hex") !== source.dataSha256) return
+    const participants = this.db.prepare(`
+      SELECT participant_id AS id, team_id AS team FROM match_participants
+      WHERE game_id = ? AND puuid = ?
+    `).all(gameId, puuid) as { id: number; team: number }[]
+    const teams = new Map(participants.map(({ id, team }) => [id, team]))
+    const repaired = repairTimelineRoster(timeline, teams, source)
+    if (!repaired) return
+    const metadata = timelineSourceMetadata(repaired)
+    this.db.prepare(`
+      UPDATE match_timeline_sources
+      SET data_json = ?, data_sha256 = ?, evidence_counts_json = ?, updated_at = ?
+      WHERE game_id = ? AND puuid = ? AND source = ?
+    `).run(metadata.dataJson, metadata.dataSha256, metadata.evidenceCountsJson,
+      Date.now(), gameId, puuid, source.source)
+    return repaired
+  }
+
   persistReady(input: {
     gameId: number
     puuid: string
@@ -285,41 +372,17 @@ export class TimelineRepository {
       VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, '[]', ?, NULL, ?, ?, ?, ?)
       ON CONFLICT(game_id, puuid, source) DO UPDATE SET
         source_match_id = excluded.source_match_id,
-        mapper_version = CASE
-          WHEN match_timeline_sources.status = 'ready'
-            AND match_timeline_sources.mapper_version = excluded.mapper_version
-          THEN match_timeline_sources.mapper_version ELSE excluded.mapper_version END,
-        status = CASE
-          WHEN match_timeline_sources.status = 'ready'
-            AND match_timeline_sources.mapper_version = excluded.mapper_version
-          THEN 'ready' ELSE excluded.status END,
-        data_json = CASE
-          WHEN match_timeline_sources.status = 'ready'
-            AND match_timeline_sources.mapper_version = excluded.mapper_version
-          THEN match_timeline_sources.data_json ELSE NULL END,
-        data_sha256 = CASE
-          WHEN match_timeline_sources.status = 'ready'
-            AND match_timeline_sources.mapper_version = excluded.mapper_version
-          THEN match_timeline_sources.data_sha256 ELSE NULL END,
-        event_categories_json = CASE
-          WHEN match_timeline_sources.status = 'ready'
-            AND match_timeline_sources.mapper_version = excluded.mapper_version
-          THEN match_timeline_sources.event_categories_json ELSE '[]' END,
-        evidence_counts_json = CASE
-          WHEN match_timeline_sources.status = 'ready'
-            AND match_timeline_sources.mapper_version = excluded.mapper_version
-          THEN match_timeline_sources.evidence_counts_json ELSE excluded.evidence_counts_json END,
-        source_payload_sha256 = CASE
-          WHEN match_timeline_sources.status = 'ready'
-            AND match_timeline_sources.mapper_version = excluded.mapper_version
-          THEN match_timeline_sources.source_payload_sha256 ELSE NULL END,
+        mapper_version = excluded.mapper_version,
+        status = excluded.status,
+        data_json = NULL, data_sha256 = NULL, source_payload_sha256 = NULL,
+        event_categories_json = '[]', evidence_counts_json = excluded.evidence_counts_json,
         captured_at = MAX(match_timeline_sources.captured_at, excluded.captured_at),
         fetched_at = COALESCE(excluded.fetched_at, match_timeline_sources.fetched_at),
-        last_error = CASE
-          WHEN match_timeline_sources.status = 'ready'
-            AND match_timeline_sources.mapper_version = excluded.mapper_version
-          THEN NULL ELSE excluded.last_error END,
+        last_error = excluded.last_error,
         updated_at = excluded.updated_at
+      -- An attempted upgrade is not a replacement for a usable source.
+      -- The selection view independently enforces current mapper versions.
+      WHERE match_timeline_sources.status <> 'ready'
     `).run(
       input.gameId, input.puuid, input.source, input.sourceMatchId,
       input.mapperVersion, input.status, evidenceJson, input.capturedAt,
@@ -347,7 +410,10 @@ export class TimelineRepository {
        AND local.source = 'league_client'
       LEFT JOIN selected_match_timelines selected
         ON selected.game_id = m.game_id AND selected.puuid = m.puuid
-      WHERE m.puuid = ? AND m.mode_family IN ('sr', 'aram', 'classic')
+      WHERE m.puuid = ? AND (
+        m.mode_family IN ('sr', 'aram', 'classic') OR m.mode = 'urf' OR
+        m.queue_id IN (${[...URF_QUEUE_IDS, ...ARENA_QUEUE_IDS].join(", ")}) OR m.game_mode IN ('CHERRY', 'URF', 'ARURF')
+      )
         AND m.is_matched = 1 AND selected.game_id IS NULL
         AND EXISTS (
           SELECT 1 FROM match_participants p

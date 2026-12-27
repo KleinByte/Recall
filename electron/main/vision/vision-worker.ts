@@ -8,9 +8,9 @@ import type {
 } from "./contracts.js"
 import { loadOpenCv } from "./opencv-runtime.js"
 import { VisionPipeline } from "./vision-pipeline.js"
-import {
+import type {
   OnnxChampionDetector,
-  type ChampionModelRuntimeStatus,
+  ChampionModelRuntimeStatus,
 } from "./onnx-champion-detector.js"
 
 const port = parentPort
@@ -53,6 +53,8 @@ async function handle(request: VisionWorkerRequest) {
     pipeline = new VisionPipeline(cv, request.canonicalSize)
     let championModelStatus: ChampionModelRuntimeStatus
     try {
+      // Keep native runtime load failures inside the OpenCV fallback boundary.
+      const { OnnxChampionDetector } = await import("./onnx-champion-detector.js")
       championModel = await OnnxChampionDetector.load()
       championModelStatus = championModel.runtimeStatus
     } catch (error) {
@@ -116,8 +118,7 @@ async function handle(request: VisionWorkerRequest) {
     return
   }
   if (request.task === "reset") {
-    pipeline.reset(request.sessionId)
-    championModel?.clearTemplates()
+    if (pipeline.reset(request.sessionId)) championModel?.clearTemplates()
     postSuccess(request, true)
     return
   }

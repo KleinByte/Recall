@@ -9,7 +9,7 @@ import {
 import type { ModeFamily } from "../matches/types.js"
 
 export interface PerformanceProfileDatabaseInput {
-  filter: StatsFilter
+  filter: StatsFilter & { gameId?: number }
   family: ModeFamily
   scoringContext?: PerformanceScoringContext
 }

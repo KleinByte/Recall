@@ -9,7 +9,8 @@ import type {
   StartupState,
 } from "../../../src/types/recovery.js"
 import { DatabaseStartupError, isDatabaseCorruptionError } from "./connection.js"
-import { inspectRecoveryBackupAsync } from "./backup-manager.js"
+import { inspectRecoveryBackupAsync, parseBackupManifest, type BackupManifest } from "./backup-manager.js"
+import { assertStandaloneBackup, RECALL_HISTORY_QUERY } from "./sqlite-generation.js"
 
 const MANIFEST_SUFFIX = ".manifest.json"
 
@@ -24,13 +25,13 @@ export function classifyDatabaseFailure(error: unknown): DatabaseFailureReason {
   const code = nestedCode(error)
   if (phase === "compatibility") return "newer_schema"
   if (isDatabaseCorruptionError(error)) return "corrupt"
+  if (/^(SQLITE_BUSY|SQLITE_LOCKED|SQLITE_PERM|SQLITE_READONLY|SQLITE_CANTOPEN|EACCES|EPERM|EBUSY|EROFS)/.test(code)) {
+    return "permission_or_lock"
+  }
+  if (/^(SQLITE_FULL|SQLITE_IOERR|ENOSPC|EIO|EDQUOT)/.test(code)) return "disk_or_io_error"
   if (phase === "migration" || phase === "post-migration-integrity") {
     return "migration_failed"
   }
-  if (/^(SQLITE_BUSY|SQLITE_LOCKED|SQLITE_PERM|SQLITE_READONLY|SQLITE_CANTOPEN)/.test(code)) {
-    return "permission_or_lock"
-  }
-  if (/^(SQLITE_FULL|SQLITE_IOERR)/.test(code)) return "disk_or_io_error"
   return "unknown"
 }
 
@@ -79,27 +80,11 @@ function inspect(filePath: string, DatabaseClass: typeof Database) {
     const matchCount = hasMatches
       ? (database.prepare("SELECT COUNT(*) AS count FROM matches").get() as { count: number }).count
       : 0
-    return { schemaVersion, matchCount }
+    const recognizedHistory = Boolean(database.prepare(RECALL_HISTORY_QUERY).get())
+    return { schemaVersion, matchCount, recognizedHistory }
   } finally {
     database.close()
   }
-}
-
-interface RecoveryManifest {
-  fileName: string
-  createdAt: number
-  sizeBytes: number
-  sha256: string
-}
-
-function parseManifest(raw: unknown, fileName: string): RecoveryManifest | undefined {
-  if (!raw || typeof raw !== "object") return undefined
-  const value = raw as Record<string, unknown>
-  if (value.format !== "recall-managed-backup" || value.manifestVersion !== 2 ||
-      value.fileName !== fileName || typeof value.createdAt !== "number" ||
-      typeof value.sizeBytes !== "number" || typeof value.sha256 !== "string" ||
-      !/^[a-f0-9]{64}$/.test(value.sha256)) return undefined
-  return value as unknown as RecoveryManifest
 }
 
 function timestampFromName(fileName: string) {
@@ -142,18 +127,19 @@ export async function listRecoveryBackups(
     if (!fileStats.isFile()) continue
 
     const manifestPath = `${filePath}${MANIFEST_SUFFIX}`
-    let manifest: RecoveryManifest | undefined
+    let manifest: BackupManifest | undefined
     const hasManifest = names.includes(`${fileName}${MANIFEST_SUFFIX}`)
     if (hasManifest) {
       try {
-        manifest = parseManifest(JSON.parse(await readFile(manifestPath, "utf8")), fileName)
+        manifest = parseBackupManifest(await readFile(manifestPath, "utf8"))
       } catch {
         manifest = undefined
       }
     }
     const createdAt = manifest?.createdAt ?? timestampFromName(fileName) ?? fileStats.mtimeMs
     try {
-      if (hasManifest && !manifest) throw new Error("The backup manifest is invalid.")
+      assertStandaloneBackup(filePath)
+      if (hasManifest && manifest?.fileName !== fileName) throw new Error("The backup manifest is invalid.")
       if (manifest) {
         if (manifest.sizeBytes !== fileStats.size) throw new Error("The backup size does not match its manifest.")
         if (await digest(filePath) !== manifest.sha256) throw new Error("The backup hash does not match its manifest.")
@@ -161,6 +147,9 @@ export async function listRecoveryBackups(
       const details = DatabaseClass === Database
         ? await inspectRecoveryBackupAsync(filePath)
         : inspect(filePath, DatabaseClass)
+      if (details.schemaVersion <= supportedSchemaVersion && !details.recognizedHistory) {
+        throw new Error("Backup does not contain a Recall match history")
+      }
       entries.push({
         id: fileName,
         fileName,
@@ -189,7 +178,7 @@ export async function listRecoveryBackups(
 }
 
 export function resolveRecoveryBackup(backupDir: string, id: string) {
-  if (id.includes("/") || id.includes("\\") || path.basename(id) !== id) {
+  if (!/^stats-(?:\d+|[a-z-]+-\d+)\.(?:db|bak)$/.test(id) || path.basename(id) !== id) {
     throw new Error("Invalid backup selection")
   }
   const root = path.resolve(backupDir)

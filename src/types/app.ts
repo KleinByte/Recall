@@ -16,6 +16,17 @@ export interface MinimapVisionDebugStatus {
   locked: boolean
 }
 
+/** The gameplay page only needs recording status, never diagnostic frames. */
+export interface MinimapTrackingHealth {
+  state: MinimapVisionDebugSnapshot["state"]
+  eligibilityReason?: MinimapVisionDebugSnapshot["health"]["eligibilityReason"]
+  processedFrames: number
+  confirmedObservations: number
+  calibrationFailureReason?: string
+  nextRetryAt?: number
+  visionWorkerState?: "idle" | "initializing" | "ready" | "failed" | "closed"
+}
+
 export interface MinimapVisionDebugSnapshot {
   enabled: boolean
   state: "idle" | "starting" | "capturing" | "degraded" | "failed"

@@ -35,6 +35,8 @@ const COLUMNS = [
   "parent_id",
   "icon_path",
   "completed_ids",
+  "available_ids",
+  "is_reverse_direction",
   "updated_at",
 ] as const
 
@@ -61,7 +63,12 @@ const UPSERT_SQL = `
     parent_id         = excluded.parent_id,
     icon_path         = excluded.icon_path,
     completed_ids     = excluded.completed_ids,
+    available_ids     = excluded.available_ids,
+    is_reverse_direction = excluded.is_reverse_direction,
     updated_at        = excluded.updated_at
+  WHERE ${COLUMNS.filter((column) =>
+    column !== "challenge_id" && column !== "puuid" && column !== "updated_at")
+    .map((column) => `challenges.${column} IS NOT excluded.${column}`).join(" OR ")}
 `
 
 const toValues = (row: ChallengeRow) => [
@@ -86,6 +93,8 @@ const toValues = (row: ChallengeRow) => [
   row.parentId,
   row.iconPath,
   row.completedIds,
+  row.availableIds,
+  row.isReverseDirection,
   row.updatedAt,
 ]
 
@@ -111,6 +120,8 @@ const toRow = (row: Record<string, never>): ChallengeRow => ({
   parentId: row.parent_id,
   iconPath: row.icon_path,
   completedIds: row.completed_ids,
+  availableIds: row.available_ids,
+  isReverseDirection: row.is_reverse_direction,
   updatedAt: row.updated_at,
 })
 
@@ -127,11 +138,12 @@ export class ChallengesRepository {
        VALUES (?, ?, ?, ?, ?)`,
     )
     return this.db.transaction(() => {
-      for (const row of rows) current.run(toValues(row))
+      let changed = 0
+      for (const row of rows) changed += current.run(toValues(row)).changes
       for (const row of history) historical.run(
         row.challengeId, row.puuid, row.recordedAt, row.currentValue, row.currentLevel,
       )
-      return rows.length
+      return changed
     })()
   }
 

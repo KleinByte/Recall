@@ -4,6 +4,7 @@ import {
   resolvePosition,
   type Position,
 } from "./position-core"
+import { publicAssetUrl } from "./assets"
 
 export { POSITION_RESOLVER_VERSION, POSITIONS, resolvePosition, type Position } from "./position-core"
 
@@ -20,15 +21,12 @@ const INFO: Record<Position, PositionInfo> = {
   UTILITY: { label: "Support", asset: "utility" },
 }
 
-const POSITION_ASSET_ROOT =
-  "https://raw.communitydragon.org/latest/plugins/rcp-fe-lol-champ-select/global/default/svg"
-
 export const positionLabel = (position?: Position) =>
   position ? INFO[position].label : "Unknown"
 
-/** Riot's own champ-select position art, exported through CommunityDragon. */
+/** 16.24 rcp-fe-lol-champ-select/global/default/svg, without the remote stylesheet. */
 export const positionIconUrl = (position?: Position) =>
-  `${POSITION_ASSET_ROOT}/position-${position ? INFO[position].asset : "lane"}.svg`
+  publicAssetUrl(`game-data/positions/${position ? INFO[position].asset : "lane"}.svg`)
 
 export interface Matchup<T> {
   key: string

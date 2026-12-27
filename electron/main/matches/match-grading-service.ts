@@ -21,6 +21,7 @@ import {
 import {
   evaluateMatchEligibility,
   isBotQueue,
+  terminatedMatch,
   type MatchEligibilityResult,
 } from "./eligibility.js"
 import {
@@ -68,6 +69,8 @@ import {
 import type { ModeFamily, TrackedMode } from "./types.js"
 import {
   deriveSummaryMetricObservations,
+  optionalMetric,
+  parseExtendedMetrics,
   type SummaryMetricParticipant,
 } from "./rvi-summary.js"
 import {
@@ -216,27 +219,6 @@ const sha256 = (value: unknown) => createHash("sha256")
 const finiteNonnegative = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0
 
-function parseExtendedMetrics(value: string): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(value) as unknown
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : {}
-  } catch {
-    return {}
-  }
-}
-
-function optionalMetric(
-  stored: number | null,
-  extended: Record<string, unknown>,
-  key: string,
-): number | undefined {
-  if (finiteNonnegative(stored)) return stored
-  const value = extended[key]
-  return finiteNonnegative(value) ? value : undefined
-}
-
 function gradeContext(match: StoredMatchRow): MatchGradeModeContext | undefined {
   if (match.modeFamily === "other") return undefined
   return {
@@ -337,13 +319,6 @@ function sourceFactsComplete(participants: readonly StoredParticipantRow[]): boo
       return false
     }
   })
-}
-
-function terminatedMatch(match: StoredMatchRow): boolean {
-  if (match.endedInEarlySurrender === 1) return true
-  const result = match.endOfGameResult?.trim().toLowerCase()
-    .replace(/[^a-z0-9]+/g, "")
-  return Boolean(result && !result.startsWith("gamecomplete"))
 }
 
 function gradeEligibility(
@@ -1001,22 +976,39 @@ export class MatchGradingService {
 
   /** Grades a newly stored match without changing the active reference. */
   gradeStoredMatch(gameId: number, puuid: string): MatchGradeStatus | "calibrating" {
-    const selected = getCompatibleGradeRecipeSelection(this.db)
-    if (!selected) return "calibrating"
-    const selectedRvi = getCompatibleRviRecipeSelection(this.db, selected)
-    if (!selectedRvi) return "calibrating"
-    const snapshot = this.loadSnapshot(selected.calibrationId)
-    const { match, participants } = this.loadStoredMatch(gameId, puuid)
-    if (!match) throw new Error("grade_match_not_found")
-    return this.db.transaction(() => this.gradeOne(
-      match,
-      participants,
-      selected.recipeId,
-      selectedRvi.recipeId,
-      selected.calibrationId,
-      snapshot,
-      selected.identity,
-    ))()
+    return this.gradeStoredEvidence(gameId, puuid, "grade_match_not_found")
+  }
+
+  /**
+   * Recover interrupted evidence updates outside the recent-client window.
+   * The empty path takes no write lock. A first freeze or recipe replacement
+   * already visits every match and acknowledges its pending work on commit.
+   */
+  repairPendingGrades(): number {
+    if (!this.db.prepare(`
+      SELECT 1 FROM grade_recipe_selections
+      WHERE algorithm_version = ? AND EXISTS (SELECT 1 FROM pending_match_grades)
+    `).get(CANONICAL_GRADE_STORAGE_PARTITION)) return 0
+    return this.db.transaction(() => {
+      const selected = getCompatibleGradeRecipeSelection(this.db)
+      if (!selected) return 0
+      const rvi = getCompatibleRviRecipeSelection(this.db, selected)
+      if (!rvi) return 0
+      const pending = this.db.prepare(
+        "SELECT game_id AS gameId, puuid FROM pending_match_grades",
+      ).all() as { gameId: number; puuid: string }[]
+      if (!pending.length) return 0
+      const snapshot = this.loadSnapshot(selected.calibrationId)
+      for (const { gameId, puuid } of pending) {
+        const { match, participants } = this.loadStoredMatch(gameId, puuid)
+        if (!match) throw new Error("grade_match_not_found")
+        this.gradeOne(
+          match, participants, selected.recipeId, rvi.recipeId,
+          selected.calibrationId, snapshot, selected.identity,
+        )
+      }
+      return pending.length
+    }).immediate()
   }
 
   /**
@@ -1028,22 +1020,30 @@ export class MatchGradingService {
     gameId: number,
     puuid: string,
   ): MatchGradeStatus | "calibrating" {
-    const selected = getCompatibleGradeRecipeSelection(this.db)
-    if (!selected) return "calibrating"
-    const selectedRvi = getCompatibleRviRecipeSelection(this.db, selected)
-    if (!selectedRvi) return "calibrating"
-    const snapshot = this.loadSnapshot(selected.calibrationId)
-    const { match, participants } = this.loadStoredMatch(gameId, puuid)
-    if (!match) throw new Error("metric_observation_match_not_found")
-    return this.db.transaction(() => this.gradeOne(
-      match,
-      participants,
-      selected.recipeId,
-      selectedRvi.recipeId,
-      selected.calibrationId,
-      snapshot,
-      selected.identity,
-    ))()
+    return this.gradeStoredEvidence(gameId, puuid, "metric_observation_match_not_found")
+  }
+
+  private gradeStoredEvidence(gameId: number, puuid: string, missingMatch: string): MatchGradeStatus {
+    // Reserve the writer before reading either selection. A worker can switch
+    // both recipes in one commit while a deferred transaction holds old data.
+    return this.db.transaction((): MatchGradeStatus => {
+      const selected = getCompatibleGradeRecipeSelection(this.db)
+      if (!selected) return "calibrating"
+      const selectedRvi = getCompatibleRviRecipeSelection(this.db, selected)
+      if (!selectedRvi) return "calibrating"
+      const snapshot = this.loadSnapshot(selected.calibrationId)
+      const { match, participants } = this.loadStoredMatch(gameId, puuid)
+      if (!match) throw new Error(missingMatch)
+      return this.gradeOne(
+        match,
+        participants,
+        selected.recipeId,
+        selectedRvi.recipeId,
+        selected.calibrationId,
+        snapshot,
+        selected.identity,
+      )
+    }).immediate()
   }
 
   /**

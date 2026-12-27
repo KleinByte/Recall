@@ -1,3 +1,5 @@
+import { localPlayerIndex, preferredRiotId, type LiveClientIdentity } from "../live-player-identity.js"
+
 export interface GameClientRequest {
   request<T>(path: string): Promise<T>
 }
@@ -9,13 +11,6 @@ export interface JungleEvidenceSample {
   creepScore?: number
   level?: number
   localPlayerDead?: boolean
-}
-
-interface LiveClientIdentity {
-  riotId?: string
-  riotIdGameName?: string
-  riotIdTagLine?: string
-  summonerName?: string
 }
 
 interface LiveClientPlayer extends LiveClientIdentity {
@@ -34,55 +29,10 @@ interface LiveClientAllGameData {
   allPlayers?: LiveClientPlayer[]
 }
 
-function normalizedIdentity(value?: string) {
-  return value?.trim().toLocaleLowerCase().replace(/\s+/g, " ")
-}
-
-function identityCandidates(value?: LiveClientIdentity | string) {
-  if (typeof value === "string") {
-    const normalized = normalizedIdentity(value)
-    return normalized ? [normalized] : []
-  }
-  if (!value) return []
-  const gameName = value.riotIdGameName?.trim()
-  const tagLine = value.riotIdTagLine?.trim()
-  return [...new Set([
-    value.riotId,
-    gameName && tagLine ? `${gameName}#${tagLine}` : undefined,
-    gameName,
-    value.summonerName,
-  ].map(normalizedIdentity).filter((entry): entry is string => Boolean(entry)))]
-}
-
-function preferredRiotId(value?: LiveClientIdentity) {
-  if (!value) return undefined
-  const gameName = value.riotIdGameName?.trim()
-  const tagLine = value.riotIdTagLine?.trim()
-  return value.riotId?.trim() ||
-    (gameName && tagLine ? `${gameName}#${tagLine}` : undefined) ||
-    value.summonerName?.trim()
-}
-
-/** Uses exact Riot identifiers first and only falls back to a unique game name. */
-function matchingPlayer(
-  players: LiveClientPlayer[],
-  requested?: string,
-  active?: LiveClientIdentity,
-) {
-  const identities = new Set([
-    ...identityCandidates(requested),
-    ...identityCandidates(active),
-  ])
-  const candidates = players.map(identityCandidates)
-  const exactMatches = candidates.flatMap((entries, index) =>
-    entries.some((candidate) => identities.has(candidate)) ? [index] : [])
-  if (exactMatches.length === 1) return players[exactMatches[0]]
-  if (exactMatches.length > 1) return undefined
-
-  const bases = new Set([...identities].map((entry) => entry.split("#", 1)[0]))
-  const baseMatches = candidates.flatMap((entries, index) =>
-    entries.some((candidate) => bases.has(candidate.split("#", 1)[0])) ? [index] : [])
-  return baseMatches.length === 1 ? players[baseMatches[0]] : undefined
+function reading(value: unknown) {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return undefined
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : undefined
 }
 
 function parsedSample(input: {
@@ -93,19 +43,17 @@ function parsedSample(input: {
   level?: unknown
   localPlayerDead?: unknown
 }): JungleEvidenceSample {
-  const gameTime = Number(input.gameTime)
-  const currentGold = Number(input.currentGold)
-  if (!Number.isFinite(gameTime) || !Number.isFinite(currentGold)) {
+  const gameTime = reading(input.gameTime)
+  const currentGold = reading(input.currentGold)
+  if (gameTime === undefined || currentGold === undefined) {
     throw new Error("invalid_live_jungle_evidence")
   }
   return {
     capturedMonotonicMs: input.capturedMonotonicMs,
     gameTimeMs: Math.max(0, gameTime * 1_000),
     currentGold,
-    creepScore: Number.isFinite(Number(input.creepScore))
-      ? Number(input.creepScore)
-      : undefined,
-    level: Number.isFinite(Number(input.level)) ? Number(input.level) : undefined,
+    creepScore: reading(input.creepScore),
+    level: reading(input.level),
     localPlayerDead: typeof input.localPlayerDead === "boolean"
       ? input.localPlayerDead
       : undefined,
@@ -119,11 +67,9 @@ export async function readJungleEvidenceSample(
 ): Promise<JungleEvidenceSample> {
   try {
     const all = await client.request<LiveClientAllGameData>("/liveclientdata/allgamedata")
-    const player = matchingPlayer(
-      Array.isArray(all.allPlayers) ? all.allPlayers : [],
-      riotId,
-      all.activePlayer,
-    )
+    const players = Array.isArray(all.allPlayers) ? all.allPlayers : []
+    const index = localPlayerIndex(all.activePlayer, players, riotId)
+    const player = index === undefined ? undefined : players[index]
     return parsedSample({
       capturedMonotonicMs,
       gameTime: all.gameData?.gameTime,
@@ -140,7 +86,7 @@ export async function readJungleEvidenceSample(
     client.request<{ gameTime?: number }>("/liveclientdata/gamestats"),
     client.request<LiveClientActivePlayer>("/liveclientdata/activeplayer"),
   ])
-  const scoreIdentity = riotId ?? preferredRiotId(active)
+  const scoreIdentity = preferredRiotId(active, riotId)
   const scores = scoreIdentity
     ? await client.request<{ creepScore?: number }>(
       `/liveclientdata/playerscores?riotId=${encodeURIComponent(scoreIdentity)}`,

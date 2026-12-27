@@ -12,6 +12,10 @@ interface ClockSample {
   gameTimeMs: number
 }
 
+// Match the evidence accumulator's maximum continuous interval. Port 2999
+// can disappear while the game is paused, reconnecting or already over.
+const MAXIMUM_CLOCK_GAP_MS = 5_000
+
 function median(values: number[]) {
   if (values.length === 0) return Number.NaN
   const sorted = [...values].sort((left, right) => left - right)
@@ -50,6 +54,7 @@ export class GameClockSynchronizer {
     const gameTimeMs = gameTimeSeconds * 1_000
     const previous = this.samples.at(-1)
     if (previous && (monotonicMs <= previous.monotonicMs ||
+        monotonicMs - previous.monotonicMs > MAXIMUM_CLOCK_GAP_MS ||
         gameTimeMs + 2_000 < previous.gameTimeMs)) {
       this.reset()
     }
@@ -59,7 +64,9 @@ export class GameClockSynchronizer {
   }
 
   estimate(monotonicMs: number): GameClockEstimate | undefined {
-    if (!Number.isFinite(monotonicMs) || this.samples.length === 0) return undefined
+    const latest = this.samples.at(-1)
+    if (!Number.isFinite(monotonicMs) || !latest ||
+        Math.abs(monotonicMs - latest.monotonicMs) > MAXIMUM_CLOCK_GAP_MS) return undefined
     if (this.samples.length === 1) {
       const sample = this.samples[0]
       return {

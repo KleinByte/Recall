@@ -40,6 +40,16 @@ describe("classifyMatch", () => {
     ).toBe("mayhem")
   })
 
+  it("uses the known queue when the history window omits mode metadata", () => {
+    for (const queueId of [2400, 2410, 2450, 3270, 3280, 4400]) {
+      expect(classifyMatch(game({ queueId, gameMode: "", mapId: 0 }))?.mode).toBe("mayhem")
+    }
+    expect(classifyMatch(game({ queueId: 3500, gameMode: "KIWI", mapId: 120 }))?.mode).toBe("other")
+    expect(classifyMatch(game({ gameMode: undefined, mapId: 0 }))?.mode).toBe("aram")
+    expect(classifyMatch(rift(1900, ""))?.mode).toBe("urf")
+    expect(classifyMatch(rift(1710, ""))?.family).toBe("other")
+  })
+
   it("keeps games played on other maps", () => {
     expect(
       classifyMatch(game({ mapId: 33, gameMode: "STRAWBERRY", queueId: 1810 })),

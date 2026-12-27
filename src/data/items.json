@@ -812,6 +812,9 @@
   "226667": {
     "name": "Radiant Virtue"
   },
+  "226668": {
+    "name": "Ultra Hydra"
+  },
   "226671": {
     "name": "Galeforce"
   },
@@ -1104,7 +1107,7 @@
     "name": "Rapid Firecannon"
   },
   "3095": {
-    "name": "Deprecated item"
+    "name": "Stormrazor"
   },
   "3097": {
     "name": "Stormrazor"
@@ -1927,6 +1930,30 @@
   },
   "7050": {
     "name": "Gangplank Placeholder"
+  },
+  "773513": {
+    "name": "Prototype Hex Core"
+  },
+  "773514": {
+    "name": "Hex Core mk-1"
+  },
+  "773515": {
+    "name": "Hex Core mk-2"
+  },
+  "773516": {
+    "name": "Perfect Hex Core"
+  },
+  "773517": {
+    "name": "Eggnog"
+  },
+  "773518": {
+    "name": "Bag of Tea"
+  },
+  "773519": {
+    "name": "Candy Corn"
+  },
+  "773521": {
+    "name": "Health Potion"
   },
   "8001": {
     "name": "Anathema's Chains"

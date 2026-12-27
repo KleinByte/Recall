@@ -4,7 +4,7 @@ import type { QueueInfo } from "./queues.js"
 import type { LcuGame, MatchRow } from "./types.js"
 import { normalizePosition, POSITION_RESOLVER_VERSION } from "./position.js"
 
-export const LCU_MATCH_MAPPER_VERSION = 3
+export const LCU_MATCH_MAPPER_VERSION = 4
 
 const int = (value: number | undefined) => Math.trunc(value ?? 0)
 const bool = (value: boolean | undefined) => (value ? 1 : 0)
@@ -23,7 +23,12 @@ export function mapMatchRow(
   const modeInfo = classifyMatch(game, queue)
   if (!modeInfo) return undefined
 
-  const participant = game.participants?.[0]
+  const identities = game.participantIdentities ?? []
+  const owner = identities.find((entry) => entry.player?.puuid === puuid)
+  if (!owner && identities.some((entry) => entry.player?.puuid)) return undefined
+  const participant = owner
+    ? game.participants?.find((entry) => entry.participantId === owner.participantId)
+    : game.participants?.length === 1 ? game.participants[0] : undefined
   if (!participant) return undefined
 
   const stats = participant.stats
@@ -48,6 +53,7 @@ export function mapMatchRow(
     gameVersion: game.gameVersion ?? "",
     mapId: int(game.mapId),
     gameType: game.gameType,
+    endOfGameResult: game.endOfGameResult,
     durationQuality: "source_reported",
     resolvedPosition: normalizePosition({
       lcuLane: participant.timeline?.lane,

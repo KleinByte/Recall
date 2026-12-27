@@ -5,6 +5,7 @@ import BaseEChart from "../charts/BaseEChart.vue"
 import { escapeTooltip } from "../../charts/formatters"
 import { CHART_COLOURS, CHART_STYLES } from "../../charts/recall-chart-theme"
 import { championNameById } from "../../helpers/format"
+import { formatDisplayTime } from "../../helpers/display-time"
 import { rollingRecallScores } from "../../helpers/analyze-adapters"
 import type { Champion } from "../../types/lol"
 import type { SkillHistoryPoint } from "../../types/stats"
@@ -66,7 +67,7 @@ const option = computed<EChartsCoreOption>(() => ({
       const rolling = rollingByGame.value.get(game.gameId)
       return [
         `<strong>${escapeTooltip(championLabel.value)}</strong>`,
-        escapeTooltip(new Date(game.playedAt).toLocaleDateString()),
+        escapeTooltip(formatDisplayTime(game.playedAt)),
         `${game.win ? "Win" : "Loss"} · ${escapeTooltip(roleLabel(game.role))}`,
         `${Number(game.recallScore).toFixed(1)} Recall Score`,
         rolling === undefined ? "5-game average not available yet" : `${rolling.toFixed(1)} five-game average`,
@@ -137,7 +138,7 @@ const option = computed<EChartsCoreOption>(() => ({
     <ol v-if="games.length" class="accessible-summary">
       <li v-for="(game, index) in games" :key="game.gameId">
         Selected graded game {{ index + 1 }}: {{ game.recallScore?.toFixed(1) }} Recall Score,
-        {{ game.win ? "win" : "loss" }}, played {{ new Date(game.playedAt).toLocaleDateString() }}.
+        {{ game.win ? "win" : "loss" }}, played {{ formatDisplayTime(game.playedAt) }}.
       </li>
     </ol>
   </div>

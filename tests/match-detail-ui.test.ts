@@ -112,7 +112,8 @@ describe("current match review component contract", () => {
     const scoreboard = readFileSync("src/components/ReviewScoreboard.vue", "utf8")
 
     expect(review).toContain("useReviewPageData")
-    expect(reviewData).toContain("review.value = target ? await api.getMatchReview(target) : undefined")
+    expect(reviewData).toContain("(await api.getReviewOverview()).latest")
+    expect(reviewData).toContain("await api.getMatchReview(requested)")
     expect(review).toContain("<ReviewScoreboard")
     expect(review).toContain(':participants="review.scoreboard"')
     expect(review).toContain(':teams="review.teams"')
@@ -160,9 +161,9 @@ describe("current match review component contract", () => {
   it("labels the scoreboard columns and compares team totals", () => {
     const scoreboard = readFileSync("src/components/ReviewScoreboard.vue", "utf8")
 
-    expect(scoreboard).toContain('aria-label="Complete match scoreboard"')
-    expect(scoreboard).toContain("Player</span><span>Lobby</span><span>Role</span>")
-    expect(scoreboard).toContain("teamTotals(players(teamId))")
+    expect(scoreboard).toContain("complete ? 'Complete match scoreboard' : 'Recorded match scoreboard'")
+    expect(scoreboard).toContain('arena ? "Place" : "Lobby"')
+    expect(scoreboard).toContain("teamTotals(group.rows)")
     expect(scoreboard).toContain('class="team-objectives"')
     expect(scoreboard).toContain('class="team-bans"')
   })

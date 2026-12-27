@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from "vue"
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import ChallengeDetailModal from "../components/ChallengeDetailModal.vue"
 import FormStrip from "../components/FormStrip.vue"
 import GradeBadge from "../components/GradeBadge.vue"
 import MomentumGauge from "../components/MomentumGauge.vue"
+import Button from "../components/ui/Button.vue"
 import EmptyState from "../components/ui/EmptyState.vue"
 import MiniBar from "../components/ui/MiniBar.vue"
 import Panel from "../components/ui/Panel.vue"
@@ -13,6 +14,8 @@ import DashboardRecentGames from "../features/dashboard/DashboardRecentGames.vue
 import { api } from "../helpers/api"
 import { useApiEvents } from "../helpers/use-api-events"
 import { useCoalescedTask } from "../helpers/use-coalesced-task"
+import { displayTimezone, formatDisplayTime } from "../helpers/display-time"
+import { calendarDayBounds } from "../helpers/time-contract-core"
 import {
   challengeRemaining,
   challengeTierProgress,
@@ -20,6 +23,7 @@ import {
 } from "../helpers/challenges"
 import { openChampion, openMatch } from "../helpers/navigation"
 import { performanceMomentum } from "../helpers/momentum"
+import { isRecognizedRankedQueue } from "../helpers/ranked-queues"
 import {
   formatDecimal,
   formatDuration,
@@ -56,13 +60,8 @@ defineProps<{
 }>()
 const events = useApiEvents()
 
-/** Midnight this morning, in the player's own timezone. */
-function startOfToday(): number {
-  const now = new Date()
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
-}
-
 const profile = ref<ProfileSummary | null>(null)
+const scoreChange = ref<{ since: number; points: number }>()
 const summary = ref<StatsSummary | null>(null)
 const session = ref<StatsSummary | null>(null)
 const form = ref<MatchRow[]>([])
@@ -87,7 +86,24 @@ const rviFailed = ref(false)
 let rviRequestGeneration = 0
 const selectedChallenge = ref<ChallengeRow | null>(null)
 const momentumClock = ref(Date.now())
+const dayStart = ref(0)
+const statsLoading = ref(true)
+const statsFailed = ref(false)
+let disposed = false
 let momentumExpiryTimer: ReturnType<typeof setTimeout> | undefined
+let midnightTimer: ReturnType<typeof setTimeout> | undefined
+
+function scheduleMidnightRefresh() {
+  if (midnightTimer !== undefined) clearTimeout(midnightTimer)
+  const { startMs, endMs } = calendarDayBounds(Date.now(), displayTimezone.value)
+  if (dayStart.value !== startMs) {
+    const initialized = dayStart.value !== 0
+    dayStart.value = startMs
+    session.value = null
+    if (initialized) queueRefresh("stats")
+  }
+  midnightTimer = setTimeout(scheduleMidnightRefresh, endMs - Date.now() + 50)
+}
 
 function scheduleMomentumExpiry(matches: MatchRow[]) {
   if (momentumExpiryTimer !== undefined) clearTimeout(momentumExpiryTimer)
@@ -102,39 +118,53 @@ function scheduleMomentumExpiry(matches: MatchRow[]) {
 }
 
 onBeforeUnmount(() => {
+  disposed = true
+  rviRequestGeneration += 1
   if (momentumExpiryTimer !== undefined) clearTimeout(momentumExpiryTimer)
+  if (midnightTimer !== undefined) clearTimeout(midnightTimer)
 })
 
 async function loadStats() {
-  const since = startOfToday()
-  const [
-    nextSummary,
-    nextSession,
-    nextForm,
-    nextRecent,
-    nextMomentumMatches,
-    nextRanking,
-  ] = await Promise.all([
-      api.getSummary({}),
-      api.getSummary({ sinceMs: since }),
-      api.getMatches({}, 20),
-      api.getMatches({}, 6),
-      api.getMatches({}, 10),
-      api.getRankedChampions({}),
+  statsLoading.value = true
+  const since = dayStart.value
+  const results = await Promise.allSettled([
+    api.getSummary({}),
+    api.getSummary({ sinceMs: since }),
+    api.getMatches({}, 20),
+    api.getMatches({}, 6),
+    api.getMatches({}, 10),
+    api.getRankedChampions({}),
   ])
-
-  summary.value = nextSummary
-  session.value = nextSession
-  form.value = nextForm
-  recent.value = nextRecent
-  momentumMatches.value = nextMomentumMatches
-  scheduleMomentumExpiry(nextMomentumMatches)
-  ranking.value = nextRanking
+  if (disposed) return
+  statsLoading.value = false
+  statsFailed.value = results.some((result) => result.status === "rejected")
+  const [nextSummary, nextSession, nextForm, nextRecent, nextMomentumMatches, nextRanking] = results
+  if (nextSummary.status === "fulfilled") summary.value = nextSummary.value
+  if (nextSession.status === "fulfilled" && since === dayStart.value) session.value = nextSession.value
+  if (nextForm.status === "fulfilled") form.value = nextForm.value
+  if (nextRecent.status === "fulfilled") recent.value = nextRecent.value
+  if (nextMomentumMatches.status === "fulfilled") {
+    momentumMatches.value = nextMomentumMatches.value
+    scheduleMomentumExpiry(nextMomentumMatches.value)
+  }
+  if (nextRanking.status === "fulfilled") ranking.value = nextRanking.value
   await loadRvi()
 }
 
 async function loadProfile() {
   profile.value = await api.getProfile()
+  scoreChange.value = undefined
+  if (!profile.value.challenges) return
+  // Snapshots are written on change. Label the actual first observation,
+  // since a new installation may only have a few days of history.
+  const history = await api.getProfileTrend(Date.now() - 30 * 86_400_000).catch(() => [])
+  const first = history[0]
+  const last = history.at(-1)
+  if (first && last && first.recordedAt < last.recordedAt &&
+      last.totalScore === profile.value.challenges.totalScore) {
+    const points = last.totalScore - first.totalScore
+    if (points && Number.isFinite(points)) scoreChange.value = { since: first.recordedAt, points }
+  }
 }
 
 async function loadChallenges() {
@@ -142,11 +172,8 @@ async function loadChallenges() {
 }
 
 async function loadRanked() {
-  ranked.value = await api.getRankedHistory()
-}
-
-async function loadAll() {
-  await Promise.all([loadStats(), loadProfile(), loadChallenges(), loadRanked()])
+  const history = await api.getRankedHistory()
+  ranked.value = history.filter((entry) => isRecognizedRankedQueue(entry.queue) && entry.points.length)
 }
 
 async function loadRvi() {
@@ -176,20 +203,14 @@ const pendingRefreshes = new Set<RefreshScope>()
 const refresh = useCoalescedTask(async () => {
   const scopes = new Set(pendingRefreshes)
   pendingRefreshes.clear()
-  try {
-    if (scopes.has("all")) {
-      await loadAll()
-      return
-    }
-    const tasks: Promise<void>[] = []
-    if (scopes.has("stats")) tasks.push(loadStats())
-    if (scopes.has("profile")) tasks.push(loadProfile())
-    if (scopes.has("challenges")) tasks.push(loadChallenges())
-    if (scopes.has("ranked")) tasks.push(loadRanked())
-    await Promise.all(tasks)
-  } catch {
-    // No account seen yet; the empty states cover this.
-  }
+  const all = scopes.has("all")
+  const tasks: Promise<void>[] = []
+  if (all || scopes.has("stats")) tasks.push(loadStats())
+  if (all || scopes.has("profile")) tasks.push(loadProfile())
+  if (all || scopes.has("challenges")) tasks.push(loadChallenges())
+  if (all || scopes.has("ranked")) tasks.push(loadRanked())
+  // A missing profile should not allow a trailing stats refresh to overtake this one.
+  await Promise.allSettled(tasks)
 })
 
 function queueRefresh(scope: RefreshScope) {
@@ -198,6 +219,8 @@ function queueRefresh(scope: RefreshScope) {
 }
 
 onMounted(() => {
+  scheduleMidnightRefresh()
+  watch(displayTimezone, scheduleMidnightRefresh)
   queueRefresh("all")
   events.on("stats:updated", () => queueRefresh("stats"))
   events.on("challenges:updated", () => queueRefresh("challenges"))
@@ -222,16 +245,22 @@ const playedToday = computed(() => session.value?.games ?? 0)
 
 /** League points won or lost since midnight, across the ranked queues. */
 const lpToday = computed(() => {
-  const since = startOfToday()
+  const since = dayStart.value
   let change = 0
+  let measured = false
 
   for (const queue of ranked.value) {
-    const today = queue.points.filter((point) => point.recordedAt >= since)
-    if (today.length < 2) continue
-    change += today[today.length - 1].points - today[0].points
+    // Unchanged standings are not stored. Include the last known reading before midnight.
+    const firstToday = queue.points.findIndex((point) => point.recordedAt >= since)
+    if (firstToday < 0) continue
+    const baseline = queue.points[Math.max(0, firstToday - 1)]
+    const latest = queue.points.at(-1)!
+    if (baseline === latest) continue
+    measured = true
+    change += latest.points - baseline.points
   }
 
-  return change
+  return measured ? change : null
 })
 
 type TelemetryReading = {
@@ -252,8 +281,8 @@ const sessionTelemetry = computed<TelemetryReading[]>(() => [
   },
   {
     label: "LP today",
-    value: lpToday.value === 0 ? "–" : `${lpToday.value > 0 ? "+" : ""}${lpToday.value}`,
-    tone: lpToday.value > 0 ? "win" : lpToday.value < 0 ? "loss" : undefined,
+    value: lpToday.value === null ? "–" : `${lpToday.value > 0 ? "+" : ""}${lpToday.value}`,
+    tone: !lpToday.value ? undefined : lpToday.value > 0 ? "win" : "loss",
   },
   {
     label: "Streak",
@@ -291,7 +320,11 @@ const categories = computed<CategoryProgress[]>(() => {
   const raw = profile.value?.challenges?.categoryJson
   if (!raw) return []
   try {
-    return JSON.parse(raw) as CategoryProgress[]
+    const rows = JSON.parse(raw)
+    return Array.isArray(rows)
+      ? rows.filter((entry) => typeof entry?.category === "string" &&
+          Number.isFinite(entry.current) && Number.isFinite(entry.max))
+      : []
   } catch {
     return []
   }
@@ -345,15 +378,29 @@ const nearlyThere = computed(() =>
             </span>
           </div>
         </div>
+        <span v-if="scoreChange" class="muted overall-change">
+          {{ scoreChange.points > 0 ? "+" : "" }}{{ scoreChange.points.toLocaleString() }} points since
+          {{ formatDisplayTime(scoreChange.since, { month: "short", day: "numeric" }) }}
+        </span>
       </div>
     </header>
 
+    <EmptyState v-if="statsLoading && !summary" compact role="status" title="Loading performance…" />
     <EmptyState
-      v-if="!connected && !hasGames"
+      v-else-if="!connected && !hasGames"
       class="notice"
       title="League client not detected"
       description="Start the client to record games and challenge progress. Anything already recorded stays saved."
     />
+    <EmptyState v-else-if="statsFailed" compact tone="warning" role="alert"
+      title="Some performance data could not be refreshed">
+      <template #actions>
+        <Button size="compact" :disabled="statsLoading" @click="queueRefresh('stats')">Retry</Button>
+      </template>
+    </EmptyState>
+    <EmptyState v-else-if="!hasGames" compact
+      title="No games recorded yet"
+      description="Play a match or import your match history in Settings to see your performance." />
 
     <template v-if="hasGames">
       <section class="status-deck" aria-labelledby="status-deck-title">
@@ -440,7 +487,11 @@ const nearlyThere = computed(() =>
             :description="rviFailed
               ? `Recall could not read ${selectedRviScope.label} evidence right now.`
               : `${selectedRviScope.label} does not yet have enough measured Grade and RVI evidence for a profile.`"
-          />
+          >
+            <template v-if="rviFailed" #actions>
+              <Button size="compact" @click="loadRvi">Retry</Button>
+            </template>
+          </EmptyState>
         </Panel>
 
         <Panel v-if="recent.length" title="Recent games" class="dashboard-panel recent-panel">
@@ -488,7 +539,8 @@ const nearlyThere = computed(() =>
               </div>
               <MiniBar :value="entry.current / Math.max(1, entry.max)" />
               <div class="muted category-foot">
-                {{ entry.level }} · top {{ formatDecimal(entry.positionPercentile) }}%
+                {{ entry.level }}
+                <span v-if="Number.isFinite(entry.positionPercentile)"> · top {{ formatDecimal(entry.positionPercentile) }}%</span>
               </div>
             </div>
           </div>
@@ -619,6 +671,7 @@ h1 {
 }
 
 .overall-readout { display: flex; align-items: baseline; justify-content: flex-end; gap: 10px; }
+.overall-change { font-size: 12px; font-variant-numeric: tabular-nums; }
 .overall-level {
   font-family: var(--font-display);
   font-size: 24px;

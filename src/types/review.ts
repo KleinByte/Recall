@@ -204,6 +204,10 @@ export interface ReviewOverview {
 export interface OwnerAugmentSummary {
   augmentId: number
   games: number
+  gradedGames: number
+  name?: string
+  rarity?: string
+  iconPath?: string
   firstPlayedAt: number
   lastPlayedAt: number
   /** Legacy/internal compatibility normal score. */
@@ -232,6 +236,7 @@ export interface ReviewSession {
   lowestMatch?: MatchRow
   trend?: "improved" | "declined" | "stable"
   trendDelta?: number
+  trendUnit?: "recall_score" | "normal_score"
   modes: { mode: TrackedMode; games: number; wins: number }[]
   champions: { championId: number; games: number; wins: number }[]
   matches?: MatchRow[]
@@ -289,6 +294,8 @@ export interface TimelineState {
 
 export interface TimelineFrame {
   timestamp: number
+  /** False for snapshots with a missing teammate or missing individual gold. */
+  teamGoldComplete?: boolean
   blueGold: number
   redGold: number
   ownerGold: number

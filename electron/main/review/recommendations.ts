@@ -1,6 +1,7 @@
 import type { ChampionChoiceObjective, ChoiceSignal } from "./types.js"
 import { confidenceForGames } from "./types.js"
-import { groupTimedGames } from "../../../src/helpers/time-contract-core.js"
+import type { MatchRow } from "../matches/types.js"
+import { canonicalPlayEndMs, groupTimedGames } from "../../../src/helpers/time-contract-core.js"
 import { interpolatedQuantile, keyedRandom, type ConfidenceInterval } from "../matches/statistics.js"
 
 export interface RecommendationGame {
@@ -15,6 +16,26 @@ export interface RecommendationGame {
   gradeScore?: number
   recallScore?: number
   durationSecs?: number
+}
+
+/** Keep duration and identity so the recent-form interval resamples whole sessions. */
+export function recommendationGame(match: Pick<MatchRow,
+  "gameId" | "durationSecs" | "championId" | "playedAt" | "win" | "kills" | "deaths" |
+  "assists" | "gradeScore" | "recallScore"
+>): RecommendationGame {
+  return {
+    gameId: match.gameId,
+    durationSecs: match.durationSecs,
+    championId: match.championId,
+    championName: "",
+    playedAt: match.playedAt,
+    win: match.win === 1,
+    kills: match.kills,
+    deaths: match.deaths,
+    assists: match.assists,
+    gradeScore: match.gradeScore,
+    recallScore: match.recallScore,
+  }
 }
 
 export interface RecommendationCandidate {
@@ -54,6 +75,18 @@ export interface RecommendationDirection {
   draws: number
 }
 
+const validStart = (game: RecommendationGame) =>
+  Number.isSafeInteger(game.playedAt) && game.playedAt >= 0
+
+function recentFirst(left: RecommendationGame, right: RecommendationGame) {
+  const leftAt = validStart(left) ? left.playedAt : -1
+  const rightAt = validStart(right) ? right.playedAt : -1
+  return rightAt - leftAt || (right.gameId ?? 0) - (left.gameId ?? 0)
+}
+
+const graded = <T extends RecommendationGame>(game: T): game is T & { gradeScore: number } =>
+  Number.isFinite(game.gradeScore)
+
 /** Fixed latest-ten versus preceding-ten Grade posterior comparison. */
 export function recommendationDirection(
   input: readonly RecommendationGame[],
@@ -61,37 +94,39 @@ export function recommendationDirection(
   championId: number,
   careerPriorMean: number,
 ): RecommendationDirection {
-  const ordered = [...input].sort((left, right) =>
-    right.playedAt - left.playedAt || (right.gameId ?? 0) - (left.gameId ?? 0))
-  const labelled = ordered.slice(0, 20).map((game, index) => ({
+  // Assign periods before checking evidence, so a missing grade or duration
+  // cannot pull a game forward from an earlier window.
+  const labelled = [...input].sort(recentFirst).slice(0, 20).map((game, index) => ({
     ...game,
     period: index < 10 ? "latest" as const : "preceding" as const,
-    syntheticId: game.gameId ?? index,
+    gameId: game.gameId ?? index,
   }))
-  const latest = labelled.slice(0, 10).filter((game) => Number.isFinite(game.gradeScore))
-  const preceding = labelled.slice(10, 20).filter((game) => Number.isFinite(game.gradeScore))
+  // Unknown timing cannot establish an independent session. Valid ungraded
+  // games still connect adjacent games before whole sessions are resampled.
+  const timed = labelled.filter((game) => canonicalPlayEndMs(game) !== undefined)
+  const latest = timed.filter((game) => game.period === "latest").filter(graded)
+  const preceding = timed.filter((game) => game.period === "preceding").filter(graded)
   const base = { latestGames: latest.length, precedingGames: preceding.length }
-  if (latest.length < 5 || preceding.length < 5) {
+  const sessions = groupTimedGames(timed)
+    .map((group) => group.matches.filter(graded))
+    .filter((games) => games.length)
+  const supported = (period: "latest" | "preceding") =>
+    sessions.filter((group) => group.some((game) => game.period === period)).length >= 2
+  if (!Number.isFinite(careerPriorMean) || latest.length < 5 || preceding.length < 5 ||
+      !supported("latest") || !supported("preceding")) {
     return { ...base, direction: "unknown", delta: null, interval: null, draws: 0 }
   }
-  const sessions = groupTimedGames(labelled.map((game) => ({
-    ...game,
-    gameId: game.syntheticId,
-    playedAt: game.playedAt,
-    durationSecs: game.durationSecs,
-  }))).map((group) => group.matches)
-  const posterior = (games: typeof labelled) => (
-    games.reduce((sum, game) => sum + game.gradeScore!, 0) + 5 * careerPriorMean
+  const posterior = (games: typeof latest) => (
+    games.reduce((sum, game) => sum + game.gradeScore, 0) + 5 * careerPriorMean
   ) / (games.length + 5)
   const delta = posterior(latest) - posterior(preceding)
   const rng = keyedRandom(`recommendation:v3:${family}:${championId}`)
   const samples: number[] = []
   for (let attempt = 0; attempt < 10_000 && samples.length < 2_000; attempt += 1) {
-    const latestDraw: typeof labelled = []
-    const precedingDraw: typeof labelled = []
+    const latestDraw: typeof latest = []
+    const precedingDraw: typeof preceding = []
     for (let index = 0; index < sessions.length; index += 1) {
       for (const game of sessions[Math.floor(rng() * sessions.length)]) {
-        if (!Number.isFinite(game.gradeScore)) continue
         ;(game.period === "latest" ? latestDraw : precedingDraw).push(game)
       }
     }
@@ -141,13 +176,13 @@ function performance(
   modeGrade: number,
 ) {
   const wins = games.filter((game) => game.win).length
-  const graded = games.filter((game) => game.gradeScore !== undefined)
+  const measured = games.filter(graded)
   return {
     winRate: (wins + 6 * modeWinRate) / (games.length + 6),
     grade: (
-      graded.reduce((sum, game) => sum + (game.gradeScore ?? 0), 0) +
+      measured.reduce((sum, game) => sum + game.gradeScore, 0) +
       5 * modeGrade
-    ) / (graded.length + 5),
+    ) / (measured.length + 5),
   }
 }
 
@@ -161,13 +196,13 @@ export function recommendChampions(
   const modeWinRate = allGames.length
     ? allGames.filter((game) => game.win).length / allGames.length
     : .5
-  const allGraded = allGames.filter((game) => game.gradeScore !== undefined)
+  const allGraded = allGames.filter(graded)
   const modeGrade = allGraded.length
-    ? allGraded.reduce((sum, game) => sum + (game.gradeScore ?? 0), 0) / allGraded.length
+    ? allGraded.reduce((sum, game) => sum + game.gradeScore, 0) / allGraded.length
     : 0
 
   const raw = candidates.map((candidate) => {
-    const games = [...candidate.games].sort((a, b) => b.playedAt - a.playedAt)
+    const games = [...candidate.games].sort(recentFirst)
     const long = performance(games, modeWinRate, modeGrade)
     const recent = performance(games.slice(0, 10), modeWinRate, modeGrade)
     return { candidate, games, long, recent }
@@ -181,7 +216,7 @@ export function recommendChampions(
   const ranked = raw.map((entry, index) => {
     const { candidate, games } = entry
     const reliability = 100 * Math.min(games.length / 20, 1)
-    const daysSince = games.length
+    const daysSince = games.length && validStart(games[0])
       ? Math.min(90, Math.max(0, (now - games[0].playedAt) / 86_400_000))
       : 90
     const novelty = .6 * (100 - reliability) + .4 * (100 * daysSince / 90)
@@ -205,6 +240,9 @@ export function recommendChampions(
     const kills = games.reduce((sum, game) => sum + game.kills, 0)
     const deaths = games.reduce((sum, game) => sum + game.deaths, 0)
     const assists = games.reduce((sum, game) => sum + game.assists, 0)
+    const measured = games.filter(graded)
+    const recallScores = games.flatMap((game) =>
+      game.recallScore !== undefined && Number.isFinite(game.recallScore) ? [game.recallScore] : [])
     const direction = recommendationDirection(
       games,
       "active",
@@ -220,15 +258,11 @@ export function recommendChampions(
       wins: games.filter((game) => game.win).length,
       losses: games.filter((game) => !game.win).length,
       adjustedWinRate: entry.long.winRate,
-      averageGrade: games.some((game) => game.gradeScore !== undefined)
-        ? games.filter((game) => game.gradeScore !== undefined)
-          .reduce((sum, game) => sum + (game.gradeScore ?? 0), 0) /
-          games.filter((game) => game.gradeScore !== undefined).length
+      averageGrade: measured.length
+        ? measured.reduce((sum, game) => sum + game.gradeScore, 0) / measured.length
         : undefined,
-      averageRecallScore: games.some((game) => game.recallScore !== undefined)
-        ? games.filter((game) => game.recallScore !== undefined)
-          .reduce((sum, game) => sum + (game.recallScore ?? 0), 0) /
-          games.filter((game) => game.recallScore !== undefined).length
+      averageRecallScore: recallScores.length
+        ? recallScores.reduce((sum, score) => sum + score, 0) / recallScores.length
         : undefined,
       kda: deaths ? (kills + assists) / deaths : kills + assists,
       confidence: confidenceForGames(games.length),

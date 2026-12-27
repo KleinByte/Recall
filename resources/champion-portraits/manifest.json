@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "patch": "16.16.1",
+  "patch": "16.24.1",
   "locale": "en_US",
-  "source": "https://ddragon.leagueoflegends.com/cdn/16.16.1",
+  "source": "https://ddragon.leagueoflegends.com/cdn/16.24.1",
   "championCount": 173,
   "champions": [
     {

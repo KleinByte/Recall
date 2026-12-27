@@ -5,6 +5,7 @@ import BaseEChart from "../charts/BaseEChart.vue"
 import { CHART_COLOURS, CHART_STYLES } from "../../charts/recall-chart-theme"
 import { escapeTooltip } from "../../charts/formatters"
 import { championNameById } from "../../helpers/format"
+import { formatDisplayDateTime } from "../../helpers/display-time"
 import type { SkillHistoryPoint } from "../../types/stats"
 import type { Champion } from "../../types/lol"
 
@@ -32,7 +33,7 @@ const option = computed<EChartsCoreOption>(() => ({
       if (!game) return ""
       return [
         `<strong>${escapeTooltip(game.grade ?? "Ungraded")}</strong> · ${escapeTooltip(championNameById(props.champions, game.championId))}`,
-        new Date(game.playedAt).toLocaleString(),
+        formatDisplayDateTime(game.playedAt),
         `${game.win ? "Win" : "Loss"} · Recall Score ${game.recallScore?.toFixed(1)}`,
       ].join("<br/>")
     },

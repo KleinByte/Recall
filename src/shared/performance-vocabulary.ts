@@ -16,6 +16,12 @@ export const CAREER_RVI_ARM_KEYS = [
 export type MatchRviArmKey = typeof MATCH_RVI_ARM_KEYS[number]
 export type CareerRviArmKey = typeof CAREER_RVI_ARM_KEYS[number]
 
+/** Review compares a signed change against the player's typical variation.
+ * A positive effect is better, including for metrics such as fewer deaths. */
+export function reviewChange(effect: number): "improved" | "declined" | "close" {
+  return effect >= .5 ? "improved" : effect <= -.5 ? "declined" : "close"
+}
+
 export interface PerformanceArmCopy {
   label: string
   description: string

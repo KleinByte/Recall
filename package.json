@@ -1,6 +1,6 @@
 {
   "name": "recall",
-  "version": "3.7.2",
+  "version": "3.7.3",
   "main": "dist-electron/main/index.js",
   "description": "Game tracking, grades, challenges, and insights.",
   "author": "KleinByte",
@@ -55,6 +55,7 @@
     "minimap:checkpoint:expand": "node scripts/run-minimap-training.mjs minimap_training.expand_checkpoint",
     "minimap:train": "node scripts/run-minimap-training.mjs minimap_training.train",
     "minimap:evaluate": "node scripts/run-minimap-training.mjs minimap_training.evaluate",
+    "minimap:vision:evaluate": "node scripts/evaluate-minimap-vision.mjs",
     "minimap:publish": "node scripts/run-minimap-training.mjs minimap_training.publish",
     "minimap:pipeline": "node scripts/run-minimap-training.mjs minimap_training.pipeline",
     "rebuild:electron": "electron-builder install-app-deps",

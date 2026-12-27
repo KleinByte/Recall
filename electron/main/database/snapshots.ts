@@ -5,10 +5,10 @@ import {
   mkdirSync,
   readdirSync,
   renameSync,
-  rmSync,
   statSync,
 } from "node:fs"
 import path from "node:path"
+import { removeGeneration, replaceFailedGeneration } from "./sqlite-generation.js"
 
 interface SnapshotOptions {
   DatabaseClass?: typeof Database
@@ -27,8 +27,11 @@ function checkpoint(db: Database.Database) {
 function isHealthySnapshot(filePath: string, DatabaseClass: typeof Database) {
   let db: Database.Database | undefined
   try {
+    // SQLite accepts a zero-byte file as a healthy, empty database.
+    if (statSync(filePath).size === 0) return false
     db = new DatabaseClass(filePath, { readonly: true, fileMustExist: true })
-    return db.pragma("quick_check", { simple: true }) === "ok"
+    return db.pragma("quick_check", { simple: true }) === "ok" &&
+      Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").get())
   } catch {
     return false
   } finally {
@@ -50,7 +53,7 @@ export function createUpdateSnapshot(
 
   const destination = path.join(backupDir, `stats-${now()}.db`)
   const staging = `${destination}.tmp`
-  rmSync(staging, { force: true })
+  removeGeneration(staging)
 
   try {
     copyFileSync(databasePath, staging)
@@ -60,7 +63,7 @@ export function createUpdateSnapshot(
     renameSync(staging, destination)
     return destination
   } finally {
-    rmSync(staging, { force: true })
+    removeGeneration(staging)
   }
 }
 
@@ -81,22 +84,23 @@ export function restoreLatestUpdateSnapshot(
   const candidates = readdirSync(backupDir)
     .filter((name) => /^stats-\d+\.db$/.test(name))
     .map((name) => path.join(backupDir, name))
+    .filter((candidate) => statSync(candidate).isFile())
     .sort((left, right) => statSync(right).mtimeMs - statSync(left).mtimeMs)
 
   for (const candidate of candidates) {
-    if (!isHealthySnapshot(candidate, DatabaseClass)) continue
+    // A snapshot with pending writes isn't a self-contained backup.
+    if (existsSync(`${candidate}-wal`) && statSync(`${candidate}-wal`).size > 0) continue
 
     mkdirSync(path.dirname(databasePath), { recursive: true })
     const staging = `${databasePath}.restore-${process.pid}-${now()}`
-    rmSync(staging, { force: true })
+    removeGeneration(staging)
     try {
       copyFileSync(candidate, staging)
       if (!isHealthySnapshot(staging, DatabaseClass)) continue
-      rmSync(databasePath, { force: true })
-      renameSync(staging, databasePath)
+      replaceFailedGeneration(databasePath, staging, now())
       return candidate
     } finally {
-      rmSync(staging, { force: true })
+      removeGeneration(staging)
     }
   }
 

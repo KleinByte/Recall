@@ -1,12 +1,13 @@
 import type { AramStats, Challenge, Champion, Summoner } from "../types/lol"
-import type { RawChallenge } from "../types/lcu"
+import { LEAGUE_READS, leagueClientVersion, type LeagueReadPath } from "../shared/league-client"
+import type { AugmentMode } from "../shared/league-queues"
 import type { UpdateStatus } from "../types/update"
 import type {
   BackupCleanupPreview,
   RecoveryBackupSummary,
   StartupState,
 } from "../types/recovery"
-import type { MinimapVisionDebugStatus, StoredSettings, TempoOverlayStatus } from "../types/app"
+import type { MinimapTrackingHealth, MinimapVisionDebugStatus, StoredSettings, TempoOverlayStatus } from "../types/app"
 import type { SkillViewPreferences } from "../shared/skill-preferences"
 import type { MinimapPathingReview } from "../shared/minimap/review"
 import type { ChampionJungleClearStats } from "../shared/minimap/jungle-clear"
@@ -136,7 +137,7 @@ const send = (channel: string, ...args: unknown[]) =>
   ipc().send(channel, ...args.map(toPlainPayload))
 
 /** Reads a path from the League Client through the main process. */
-function lcuRequest<T>(path: string): Promise<T> {
+function lcuRequest<T>(path: LeagueReadPath): Promise<T> {
   return invoke<T>("lcu:request", path)
 }
 
@@ -205,6 +206,10 @@ export const api = {
     return invoke("minimap-vision-debug:status")
   },
 
+  getMinimapTrackingHealth(): Promise<MinimapTrackingHealth> {
+    return invoke("minimap-telemetry:health")
+  },
+
   toggleMinimapVisionDebugOverlay(): Promise<MinimapVisionDebugStatus> {
     return invoke("minimap-vision-debug:toggle")
   },
@@ -217,7 +222,7 @@ export const api = {
     return invoke("minimap-vision-debug:reset-position")
   },
 
-  getStatus(): Promise<{ connected: boolean; summoner: Summoner | null }> {
+  getStatus(): Promise<{ connected: boolean; summoner: Summoner | null; ownerPuuid?: string | null }> {
     return invoke("lcu:status")
   },
 
@@ -226,7 +231,19 @@ export const api = {
   },
 
   getSummoner(): Promise<Summoner> {
-    return lcuRequest<Summoner>("/lol-summoner/v1/current-summoner")
+    return lcuRequest<Summoner>(LEAGUE_READS.summoner)
+  },
+
+  async getClientGameVersion() {
+    return leagueClientVersion(await lcuRequest(LEAGUE_READS.version))
+  },
+
+  getClientItems(): Promise<unknown> {
+    return lcuRequest(LEAGUE_READS.items)
+  },
+
+  getClientAugments(): Promise<unknown> {
+    return lcuRequest(LEAGUE_READS.augments)
   },
 
   async getChampions(): Promise<Champion[]> {
@@ -234,8 +251,8 @@ export const api = {
     return champions.filter((champion) => champion.isVisibleInClient)
   },
 
-  getChallenges(): Promise<Record<string, RawChallenge>> {
-    return lcuRequest("/lol-challenges/v1/challenges/local-player")
+  refreshChallenges(): Promise<{ total: number; changed: number; unavailable?: boolean }> {
+    return invoke("challenges:refresh")
   },
 
   getUiSettings(): Promise<StoredSettings | undefined> {
@@ -418,7 +435,7 @@ export const api = {
   },
 
   getRviProfile(
-    filter: Partial<StatsFilter>,
+    filter: Partial<StatsFilter> & { gameId?: number },
     family: ModeFamily,
     scoringContext: PerformanceScoringContext = "profile",
   ): Promise<PerformanceProfile | undefined> {
@@ -497,6 +514,10 @@ export const api = {
     return invoke("profile:summary")
   },
 
+  getProfileTrend(sinceMs: number): Promise<{ recordedAt: number; totalScore: number }[]> {
+    return invoke("profile:trend", sinceMs)
+  },
+
   syncNow(): Promise<SyncResult> {
     return invoke("stats:sync")
   },
@@ -568,12 +589,14 @@ export const api = {
   getOwnerAugmentSummaries(
     augmentId?: number,
     championId?: number,
+    mode?: AugmentMode,
   ): Promise<OwnerAugmentSummary[]> {
-    return invoke("augments:owner-summary", augmentId, championId)
+    return invoke("augments:owner-summary", augmentId, championId, mode)
   },
 
   cacheAugmentCatalog(input: {
     dataVersion: string
+    source?: "league_client" | "communitydragon"
     entries: { augmentId: number; name: string; rarity?: string; iconPath?: string }[]
   }): Promise<number> {
     return invoke("augments:cache-catalog", input)
@@ -584,6 +607,7 @@ export const api = {
     total: number
     page: number
     pageSize: number
+    nextSessionPlayable?: boolean
   }> {
     return invoke("review:sessions", page, pageSize)
   },

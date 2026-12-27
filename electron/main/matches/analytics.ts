@@ -1,6 +1,7 @@
 export interface Interval { low: number; high: number; level: 0.95 }
 import {
   DEFAULT_ANALYTIC_SESSION_GAP_MS,
+  canonicalPlayEndMs,
   groupTimedGames,
 } from "../../../src/helpers/time-contract-core.js"
 
@@ -94,7 +95,8 @@ export function sessionize<T extends SessionInput>(games: T[], breakMinutes = 90
   let previousEnd: number | undefined
   groups.forEach((group, groupIndex) => {
     group.matches.forEach((entry, gameIndex) => {
-      const restMinutes = previousEnd === undefined || entry.playedAt === undefined
+      const end = canonicalPlayEndMs(entry)
+      const restMinutes = previousEnd === undefined || end === undefined
         ? undefined
         : Math.max(0, entry.playedAt - previousEnd) / 60_000
       results.push({
@@ -103,9 +105,7 @@ export function sessionize<T extends SessionInput>(games: T[], breakMinutes = 90
         sessionGame: gameIndex + 1,
         restMinutes,
       })
-      previousEnd = entry.durationSecs && entry.playedAt !== undefined
-        ? entry.playedAt + entry.durationSecs * 1000
-        : undefined
+      previousEnd = end
     })
   })
   return results

@@ -1,4 +1,4 @@
-import type { MatchRow, TrackedMode } from "../matches/types.js"
+import type { MatchRow, TrackedMode } from "../../electron/main/matches/types.js"
 
 export function buildMatchRow(overrides: Partial<MatchRow> = {}): MatchRow {
   return {

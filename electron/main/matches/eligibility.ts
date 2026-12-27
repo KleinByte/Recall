@@ -68,6 +68,15 @@ export function isCompleteGradeLobby(
     participants.filter((participant) => participant.owner).length === 1
 }
 
+export function terminatedMatch(match: {
+  endedInEarlySurrender?: number | null
+  endOfGameResult?: string | null
+}): boolean {
+  if (match.endedInEarlySurrender === 1) return true
+  const result = match.endOfGameResult?.trim().toLowerCase().replace(/[^a-z0-9]+/g, "")
+  return Boolean(result && !result.startsWith("gamecomplete"))
+}
+
 /** The sole pure decision point for stored-match eligibility. */
 export function evaluateMatchEligibility(input: MatchEligibilityInput): MatchEligibilityResult {
   const durationValid = input.normalizedDurationSeconds !== null &&
@@ -123,10 +132,14 @@ export function evaluateMatchEligibility(input: MatchEligibilityInput): MatchEli
  */
 export const BOT_QUEUE_IDS = [
   7, 25, 31, 32, 33, 52, 67, 83, 91, 92, 93,
-  800, 810, 820, 830, 840, 850, 870, 880, 890, 950, 960,
+  800, 810, 820, 830, 840, 850, 860, 870, 880, 890, 950, 960,
   2000, 2010, 2020,
+  4210, 4220, 4240, 4250, 4260,
   4320, 4321,
 ] as const
+
+/** JADE_RANKED_SOLO_5x5 in the local queue catalog. */
+export const RANKED_CLASSIC_QUEUE_ID = 4310
 
 /**
  * League Classic ships as the Jade queue group. Keep 710 as a legacy fallback
@@ -167,7 +180,7 @@ export function isLeagueClassicQueue(
   queue?: QueueInfo,
 ): boolean {
   const mapId = queue?.mapId || game.mapId
-  const gameMode = queue?.gameMode || game.gameMode
+  const gameMode = queue?.gameMode || game.gameMode || ""
   const queueText = [queue?.name, queue?.shortName, queue?.description]
     .filter(Boolean)
     .join(" ")

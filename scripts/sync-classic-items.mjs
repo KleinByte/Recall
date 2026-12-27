@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -7,6 +7,7 @@ const CLASSIC_MAP_ID = "453"
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const itemDirectory = resolve(root, "public/items")
 const manifestPath = resolve(root, "src/data/classic-items.json")
+const itemNamesPath = resolve(root, "src/data/items.json")
 
 async function json(url) {
   const response = await fetch(url)
@@ -45,19 +46,33 @@ async function download(item, version) {
 const version = await dataDragonVersion()
 const source = `${DDRAGON}/cdn/${version}/data/en_US/item.json`
 const payload = await json(source)
-const items = Object.entries(payload.data ?? {})
-  .filter(([, item]) => item.maps?.[CLASSIC_MAP_ID] === true)
+const catalog = Object.entries(payload.data ?? {})
   .map(([id, data]) => ({ id: Number(id), data }))
   .filter((item) => Number.isSafeInteger(item.id) && item.id > 0)
   .sort((left, right) => left.id - right.id)
+const items = catalog.filter(({ data }) => data.maps?.[CLASSIC_MAP_ID] === true)
 
 if (items.length === 0) {
   throw new Error(`Data Dragon ${version} did not contain League Classic items`)
 }
 
+// Keep retired items usable in old reviews. Riot can move items between map
+// lists even within one season, and some Classic upgrades omit the map flag.
+const names = JSON.parse(await readFile(itemNamesPath, "utf8"))
+const previous = JSON.parse(await readFile(manifestPath, "utf8"))
+const classicIds = new Set(items.map(({ id }) => id))
+for (const { id, name } of previous.items) {
+  if (!classicIds.has(id)) names[id] ??= { name }
+}
+const downloads = catalog.filter(({ data }) => data.name || data.maps?.[CLASSIC_MAP_ID])
 await mkdir(itemDirectory, { recursive: true })
-for (let index = 0; index < items.length; index += 12) {
-  await Promise.all(items.slice(index, index + 12).map((item) => download(item, version)))
+for (let index = 0; index < downloads.length; index += 12) {
+  await Promise.all(downloads.slice(index, index + 12).map((item) => download(item, version)))
+}
+for (const { id, data } of downloads) {
+  if (data.name && (!data.maps?.[CLASSIC_MAP_ID] || names[id])) {
+    names[id] = { name: data.name }
+  }
 }
 
 const manifest = {
@@ -66,9 +81,10 @@ const manifest = {
   mapId: Number(CLASSIC_MAP_ID),
   items: items.map((item) => ({
     id: item.id,
-    name: item.data.name ?? `Item ${item.id}`,
+    name: item.data.name || names[item.id]?.name || `Item ${item.id}`,
   })),
 }
 await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+await writeFile(itemNamesPath, `${JSON.stringify(names, [...Object.keys(names).sort(), "name"], 2)}\n`)
 
 console.log(`Saved ${items.length} League Classic item icons from Data Dragon ${version}.`)

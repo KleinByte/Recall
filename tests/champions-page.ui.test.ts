@@ -44,6 +44,7 @@ const champions: Champion[] = [
 
 describe("ChampionsPage collection filters", () => {
   beforeEach(() => {
+    vi.clearAllMocks()
     apiMocks.getChampionStats.mockResolvedValue([
       {
         championId: 103, games: 4, wins: 2, winRate: .5,
@@ -62,9 +63,66 @@ describe("ChampionsPage collection filters", () => {
     })
   })
 
+  it("browses the bundled roster before sign-in and loads stats when an account becomes available", async () => {
+    const wrapper = mount(ChampionsPage, { props: { champions, hasAccount: false } })
+    await flushPromises()
+    expect(wrapper.findAll("tbody .champion-row")).toHaveLength(3)
+    expect(wrapper.text()).toContain("Sign in to League")
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="Champion pool summary"]').exists()).toBe(false)
+    expect(apiMocks.getChampionStats).not.toHaveBeenCalled()
+    expect(apiMocks.getProfile).not.toHaveBeenCalled()
+    expect(apiMocks.getRankedChampions).not.toHaveBeenCalled()
+
+    await wrapper.setProps({ hasAccount: true })
+    await flushPromises()
+    expect(apiMocks.getChampionStats).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain("6 graded games")
+    wrapper.unmount()
+  })
+
+  it("keeps League Classic variants distinguishable without mixing their history", async () => {
+    const galio = champions[2]
+    const wrapper = mount(ChampionsPage, {
+      props: { champions: [galio, { ...galio, id: 60003, alias: "Jade_Galio" }], hasAccount: true },
+    })
+    await flushPromises()
+    expect(wrapper.find('[aria-label="Open Galio"]').exists()).toBe(true)
+    expect(wrapper.get('[aria-label="Open Galio (Classic)"]').text()).toContain("Galio (Classic)")
+    wrapper.unmount()
+  })
+
+  it("loads a late roster and leaves missing readings last on ascending sorts", async () => {
+    const wrapper = mount(ChampionsPage, {
+      props: { champions: null, hasAccount: true },
+    })
+    expect(apiMocks.getChampionStats).not.toHaveBeenCalled()
+    await wrapper.setProps({ champions })
+    await flushPromises()
+    expect(apiMocks.getChampionStats).toHaveBeenCalledOnce()
+    const grade = wrapper.findAll("thead button").find((button) => button.text().includes("Your grade"))!
+    await grade.trigger("click")
+    const rows = wrapper.findAll("tbody .champion-row")
+    expect(rows[0].text()).toContain("Leona")
+    expect(rows.at(-1)!.text()).toContain("Galio")
+    wrapper.unmount()
+  })
+
+  it("preserves played counts while mastery is unavailable and retries in place", async () => {
+    apiMocks.getProfile.mockRejectedValueOnce(new Error("Unavailable"))
+    const wrapper = mount(ChampionsPage, { props: { champions, hasAccount: true } })
+    await flushPromises()
+    expect(wrapper.text()).toContain("6 graded games")
+    await wrapper.get('[role="alert"] button').trigger("click")
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(apiMocks.getProfile).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
   it("combines status, archetype, Riot class, and search filters", async () => {
     const wrapper = mount(ChampionsPage, {
-      props: { champions, connected: true },
+      props: { champions, hasAccount: true },
     })
     await flushPromises()
 
@@ -101,7 +159,7 @@ describe("ChampionsPage collection filters", () => {
 
   it("is performance-focused with toolbar search, graded filtering, and damage sorting", async () => {
     const wrapper = mount(ChampionsPage, {
-      props: { champions, connected: true },
+      props: { champions, hasAccount: true },
     })
     await flushPromises()
 

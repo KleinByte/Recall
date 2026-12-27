@@ -6,6 +6,7 @@ import {
   DEFAULT_PLAYBACK_TRAIL_WINDOW_MS,
   minimapCampMarkersAt,
   minimapPlaybackTrails,
+  reliableMinimapSegments,
   unifiedPlaybackPositionAt,
   unifiedPlaybackTrailSegments,
   unifiedPlaybackTrails,
@@ -125,6 +126,77 @@ describe("unified timeline and minimap playback", () => {
       { participantKey: "ally:slot:1:ahri", participantId: 2, reason: "team_champion" },
       { participantKey: "enemy:riot:shadow#na1", participantId: 6, reason: "riot_id" },
     ])
+  })
+
+  it("keeps same-name Riot IDs on their own teams and respects their tags", () => {
+    const roster = [
+      scoreboard[0],
+      { ...scoreboard[1], summonerName: "Local#EUW" },
+      { ...scoreboard[2], summonerName: "Local#BR1" },
+    ]
+    const recorded: MinimapPathingReview = {
+      participants: [
+        { participantKey: "ally:riot:local#euw", team: "ally", isLocal: false, championName: "" },
+        { participantKey: "enemy:riot:local#br1", team: "enemy", isLocal: false, championName: "" },
+      ],
+      segments: [], campClears: [],
+    }
+    expect(bindMinimapParticipants(recorded, roster)).toEqual([
+      { participantKey: "ally:riot:local#euw", participantId: 2, reason: "riot_id" },
+      { participantKey: "enemy:riot:local#br1", participantId: 6, reason: "riot_id" },
+    ])
+  })
+
+  it("keeps coherent early sightings when Riot's opening frame lacks positions", () => {
+    const result = unifiedPlaybackPositionAt({
+      frames: [frame(0), frame(60_000, { x: 2_964, y: 2_976 }), frame(120_000, { x: 7_410, y: 7_440 })],
+      events: [],
+      minimapReview: {
+        ...review,
+        segments: [{
+          gameId: 42,
+          participantKey: "ally:riot:local#na1",
+          startTimeMs: 15_000,
+          endTimeMs: 16_000,
+          kind: "observed",
+          points: [{ x: .11, y: .9 }, { x: .12, y: .89 }],
+          confidence: .92,
+          modelVersion: 4,
+        }],
+      },
+      bindings,
+      participantId: 1,
+      timestamp: 15_500,
+      mapId: 11,
+    })
+    expect(result).toMatchObject({ source: "cv_observed", point: { left: 11.5, top: 89.5 } })
+  })
+
+  it("uses stored sample times for inferred routes and excludes unsupported evidence", () => {
+    const recorded: MinimapPathingReview = {
+      ...review,
+      segments: [{
+        gameId: 42,
+        participantKey: "ally:riot:local#na1",
+        startTimeMs: 1_000,
+        endTimeMs: 11_000,
+        kind: "inferred",
+        points: [{ x: .2, y: .8 }, { x: .3, y: .8 }, { x: .3, y: .7 }],
+        pointTimesMs: [1_000, 9_000, 11_000],
+        confidence: .60,
+        modelVersion: 4,
+      }],
+    }
+    expect(reliableMinimapSegments(recorded)).toHaveLength(1)
+    const result = unifiedPlaybackPositionAt({
+      frames: [], events: [], minimapReview: recorded, bindings,
+      participantId: 1, timestamp: 9_000, mapId: 11,
+    })
+    expect(result).toMatchObject({ source: "estimated", point: { left: 30, top: 80 } })
+    expect(reliableMinimapSegments({
+      ...recorded,
+      segments: [{ ...recorded.segments[0], confidence: .95, modelVersion: 2 }],
+    })).toEqual([])
   })
 
   it("recovers participant metadata from canonical path keys for older captures", () => {

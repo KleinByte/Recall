@@ -1,6 +1,7 @@
 import type { QueueInfo } from "./queues.js"
 import type { LcuGame, ModeInfo, TrackedMode } from "./types.js"
-import { isLeagueClassicQueue } from "./eligibility.js"
+import { isLeagueClassicQueue, RANKED_CLASSIC_QUEUE_ID } from "./eligibility.js"
+import { isArenaMatch, isMayhemMatch, isUrfMatch } from "../../../src/shared/league-queues.js"
 
 const RIFT_MAP_ID = 11
 const HOWLING_ABYSS_MAP_ID = 12
@@ -39,14 +40,22 @@ export function classifyMatch(
   queue?: QueueInfo,
 ): ModeInfo | undefined {
   const mapId = queue?.mapId || game.mapId
-  const gameMode = queue?.gameMode || game.gameMode
-  const queueName = queue?.name
+  const gameMode = (queue?.gameMode || game.gameMode || "").toUpperCase()
+  const queueName = queue?.name || queue?.shortName || undefined
+  const metadata = { mapId, queueId: game.queueId, gameMode, queueName }
+
+  if (isMayhemMatch(metadata)) {
+    return { mode: "mayhem", family: "aram", isRanked: queue?.isRanked ?? false, queueName }
+  }
+  if (isArenaMatch(metadata)) {
+    return { mode: "other", family: "other", isRanked: queue?.isRanked ?? false, queueName }
+  }
 
   if (isLeagueClassicQueue(game, queue)) {
     return {
       mode: "league_classic",
       family: "classic",
-      isRanked: false,
+      isRanked: queue?.isRanked ?? game.queueId === RANKED_CLASSIC_QUEUE_ID,
       queueName: "League Classic",
     }
   }
@@ -55,7 +64,7 @@ export function classifyMatch(
   // rules are not comparable with standard Rift. Keep it as a distinct,
   // currently unsupported calibration family instead of silently assigning
   // normal-Rift grades (queue 900 is the historical ARURF queue).
-  if (game.queueId === 900 || /URF/i.test(gameMode) || /URF/i.test(queueName ?? "")) {
+  if (isUrfMatch(metadata)) {
     return {
       mode: "urf",
       family: "other",
@@ -77,13 +86,8 @@ export function classifyMatch(
     }
   }
 
-  if (mapId === HOWLING_ABYSS_MAP_ID) {
-    if (gameMode.startsWith("ARAM")) {
-      return { mode: "aram", family: "aram", isRanked: false, queueName }
-    }
-    if (gameMode.startsWith("KIWI")) {
-      return { mode: "mayhem", family: "aram", isRanked: false, queueName }
-    }
+  if ((mapId === HOWLING_ABYSS_MAP_ID || !mapId) && (gameMode.startsWith("ARAM") || game.queueId === 450)) {
+    return { mode: "aram", family: "aram", isRanked: queue?.isRanked ?? false, queueName }
   }
 
   return {

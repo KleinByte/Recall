@@ -5,14 +5,20 @@ import type {
   PerformanceLabelConfidence,
   PerformanceLabelPolarity,
 } from "./types.js"
+import type { CompactTimeline } from "../riot/timeline-mapper.js"
+import { evaluateTimelineLabels } from "./timeline-labels.js"
+import { scoreboardPosition } from "./position.js"
+import { hasCompleteScoreboard, teamParticipation } from "./scoreboard-evidence.js"
+import { optionalMetric } from "./rvi-summary.js"
 
-export const LABEL_EVALUATOR_VERSION = 2
+export const LABEL_EVALUATOR_VERSION = 3
 export const MAX_LABELS_PER_GAME = 6
 
 interface LabelContext {
   match: MatchRow
   player: ParticipantRow
   participants: ParticipantRow[]
+  timeline?: CompactTimeline
 }
 
 interface CandidateInput {
@@ -57,18 +63,8 @@ const pct = (value: number) => `${Math.round(value * 100)}%`
 const compact = (value: number) => Math.round(value).toLocaleString("en-US")
 const ratio = (numerator: number, denominator: number) =>
   denominator > 0 ? numerator / denominator : 0
-const role = (row: ParticipantRow) => (row.role ?? row.lane ?? "").toUpperCase()
-const isSupport = (row: ParticipantRow) => role(row) === "UTILITY"
-const isJungle = (row: ParticipantRow) => role(row) === "JUNGLE"
-
-function rank(
-  player: ParticipantRow,
-  rows: ParticipantRow[],
-  value: (row: ParticipantRow) => number,
-) {
-  const mine = value(player)
-  return 1 + rows.filter((row) => value(row) > mine).length
-}
+const isSupport = (row: ParticipantRow) => scoreboardPosition(row) === "UTILITY"
+const isJungle = (row: ParticipantRow) => scoreboardPosition(row) === "JUNGLE"
 
 function challenge(row: ParticipantRow, key: string) {
   const value = row.extendedMetrics?.[`challenge.${key}`]
@@ -76,9 +72,8 @@ function challenge(row: ParticipantRow, key: string) {
 }
 
 /**
- * Awards only labels supportable by the Match-V5 match summary. Behavioral
- * labels that need casts, cooldowns, continuous positions, health, waves, or
- * vision state intentionally do not appear here.
+ * Collect summary labels and any selected timeline evidence before applying
+ * group suppression and the display limit once across both sources.
  */
 export function evaluateMatchLabels(context: LabelContext): PerformanceLabel[] {
   const { match, player, participants } = context
@@ -93,27 +88,31 @@ export function evaluateMatchLabels(context: LabelContext): PerformanceLabel[] {
     confidence: input.confidence ?? "exact",
   })
   const minutes = Math.max(1, match.durationSecs / 60)
-  const myTeam = participants.filter((row) => row.teamId === player.teamId)
-  const teamKills = myTeam.reduce((sum, row) => sum + row.kills, 0)
+  const complete = hasCompleteScoreboard(match, player, participants)
+  const myTeam = complete ? participants.filter((row) => row.teamId === player.teamId) : []
+  const participation = teamParticipation(player, myTeam)
+  const teamKills = participation?.kills ?? 0
   const teamDamage = myTeam.reduce((sum, row) => sum + row.damageToChampions, 0)
   const teamGold = myTeam.reduce((sum, row) => sum + row.goldEarned, 0)
-  const killParticipation = Math.min(1, ratio(player.kills + player.assists, teamKills))
+  const killParticipation = participation?.ratio
   const damageShare = ratio(player.damageToChampions, teamDamage)
   const goldShare = ratio(player.goldEarned, teamGold)
   const cs = player.totalMinionsKilled + player.neutralMinions
   const csPerMinute = cs / minutes
-  const damageRank = rank(player, participants, (row) => row.damageToChampions)
-  const damageTakenRank = rank(player, participants, (row) => row.damageTaken)
-  const objectiveRank = rank(player, participants, (row) => row.damageObjectives)
-  const turretDamageRank = rank(player, participants, (row) => row.damageTurrets)
-  const visionRank = rank(player, participants, (row) => row.visionScore)
-  const ccRank = rank(player, participants, (row) => row.timeCcingOthers)
-  const healingRank = rank(player, participants, (row) => row.totalHeal)
-  const efficiencyRank = rank(
-    player,
-    participants,
-    (row) => ratio(row.damageToChampions, row.goldEarned),
-  )
+  function rank(value: (row: ParticipantRow) => number) {
+    if (!complete) return undefined
+    const mine = value(player)
+    return 1 + participants.filter((row) => value(row) > mine).length
+  }
+  const damageRank = rank((row) => row.damageToChampions)
+  const damageTakenRank = rank((row) => row.damageTaken)
+  const objectiveRank = rank((row) => row.damageObjectives)
+  const turretDamageRank = rank((row) => row.damageTurrets)
+  const visionRank = rank((row) => row.visionScore)
+  const ccRank = rank((row) => row.timeCcingOthers)
+  const healingRank = rank((row) => row.totalHeal)
+  const efficiencyRank = participants.every((row) => row.goldEarned > 0)
+    ? rank((row) => row.damageToChampions / row.goldEarned) : undefined
 
   if (player.pentaKills > 0) add({
     id: "pentakill", name: "Pentakill", category: "Kills", polarity: "positive",
@@ -174,12 +173,12 @@ export function evaluateMatchLabels(context: LabelContext): PerformanceLabel[] {
     evidence: { damage: player.damageToChampions, teamDamageShare: damageShare },
     priority: 73, confidence: "strong", group: "damage",
   })
-  if (damageRank <= 2 && player.deaths <= 2 && player.damageToChampions >= 8_000) add({
+  if (damageRank !== undefined && damageRank <= 2 && player.deaths <= 2 && player.damageToChampions >= 8_000) add({
     id: "untouchable_artillery", name: "Untouchable Artillery", category: "Damage", polarity: "positive",
     tooltip: `You ranked #${damageRank} in damage while dying ${player.deaths} times.`,
     evidence: { damageRank, deaths: player.deaths }, priority: 81, group: "damage_survival",
   })
-  if (damageRank <= 2 && player.deaths >= 7) add({
+  if (damageRank !== undefined && damageRank <= 2 && player.deaths >= 7) add({
     id: "glass_cannon", name: "Glass Cannon", category: "Damage", polarity: "mixed",
     tooltip: `You ranked #${damageRank} in damage, but died ${player.deaths} times.`,
     evidence: { damageRank, deaths: player.deaths }, priority: 77, group: "damage_survival",
@@ -201,7 +200,7 @@ export function evaluateMatchLabels(context: LabelContext): PerformanceLabel[] {
     evidence: { damage: player.damageToChampions, teamDamageShare: damageShare, lobbyRank: damageRank },
     priority: 65, confidence: "strong", group: "damage",
   })
-  if (player.trueDamageToChampions >= 5_000 && rank(player, participants, (row) => row.trueDamageToChampions) === 1) add({
+  if (player.trueDamageToChampions >= 5_000 && rank((row) => row.trueDamageToChampions) === 1) add({
     id: "true_damage", name: "True Damage Menace", category: "Damage", polarity: "positive",
     tooltip: `You led the lobby with ${compact(player.trueDamageToChampions)} true damage to champions.`,
     evidence: { trueDamage: player.trueDamageToChampions, lobbyRank: 1 }, priority: 69,
@@ -212,7 +211,7 @@ export function evaluateMatchLabels(context: LabelContext): PerformanceLabel[] {
     tooltip: `You collected ${cs} CS (${csPerMinute.toFixed(1)} per minute).`,
     evidence: { cs, csPerMinute }, priority: 69,
   })
-  if (goldShare <= 0.17 && killParticipation >= 0.70 && teamKills >= 10) add({
+  if (teamGold > 0 && goldShare <= 0.17 && killParticipation !== undefined && killParticipation >= 0.70 && teamKills >= 10) add({
     id: "low_economy_hero", name: "Low-Economy Hero", category: "Economy", polarity: "positive",
     tooltip: `You joined ${pct(killParticipation)} of team kills on ${pct(goldShare)} of team gold.`,
     evidence: { killParticipation, teamGoldShare: goldShare }, priority: 74, confidence: "strong",
@@ -224,7 +223,7 @@ export function evaluateMatchLabels(context: LabelContext): PerformanceLabel[] {
     priority: 72, confidence: "strong", group: "efficiency",
   })
 
-  if (visionRank <= 2 && player.visionScore / minutes >= (isSupport(player) ? 1.5 : 0.8) && (match.modeFamily === "sr" || match.modeFamily === "classic")) add({
+  if (visionRank !== undefined && visionRank <= 2 && player.visionScore / minutes >= (isSupport(player) ? 1.5 : 0.8) && (match.modeFamily === "sr" || match.modeFamily === "classic")) add({
     id: "visionary", name: "Visionary", category: "Vision", polarity: "positive",
     tooltip: `You ranked #${visionRank} with ${player.visionScore} vision score (${(player.visionScore / minutes).toFixed(1)} per minute).`,
     evidence: { visionScore: player.visionScore, visionPerMinute: player.visionScore / minutes, lobbyRank: visionRank },
@@ -280,12 +279,12 @@ export function evaluateMatchLabels(context: LabelContext): PerformanceLabel[] {
     tooltip: "You secured the game's first turret kill.", evidence: { firstTower: true }, priority: 70,
   })
 
-  if (killParticipation >= 0.75 && teamKills >= 10) add({
+  if (killParticipation !== undefined && killParticipation >= 0.75 && teamKills >= 10) add({
     id: "team_player", name: "Always There", category: "Teamplay", polarity: "positive",
     tooltip: `You participated in ${pct(killParticipation)} of your team's ${teamKills} kills.`,
     evidence: { killParticipation, teamKills }, priority: 71, confidence: "strong", group: "participation",
   })
-  if (killParticipation <= 0.30 && teamKills >= 10) add({
+  if (killParticipation !== undefined && killParticipation <= 0.30 && teamKills >= 10) add({
     id: "low_participation", name: "Out of the Action", category: "Teamplay", polarity: "negative",
     tooltip: `You participated in ${pct(killParticipation)} of your team's ${teamKills} kills.`,
     evidence: { killParticipation, teamKills }, priority: 66, confidence: "strong", group: "participation",
@@ -300,13 +299,15 @@ export function evaluateMatchLabels(context: LabelContext): PerformanceLabel[] {
     tooltip: `You led the lobby with ${compact(player.totalHeal)} total healing.`,
     evidence: { totalHealing: player.totalHeal, lobbyRank: 1 }, priority: 67,
   })
-  const allyHealing = Number(player.extendedMetrics?.totalHealsOnTeammates ?? 0)
+  const allyHealing = optionalMetric(player.totalHealsOnTeammates,
+    player.extendedMetrics ?? {}, "totalHealsOnTeammates") ?? 0
   if (allyHealing >= 5_000) add({
     id: "ally_healer", name: "Team Medic", category: "Utility", polarity: "positive",
     tooltip: `You restored ${compact(allyHealing)} health to teammates.`,
     evidence: { teammateHealing: allyHealing }, priority: 72,
   })
-  const allyShielding = Number(player.extendedMetrics?.totalDamageShieldedOnTeammates ?? 0)
+  const allyShielding = optionalMetric(player.totalDamageShieldedOnTeammates,
+    player.extendedMetrics ?? {}, "totalDamageShieldedOnTeammates") ?? 0
   if (allyShielding >= 5_000) add({
     id: "shield_wall", name: "Shield Wall", category: "Utility", polarity: "positive",
     tooltip: `You shielded teammates from ${compact(allyShielding)} damage.`,
@@ -318,7 +319,8 @@ export function evaluateMatchLabels(context: LabelContext): PerformanceLabel[] {
     tooltip: `You earned ${Math.round(soloKills)} solo kills.`, evidence: { soloKills: Math.round(soloKills) }, priority: 75,
   })
 
-  // One label per overlapping story keeps the result readable. Exact, rare
-  // feats naturally outrank broader summaries inside the same group.
+  if (complete && context.timeline) {
+    candidates.push(...evaluateTimelineLabels({ match, player, participants, timeline: context.timeline }))
+  }
   return prioritizePerformanceLabels(candidates)
 }

@@ -196,6 +196,15 @@ describe("listMatches", () => {
     ).toBe(1)
   })
 
+  it("includes old ranked Classic records without treating other Classic queues as ranked", () => {
+    repo.insertMany([4310, 4320, 710].map((queueId) => buildMatchRow({
+      gameId: queueId, queueId, isRanked: 0, mode: "league_classic", modeFamily: "classic",
+    })))
+    const page = repo.listMatches({ puuid: PUUID, rankedOnly: true }, 1, 25)
+    expect(page.total).toBe(1)
+    expect(page.rows[0]).toMatchObject({ queueId: 4310, isRanked: 1 })
+  })
+
   it("filters by result", () => {
     repo.insertMany(buildMatchSequence([true, false, true]))
 

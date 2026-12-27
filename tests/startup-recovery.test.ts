@@ -38,7 +38,7 @@ function backup(
   const filePath = path.join(directory, fileName)
   const database = new Database(filePath)
   database.pragma(`user_version = ${schemaVersion}`)
-  database.exec("CREATE TABLE matches (id INTEGER PRIMARY KEY)")
+  database.exec("CREATE TABLE matches (game_id INTEGER PRIMARY KEY, puuid TEXT, played_at INTEGER, champion_id INTEGER)")
   const insert = database.prepare("INSERT INTO matches DEFAULT VALUES")
   for (let index = 0; index < matches; index += 1) insert.run()
   database.close()
@@ -48,6 +48,11 @@ function backup(
     manifestVersion: 2,
     fileName,
     createdAt: timestamp,
+    schemaVersion,
+    matchCount: matches,
+    reason: "daily",
+    integrity: "ok",
+    protection: { kind: "none" },
     sizeBytes: statSync(filePath).size,
     sha256,
   }))
@@ -94,6 +99,11 @@ describe("database-less startup recovery", () => {
     ))).toBe("permission_or_lock")
     expect(recoveryStartupState(new Error("boom"), "C:\\Recall\\stats.db", 37))
       .toMatchObject({ kind: "recovery_required", reason: "unknown" })
+    expect(classifyDatabaseFailure(Object.assign(new Error("out of space"), { code: "ENOSPC" })))
+      .toBe("disk_or_io_error")
+    expect(classifyDatabaseFailure(new DatabaseStartupError(
+      "migration", true, Object.assign(new Error("locked"), { code: "SQLITE_BUSY" }),
+    ))).toBe("permission_or_lock")
   })
 
   it("confines managed backup selections to the backup directory", () => {
@@ -101,6 +111,8 @@ describe("database-less startup recovery", () => {
     expect(resolveRecoveryBackup(directory, "stats-daily-1.db"))
       .toBe(path.join(directory, "stats-daily-1.db"))
     expect(() => resolveRecoveryBackup(directory, "..\\stats.db"))
+      .toThrow("Invalid backup selection")
+    expect(() => resolveRecoveryBackup(directory, "restore-intent.json"))
       .toThrow("Invalid backup selection")
   })
 })

@@ -1,11 +1,64 @@
 import { describe, expect, it } from "vitest"
 import { readLiveGameSnapshot } from "../electron/main/game-client.js"
+import { LiveTempoTracker } from "../electron/main/live-analysis.js"
 
 const client = (responses: Record<string, unknown>) => ({
   request: <T>(path: string) => Promise.resolve(responses[path] as T),
 })
 
 describe("readLiveGameSnapshot", () => {
+  it("distinguishes missing gold and scores from observed zeroes through live analysis", async () => {
+    const load = (complete: boolean) => readLiveGameSnapshot(client({
+      "/liveclientdata/allgamedata": {
+        gameData: { gameTime: 650, mapNumber: 11 },
+        activePlayer: { riotId: "P0#NA1", currentGold: complete ? 0 : undefined },
+        allPlayers: Array.from({ length: 10 }, (_, index) => ({
+          riotId: `P${index}#NA1`, team: index < 5 ? "ORDER" : "CHAOS",
+          scores: index === 0 && !complete ? { deaths: 1 } :
+            { kills: 0, deaths: 0, assists: 0, creepScore: 0 },
+        })),
+      },
+    }))
+    const tracker = new LiveTempoTracker()
+    const sparse = await load(false)
+    expect(sparse.activePlayer?.currentGold).toBeUndefined()
+    expect(sparse.allies[0].missingScores).toEqual(["kills", "assists", "creepScore"])
+    expect(tracker.update(sparse)).toBeUndefined()
+
+    const complete = await load(true)
+    expect(complete.activePlayer?.currentGold).toBe(0)
+    expect(complete.allies[0].missingScores).toBeUndefined()
+    expect(tracker.update(complete)?.resources.quality).toBe("strong")
+  })
+
+  it("prioritizes tagged Riot IDs over a shared bare game name", async () => {
+    const active = { riotId: "Shared#NA1", riotIdGameName: "Shared", riotIdTagLine: "NA1" }
+    const snapshot = await readLiveGameSnapshot(client({
+      "/liveclientdata/allgamedata": {
+        gameData: { gameTime: 15 }, activePlayer: active,
+        allPlayers: [
+          { riotIdGameName: "Shared", riotIdTagLine: "EUW", team: "ORDER" },
+          { ...active, championName: "Locke", team: "CHAOS" },
+        ],
+        events: { Events: {} },
+      },
+    }))
+    expect(snapshot.localTeam).toBe("CHAOS")
+    expect(snapshot.activePlayer?.championName).toBe("Locke")
+    expect(snapshot.events).toEqual([])
+  })
+
+  it("never falls back to another player's conflicting tag", async () => {
+    const snapshot = await readLiveGameSnapshot(client({
+      "/liveclientdata/allgamedata": {
+        gameData: { gameTime: 15 }, activePlayer: { riotId: "Shared#NA1" },
+        allPlayers: [{ riotId: "Shared#EUW", team: "ORDER" }],
+      },
+    }))
+    expect(snapshot.localTeam).toBeUndefined()
+    expect(snapshot.allies[0].isLocal).toBe(false)
+  })
+
   it("prefers one aggregate Port 2999 snapshot and matches legacy-to-Riot identity fields", async () => {
     const calls: string[] = []
     const snapshot = await readLiveGameSnapshot({

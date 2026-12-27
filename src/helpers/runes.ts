@@ -9,6 +9,7 @@ export interface RuneMeta {
   shortDesc?: string
   longDesc?: string
   iconPath?: string
+  hasIcon?: boolean
   endOfGameStatDescs?: string[]
   type?: string
   statName?: string
@@ -31,7 +32,8 @@ export const runeStyles = shallowRef<Record<number, RuneStyle>>(Object.fromEntri
 let loading: Promise<void> | undefined
 
 export const runeIconUrl = (runeId: number) =>
-  runeMetadata.value[runeId] ? publicAssetUrl(`game-data/runes/${runeId}.png`) : undefined
+  runeMetadata.value[runeId] && runeMetadata.value[runeId].hasIcon !== false
+    ? publicAssetUrl(`game-data/runes/${runeId}.png`) : undefined
 
 export const runeStyleIconUrl = (styleId: number) =>
   runeStyles.value[styleId] ? publicAssetUrl(`game-data/rune-styles/${styleId}.png`) : undefined

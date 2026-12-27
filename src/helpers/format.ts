@@ -1,22 +1,28 @@
 import type { Champion } from "../types/lol"
 import type { PersonalRecord } from "../types/stats"
 import championCatalog from "../data/champions.json"
+import { isClassicChampionId } from "../shared/challenge-eligibility"
 import { publicAssetUrl } from "./assets"
+import { formatDisplayTime } from "./display-time"
 import { RECALL_GRADES, recallGradeFromScore } from "../shared/recall-grade"
 
 const offlineChampionNames = championCatalog as Record<string, string>
 
 /** League Classic stores the original roster as 60000 + the canonical champion id. */
 export function canonicalChampionId(championId: number) {
-  return championId > 60_000 && championId < 61_000
+  return isClassicChampionId(championId)
     ? championId - 60_000
     : championId
 }
 
-export const championIconUrl = (championId: number) =>
-  championId > 0
-    ? `https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/champion-icons/${canonicalChampionId(championId)}.png`
-    : publicAssetUrl("recall-icon.png")
+export const championIconUrl = (championId: number) => {
+  const id = canonicalChampionId(championId)
+  if (!Number.isSafeInteger(id) || id <= 0) return publicAssetUrl("recall-icon.png")
+  if (import.meta.env.PROD && offlineChampionNames[id]) {
+    return publicAssetUrl(`game-data/champion-icons/${id}.png`)
+  }
+  return `https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/champion-icons/${id}.png`
+}
 
 export function championNameById(
   champions: Champion[] | null,
@@ -24,10 +30,16 @@ export function championNameById(
 ): string {
   const canonicalId = canonicalChampionId(championId)
   return (
-    champions?.find((champion) => champion.id === championId || champion.id === canonicalId)?.name ??
+    champions?.find((champion) => champion.id === championId)?.name ??
+    (canonicalId !== championId ? champions?.find((champion) => champion.id === canonicalId)?.name : undefined) ??
     offlineChampionNames[String(canonicalId)] ??
     `Champion ${championId}`
   )
+}
+
+/** Distinguish variants in collections where both may appear together. */
+export function championVariantName(name: string, championId: number) {
+  return isClassicChampionId(championId) ? `${name} (Classic)` : name
 }
 
 export const formatPercent = (value: number) => `${Math.round(value * 100)}%`
@@ -68,7 +80,7 @@ export function formatRelativeDate(timestampMs: number): string {
   const days = Math.round(hours / 24)
   if (days < 30) return `${days}d ago`
 
-  return new Date(timestampMs).toLocaleDateString()
+  return formatDisplayTime(timestampMs)
 }
 
 export const formatStreak = (streak: number) => {

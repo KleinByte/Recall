@@ -11,8 +11,12 @@ import GradeBadge from "./GradeBadge.vue"
 import RunePage from "./RunePage.vue"
 import { championIconUrl, championNameById, formatCompact } from "../helpers/format"
 import { itemIconUrl, summonerSpellIconUrl } from "../helpers/ddragon"
+import { itemAsset } from "../helpers/items"
 import { lobbyStandings, teamTotals } from "../helpers/match-detail"
-import { POSITIONS, positionForPlayer, positionIconUrl, positionLabel } from "../helpers/roles"
+import {
+  arenaPlacement, hasCompleteSides, isArenaMatch, participationRatio, rosterGroups,
+} from "../helpers/match-roster"
+import { positionForPlayer, positionIconUrl, positionLabel } from "../helpers/roles"
 import { aramPoroIconUrl, type GameAssetCatalog } from "../helpers/game-assets"
 import type { Champion } from "../types/lol"
 import type { MatchRow, ParticipantRow, TeamRow } from "../types/stats"
@@ -25,33 +29,25 @@ const props = defineProps<{
   assets: GameAssetCatalog
 }>()
 
-const standings = computed(() => lobbyStandings(props.participants))
+const arena = computed(() => isArenaMatch(props.match))
+const complete = computed(() => hasCompleteSides(props.match, props.participants))
+const standings = computed(() => complete.value ? lobbyStandings(props.participants) : undefined)
 const highestDamage = computed(() => Math.max(1, ...props.participants.map((row) => row.damageToChampions)))
 
-const players = (teamId: number) => props.participants
-  .filter((row) => row.teamId === teamId)
-  .sort((left, right) => {
-    const leftPosition = positionForPlayer(left)
-    const rightPosition = positionForPlayer(right)
-    const leftIndex = leftPosition ? POSITIONS.indexOf(leftPosition) : 99
-    const rightIndex = rightPosition ? POSITIONS.indexOf(rightPosition) : 99
-    return leftIndex - rightIndex || left.participantId - right.participantId
-  })
-
-const team = (teamId: number) => props.teams.find((entry) => entry.teamId === teamId)
-const totals = (teamId: number) => teamTotals(players(teamId))
-const enemyKills = (teamId: number) => totals(teamId === 100 ? 200 : 100).kills
-
-const bans = (teamId: number) => {
+const bans = (team?: TeamRow) => {
   try {
-    return (JSON.parse(team(teamId)?.bans ?? "[]") as number[]).filter((id) => id > 0)
+    return (JSON.parse(team?.bans ?? "[]") as number[]).filter((id) => id > 0)
   } catch {
     return []
   }
 }
 
-const role = (row: ParticipantRow) =>
-  positionForPlayer(row)
+const groups = computed(() => rosterGroups(props.match, props.participants).map((group) => {
+  const team = props.teams.find((entry) => entry.teamId === group.side)
+  return { ...group, team, bans: bans(team), totals: complete.value ? teamTotals(group.rows) : undefined }
+}))
+
+const role = (row: ParticipantRow) => arena.value ? undefined : positionForPlayer(row)
 
 const displayName = (row: ParticipantRow) =>
   row.summonerName || championNameById(props.champions, row.championId)
@@ -71,10 +67,10 @@ const ordinal = (value: number) => {
   return `${value}${suffix}`
 }
 
-const place = (row: ParticipantRow) => standings.value.get(row.participantId)?.place
+const place = (row: ParticipantRow) => standings.value?.get(row.participantId)?.place
 const teamKillParticipation = (row: ParticipantRow) => {
-  const kills = totals(row.teamId).kills
-  return kills > 0 ? Math.min(1, (row.kills + row.assists) / kills) : 0
+  const ratio = participationRatio(props.match, props.participants, row)
+  return ratio === undefined ? "— KP" : `${Math.round(ratio * 100)}% KP`
 }
 const kda = (row: ParticipantRow) =>
   row.deaths === 0 ? row.kills + row.assists : (row.kills + row.assists) / row.deaths
@@ -83,28 +79,31 @@ const aramLabel = computed(() => props.match.mode === "mayhem" ? "Mayhem" : "ARA
 </script>
 
 <template>
-  <div class="scoreboard-shell" aria-label="Complete match scoreboard">
-    <section v-for="teamId in [100, 200]" :key="teamId" class="team-board" :class="teamId === 100 ? 'blue' : 'red'">
+  <div class="scoreboard-shell" :aria-label="complete ? 'Complete match scoreboard' : 'Recorded match scoreboard'">
+    <p v-if="!groups.length" class="muted">No scoreboard was recorded for this game.</p>
+    <section v-for="group in groups" :key="group.label" class="team-board"
+      :class="{ blue: group.side === 100, red: group.side === 200 }">
       <header class="team-head">
         <div class="team-result">
-          <strong>{{ teamId === 100 ? "Blue team" : "Red team" }}</strong>
-          <span>{{ totals(teamId).kills }} / {{ enemyKills(teamId) }} / {{ totals(teamId).assists }}</span>
+          <strong>{{ group.label }}</strong>
+          <span v-if="group.totals">{{ group.totals.kills }} / {{ group.totals.deaths }} / {{ group.totals.assists }}</span>
+          <span v-else>{{ group.rows.length }} {{ group.rows.length === 1 ? "player" : "players" }} recorded</span>
         </div>
 
-        <div class="team-objectives" aria-label="Team objectives">
-          <span title="Towers"><FontAwesomeIcon :icon="faChessRook" />{{ team(teamId)?.towerKills ?? 0 }}</span>
-          <span title="Dragons"><FontAwesomeIcon :icon="faDragon" />{{ team(teamId)?.dragonKills ?? 0 }}</span>
-          <span title="Barons"><FontAwesomeIcon :icon="faCrown" />{{ team(teamId)?.baronKills ?? 0 }}</span>
-          <span title="Rift Heralds"><FontAwesomeIcon :icon="faFlag" />{{ team(teamId)?.heraldKills ?? 0 }}</span>
+        <div v-if="group.team" class="team-objectives" aria-label="Team objectives">
+          <span title="Towers"><FontAwesomeIcon :icon="faChessRook" />{{ group.team.towerKills ?? '—' }}</span>
+          <span title="Dragons"><FontAwesomeIcon :icon="faDragon" />{{ group.team.dragonKills ?? '—' }}</span>
+          <span title="Barons"><FontAwesomeIcon :icon="faCrown" />{{ group.team.baronKills ?? '—' }}</span>
+          <span title="Rift Heralds"><FontAwesomeIcon :icon="faFlag" />{{ group.team.heraldKills ?? '—' }}</span>
         </div>
 
-        <span class="team-total"><strong>{{ formatCompact(totals(teamId).gold) }}</strong> gold</span>
-        <span class="team-total"><strong>{{ formatCompact(totals(teamId).damage) }}</strong> damage</span>
+        <span v-if="group.totals" class="team-total"><strong>{{ formatCompact(group.totals.gold) }}</strong> gold</span>
+        <span v-if="group.totals" class="team-total"><strong>{{ formatCompact(group.totals.damage) }}</strong> damage</span>
 
-        <div v-if="bans(teamId).length" class="team-bans">
+        <div v-if="group.bans.length" class="team-bans">
           <span>Bans</span>
           <img
-            v-for="championId in bans(teamId)"
+            v-for="championId in group.bans"
             :key="championId"
             :src="championIconUrl(championId)"
             :title="championNameById(champions, championId)"
@@ -114,11 +113,11 @@ const aramLabel = computed(() => props.match.mode === "mayhem" ? "Mayhem" : "ARA
       </header>
 
       <div class="player-labels" aria-hidden="true">
-        <span>Player</span><span>Lobby</span><span>Role</span><span>Build</span><span>KDA</span><span>Farm</span><span>Damage</span>
+        <span>Player</span><span>{{ arena ? "Place" : "Lobby" }}</span><span>{{ arena ? "Mode" : "Role" }}</span><span>Build</span><span>KDA</span><span>Farm</span><span>Damage</span>
       </div>
 
       <article
-        v-for="row in players(teamId)"
+        v-for="row in group.rows"
         :key="row.participantId"
         class="player-row"
         :class="{ owner: row.isPlayer === 1 }"
@@ -140,22 +139,23 @@ const aramLabel = computed(() => props.match.mode === "mayhem" ? "Mayhem" : "ARA
         </div>
 
         <div class="place-cell">
-          <span v-if="place(row)" :class="{ mvp: place(row) === 1 }">{{ ordinal(place(row) ?? 0) }}</span>
+          <span v-if="arena">{{ arenaPlacement(row) ? `#${arenaPlacement(row)}` : "—" }}</span>
+          <span v-else-if="place(row)" :class="{ mvp: place(row) === 1 }">{{ ordinal(place(row) ?? 0) }}</span>
           <GradeBadge v-else :grade="row.grade" :status="row.gradeStatus" />
         </div>
 
         <div
           class="role-cell"
           :class="{ aram: match.modeFamily === 'aram' }"
-          :title="match.modeFamily === 'aram' ? `${aramLabel} · Howling Abyss` : positionLabel(role(row))"
+          :title="arena ? 'Arena' : match.modeFamily === 'aram' ? `${aramLabel} · Howling Abyss` : positionLabel(role(row))"
         >
           <img
             v-if="match.modeFamily === 'aram'"
             :src="aramPoroIconUrl()"
             alt=""
           />
-          <img v-else :src="positionIconUrl(role(row))" alt="" />
-          <span>{{ match.modeFamily === "aram" ? aramLabel : positionLabel(role(row)) }}</span>
+          <img v-else-if="role(row)" :src="positionIconUrl(role(row))" alt="" />
+          <span>{{ arena ? "Arena" : match.modeFamily === "aram" ? aramLabel : positionLabel(role(row)) }}</span>
         </div>
 
         <div class="build-cell" aria-label="Final build">
@@ -163,8 +163,8 @@ const aramLabel = computed(() => props.match.mode === "mayhem" ? "Mayhem" : "ARA
             <img
               v-if="itemId"
               :src="assets.items[itemId]?.icon || itemIconUrl(itemId)"
-              :title="assets.items[itemId]?.name || `Item ${itemId}`"
-              alt=""
+              :title="assets.items[itemId]?.name || itemAsset(itemId).name"
+              :alt="assets.items[itemId]?.name || itemAsset(itemId).name"
             />
             <span v-else class="empty-item" />
           </template>
@@ -177,7 +177,7 @@ const aramLabel = computed(() => props.match.mode === "mayhem" ? "Mayhem" : "ARA
 
         <div class="number-cell">
           <strong>{{ row.totalMinionsKilled + row.neutralMinions }} CS</strong>
-          <span>{{ Math.round(teamKillParticipation(row) * 100) }}% KP</span>
+          <span>{{ teamKillParticipation(row) }}</span>
         </div>
 
         <div class="damage-cell">
@@ -191,6 +191,8 @@ const aramLabel = computed(() => props.match.mode === "mayhem" ? "Mayhem" : "ARA
 
 <style scoped>
 .scoreboard-shell { display: grid; gap: 12px; min-width: 1080px; }
+.team-board { --team: var(--ui-accent-strong); }
+.team-board:not(.blue, .red) .team-result { grid-column: 1 / -1; }
 .team-board { overflow: visible; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-lg); background: var(--ui-surface-panel-quiet); box-shadow: var(--ui-shadow-panel); }
 .team-board.blue { --team: var(--ui-team-blue); }.team-board.red { --team: var(--ui-team-red); }
 .team-head { display: grid; grid-template-columns: minmax(210px, 1.4fr) minmax(190px, .9fr) 120px 135px minmax(220px, 1fr); align-items: center; gap: 12px; min-height: 52px; padding: 8px 16px; border-bottom: 1px solid var(--ui-divider); background: color-mix(in srgb, var(--ui-text) 1.8%, transparent); }

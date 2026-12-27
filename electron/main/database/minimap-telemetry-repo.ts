@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto"
+import { canonicalPlayEndMs } from "../../../src/helpers/time-contract-core.js"
+import { terminatedMatch } from "../matches/eligibility.js"
 import type {
   CampClearEvent,
   CampKey,
@@ -156,6 +158,9 @@ function parseJson<T>(value: string, fallback: T): T {
 }
 
 export class MinimapTelemetryRepository {
+  // IPC readers are short lived. Share only failed repair cooldowns for the
+  // same open database, so a corrupt chunk cannot stall every review refresh.
+  private static readonly retryAfter = new WeakMap<DatabaseLike, Map<string, number>>()
   private readonly trackBuffers = new Map<string, TrackBuffer>()
 
   constructor(
@@ -650,17 +655,56 @@ export class MinimapTelemetryRepository {
     `).run(Date.now(), errorCode.slice(0, 256), analysisId)
   }
 
-  getReview(gameId: number, puuid: string): PathingReviewData {
+  canRepairPathing(gameId: number, puuid: string) {
+    const now = Date.now()
+    const retryAt = MinimapTelemetryRepository.retryAfter.get(this.db)?.get(`${gameId}:${puuid}`)
+    if (retryAt !== undefined && retryAt > now) return false
+    // A stopped stream, including an aborted one, is not proof that the game
+    // ended. Require a separate history row and no live journal or writer.
+    const match = this.db.prepare(`
+      SELECT game_id AS gameId, played_at AS playedAt, duration_secs AS durationSecs,
+             end_of_game_result AS endOfGameResult, ended_in_early_surrender AS endedInEarlySurrender
+      FROM matches m
+      WHERE m.game_id = ? AND m.puuid = ? AND m.is_matched = 1
+        AND (m.map_id IS NULL OR m.map_id = 11)
+        AND (m.game_end_timestamp IS NULL OR m.game_end_timestamp <= ?)
+        AND NOT EXISTS (
+          SELECT 1 FROM active_game_sessions a
+          WHERE a.owner_puuid = m.puuid AND a.lifecycle_state <> 'idle'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM minimap_capture_sessions s
+          WHERE s.puuid = m.puuid AND s.game_id = m.game_id AND s.status = 'running'
+        )
+    `).get(gameId, puuid, now) as {
+      gameId: number; playedAt: number; durationSecs: number
+      endOfGameResult: string | null; endedInEarlySurrender: number
+    } | undefined
+    if (!match || terminatedMatch(match)) return false
+    const end = canonicalPlayEndMs(match)
+    return end !== undefined && end <= now
+  }
+
+  deferPathingRepair(gameId: number, puuid: string) {
+    const cooldowns = MinimapTelemetryRepository.retryAfter.get(this.db) ?? new Map<string, number>()
+    if (cooldowns.size >= 64) cooldowns.delete(cooldowns.keys().next().value!)
+    cooldowns.set(`${gameId}:${puuid}`, Date.now() + 5 * 60_000)
+    MinimapTelemetryRepository.retryAfter.set(this.db, cooldowns)
+  }
+
+  getReview(gameId: number, puuid: string, analysisId?: string): PathingReviewData {
+    // An interrupted rebuild may have written only part of its segments.
+    // Prefer the latest complete run and never play a partial one.
     const run = this.db.prepare(`
       SELECT analysis_id AS analysisId, game_id AS gameId, puuid, input_hash AS inputHash,
              graph_version AS graphVersion, model_version AS modelVersion, status,
              coverage_json AS coverageJson, created_at AS createdAt,
              completed_at AS completedAt, error_code AS errorCode
       FROM pathing_analysis_runs
-      WHERE game_id = ? AND puuid = ?
-      ORDER BY created_at DESC LIMIT 1
-    `).get(gameId, puuid) as PathRunRow | undefined
-    const rows = run ? this.db.prepare(`
+      WHERE game_id = ? AND puuid = ? AND (? IS NULL OR analysis_id = ?)
+      ORDER BY (status = 'complete') DESC, created_at DESC, rowid DESC LIMIT 1
+    `).get(gameId, puuid, analysisId ?? null, analysisId ?? null) as PathRunRow | undefined
+    const rows = run?.status === "complete" ? this.db.prepare(`
       SELECT participant_key AS participantKey, start_time_ms AS startTimeMs,
              end_time_ms AS endTimeMs, kind, points_json AS pointsJson,
              point_times_json AS pointTimesJson,

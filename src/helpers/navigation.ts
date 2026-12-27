@@ -77,6 +77,14 @@ export function goTo(target: PageId) {
   navigate({ page: target })
 }
 
+/** Match IDs and navigation history belong to the active account. */
+export function resetAccountNavigation() {
+  entries.value = [{ page: "dashboard" }]
+  entryIndex.value = 0
+  focusChallengeId.value = null
+  applyEntry(entries.value[0])
+}
+
 export function goBack() {
   if (!canGoBack.value) return
   entryIndex.value -= 1

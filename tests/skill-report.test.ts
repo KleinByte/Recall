@@ -183,6 +183,13 @@ describe("Strong game pattern", () => {
     expect(first.findings[0]?.interval).toEqual(second.findings[0]?.interval)
   })
 
+  it("requires eight measured values per side even when the graded cohort is large", () => {
+    const rows = observations(40)
+    for (const row of rows.slice(30, 33)) row.metrics.killParticipation = undefined
+    const report = buildBestGamePattern(rows)
+    expect(report.findings.some((finding) => finding.key === "killParticipation")).toBe(false)
+  })
+
   it("generates no directional copy when interval includes zero", () => {
     const report = buildBestGamePattern(observations(32))
     const findingWithZero = report.findings.find((f) =>
@@ -388,6 +395,30 @@ describe("Playing conditions", () => {
     expect(morning?.effect).toBe(60)
     expect(morning?.interval?.low).toBeLessThanOrEqual(60)
     expect(morning?.interval?.high).toBeGreaterThanOrEqual(60)
+    expect(morning?.conditionTest?.passes).toBe(true)
+  })
+
+  it("withholds a comparison when the complement has fewer than eight games", () => {
+    const obs = observations(32).map((row, index) => ({
+      ...row, session: index + 1, sessionGame: index < 25 ? 1 : 2, recallScore: index < 25 ? 90 : 10,
+    }))
+    const report = buildPlayingConditions(obs)
+    const first = report.sections.find((section) => section.key === "sessionGame")!.findings[0]
+    expect(first.games).toBe(25)
+    expect(first.interval).toBeUndefined()
+    expect(first.conditionTest).toBeUndefined()
+    expect(first.summary).not.toMatch(/higher|lower/)
+  })
+
+  it("compares after-win and after-loss games only, preserving ungraded predecessors", () => {
+    const obs = observations(48).map((row, index) => ({
+      ...row, session: Math.floor(index / 3), sessionGame: index % 3 + 1,
+      win: index % 3 === 0, recallScore: index % 3 === 0 ? undefined : index % 3 === 1 ? 80 : 20,
+    }))
+    const report = buildPlayingConditions(obs)
+    const previous = report.sections.find((section) => section.key === "previousResult")!
+    expect(previous.findings.map(({ games, eligibleGames, effect }) => ({ games, eligibleGames, effect })))
+      .toEqual([{ games: 16, eligibleGames: 32, effect: 60 }, { games: 16, eligibleGames: 32, effect: -60 }])
   })
 })
 

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue"
 import { championNameById } from "../../helpers/format"
+import { formatDisplayTime } from "../../helpers/display-time"
 import { matchInspectorContext } from "../../helpers/analyze-adapters"
 import type { Champion } from "../../types/lol"
 import type { SkillGradeComponentPoint, SkillHistoryPoint } from "../../types/stats"
@@ -48,7 +49,7 @@ const contributionSegments = computed(() => {
 })
 
 function dateLabel(playedAt: number) {
-  return new Date(playedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })
+  return formatDisplayTime(playedAt, { month: "short", day: "numeric" })
 }
 
 function roleLabel(role?: string) {

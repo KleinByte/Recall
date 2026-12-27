@@ -1,5 +1,9 @@
 import type { CompactTimeline, CompactTimelineEvent, CompactTimelineFrame } from "../riot/timeline-mapper.js"
 import type { MatchRow, TrackedMode } from "./types.js"
+import { MAX_ANALYTIC_MATCH_DURATION_SECS } from "../../../src/helpers/time-contract-core.js"
+import { hasCompleteScoreboard, teamParticipation } from "./scoreboard-evidence.js"
+import { exactOpposingPosition, scoreboardPosition, type PositionFacts } from "./position.js"
+import { frameDifference, phaseFrame } from "./timeline-evidence.js"
 
 export type RecordCategory =
   | "Performance"
@@ -30,7 +34,7 @@ export interface PersonalRecord {
   source: "match" | "scoreboard" | "timeline"
 }
 
-export interface RecordParticipant {
+export interface RecordParticipant extends PositionFacts {
   participantId: number
   teamId: number
   isPlayer: number
@@ -43,6 +47,8 @@ export interface RecordParticipant {
   role?: string
   lane?: string
   assignedPosition?: string
+  resolvedPosition?: string
+  positionResolverVersion?: number
   longestTimeLiving: number
   totalHealOnTeammates: number
   totalDamageShieldedOnTeammates: number
@@ -92,7 +98,6 @@ interface RecordDefinition {
   value: (context: RecordContext) => number | undefined
 }
 
-const minutes = (match: MatchRow) => Math.max(1, match.durationSecs / 60)
 const owner = (context: RecordContext) => context.player
 const team = (context: RecordContext) => context.participants.filter((entry) =>
   entry.teamId === context.player?.teamId,
@@ -102,6 +107,24 @@ const positive = (value: number | undefined) =>
   value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined
 const finite = (value: number | undefined) =>
   value !== undefined && Number.isFinite(value) ? value : undefined
+
+function hasDuration(match: MatchRow) {
+  return Number.isSafeInteger(match.durationSecs) && match.durationSecs > 0 &&
+    match.durationSecs <= MAX_ANALYTIC_MATCH_DURATION_SECS &&
+    match.durationQuality !== "invalid" && match.durationQuality !== "inconsistent"
+}
+
+const perMinute = (match: MatchRow, total: number) =>
+  hasDuration(match) ? positive(total * 60 / match.durationSecs) : undefined
+
+/** A partial scoreboard can prove individual totals, but cannot establish a
+ * team denominator, a winning damage gap, or a unique lane opponent. */
+function withVerifiedRoster(context: RecordContext): RecordContext {
+  const { participants, player } = context
+  if (!participants.length) return context
+  const complete = player && hasCompleteScoreboard(context.match, player, participants)
+  return complete ? context : { ...context, participants: [] }
+}
 
 function teamShare(context: RecordContext, field: "damageToChampions" | "goldEarned" | "damageObjectives") {
   const player = owner(context)
@@ -113,8 +136,8 @@ function teamShare(context: RecordContext, field: "damageToChampions" | "goldEar
 function killParticipation(context: RecordContext) {
   const player = owner(context)
   if (!player) return undefined
-  const teamKills = sum(team(context).map((entry) => entry.kills))
-  return teamKills > 0 ? (player.kills + player.assists) / teamKills * 100 : undefined
+  const participation = teamParticipation(player, team(context))
+  return participation && participation.ratio * 100
 }
 
 function damagePerGold(context: RecordContext) {
@@ -140,43 +163,23 @@ function carryScore(context: RecordContext) {
 
 function teamDamageGap(context: RecordContext) {
   const player = owner(context)
-  if (!player) return undefined
+  if (!player || !context.participants.length) return undefined
   const next = Math.max(0, ...team(context)
     .filter((entry) => entry.participantId !== player.participantId)
     .map((entry) => entry.damageToChampions))
   return positive(player.damageToChampions - next)
 }
 
-function normalizedPosition(participant: RecordParticipant) {
-  for (const value of [participant.assignedPosition, participant.role, participant.lane]) {
-    const normalized = value?.toUpperCase()
-    if (normalized === "MID") return "MIDDLE"
-    if (normalized === "BOT" || normalized === "CARRY" || normalized === "DUO_CARRY") return "BOTTOM"
-    if (normalized === "SUPPORT" || normalized === "DUO_SUPPORT") return "UTILITY"
-    if (["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"].includes(normalized ?? "")) return normalized
-  }
-  return undefined
-}
-
 function opponent(context: RecordContext) {
   const player = owner(context)
-  const position = player ? normalizedPosition(player) : undefined
-  if (!player || !position) return undefined
-  return context.participants.find((entry) =>
-    entry.teamId !== player.teamId && normalizedPosition(entry) === position,
-  )
-}
-
-function frameParticipant(frame: CompactTimelineFrame, participantId: number) {
-  return frame.participants.find((entry) => entry.participantId === participantId)
+  if (!player) return undefined
+  return exactOpposingPosition(context.participants, player.teamId, scoreboardPosition(player),
+    (entry) => ({ teamId: entry.teamId, position: scoreboardPosition(entry) }))
 }
 
 function closestFrame(context: RecordContext, timestamp: number) {
-  const frames = context.timeline?.frames ?? []
-  return frames.reduce<CompactTimelineFrame | undefined>((closest, frame) =>
-    !closest || Math.abs(frame.timestamp - timestamp) < Math.abs(closest.timestamp - timestamp)
-      ? frame
-      : closest, undefined)
+  if (!hasDuration(context.match) || context.match.durationSecs * 1000 < timestamp) return undefined
+  return phaseFrame(context.timeline?.frames ?? [], timestamp)
 }
 
 function goldLeadAt(context: RecordContext, timestamp: number) {
@@ -184,9 +187,7 @@ function goldLeadAt(context: RecordContext, timestamp: number) {
   const rival = opponent(context)
   const frame = closestFrame(context, timestamp)
   if (!player || !rival || !frame) return undefined
-  const mine = frameParticipant(frame, player.participantId)?.totalGold
-  const theirs = frameParticipant(frame, rival.participantId)?.totalGold
-  return mine !== undefined && theirs !== undefined ? mine - theirs : undefined
+  return frameDifference(frame, player.participantId, rival.participantId, "totalGold")
 }
 
 function csLeadAt(context: RecordContext, timestamp: number) {
@@ -194,16 +195,12 @@ function csLeadAt(context: RecordContext, timestamp: number) {
   const rival = opponent(context)
   const frame = closestFrame(context, timestamp)
   if (!player || !rival || !frame) return undefined
-  const mine = frameParticipant(frame, player.participantId)
-  const theirs = frameParticipant(frame, rival.participantId)
-  return mine && theirs
-    ? mine.minionsKilled + mine.jungleMinionsKilled - theirs.minionsKilled - theirs.jungleMinionsKilled
-    : undefined
+  return frameDifference(frame, player.participantId, rival.participantId, "cs")
 }
 
 function teamDifference(context: RecordContext, frame: CompactTimelineFrame) {
   const player = owner(context)
-  if (!player) return 0
+  if (!player || frame.teamGoldComplete === false) return 0
   return player.teamId === 100
     ? frame.blueGold - frame.redGold
     : frame.redGold - frame.blueGold
@@ -222,10 +219,9 @@ function biggestPersonalLead(context: RecordContext) {
   const player = owner(context)
   const rival = opponent(context)
   if (!player || !rival) return undefined
-  return positive(Math.max(...(context.timeline?.frames ?? []).map((frame) => {
-    const mine = frameParticipant(frame, player.participantId)?.totalGold ?? 0
-    const theirs = frameParticipant(frame, rival.participantId)?.totalGold ?? 0
-    return mine - theirs
+  return positive(Math.max(...(context.timeline?.frames ?? []).flatMap((frame) => {
+    const difference = frameDifference(frame, player.participantId, rival.participantId, "totalGold")
+    return difference === undefined ? [] : [difference]
   })))
 }
 
@@ -277,12 +273,16 @@ function mostKillsInWindow(context: RecordContext, windowMs: number) {
 }
 
 function longestDeathless(context: RecordContext) {
-  const participantId = owner(context)?.participantId
-  if (!participantId || !context.timeline) return undefined
+  const player = owner(context)
+  if (!player?.participantId || !context.timeline || !hasDuration(context.match)) return undefined
   const deaths = context.timeline.events
-    .filter((event) => event.type === "CHAMPION_KILL" && event.targetId === participantId)
+    .filter((event) => event.type === "CHAMPION_KILL" && event.targetId === player.participantId)
     .map((event) => event.timestamp / 1_000)
     .sort((left, right) => left - right)
+  // Frame coverage alone does not guarantee that the kill feed is complete.
+  if (deaths.length !== player.deaths || deaths.length !== context.match.deaths ||
+      deaths.some((time, index) => !Number.isFinite(time) || time < 0 ||
+        time > context.match.durationSecs || time === deaths[index - 1])) return undefined
   const points = [0, ...deaths, context.match.durationSecs]
   let longest = 0
   for (let index = 1; index < points.length; index += 1) {
@@ -351,13 +351,13 @@ function teamfightParticipation(context: RecordContext) {
 }
 
 function closingSequence(context: RecordContext) {
-  if (!context.match.win || !context.timeline?.frames.length) return undefined
+  if (!context.match.win || !context.timeline?.frames.length || !hasDuration(context.match)) return undefined
   const finalTimestamp = context.match.durationSecs * 1_000
   const frame = context.timeline.frames.find((entry, index, frames) =>
     teamDifference(context, entry) >= 2_500 &&
     frames.slice(index).every((later) => teamDifference(context, later) > 0),
   )
-  return frame ? Math.max(0, finalTimestamp - frame.timestamp) / 1_000 : undefined
+  return frame && frame.timestamp <= finalTimestamp ? (finalTimestamp - frame.timestamp) / 1_000 : undefined
 }
 
 function augmentDamage(context: RecordContext) {
@@ -386,9 +386,9 @@ const DEFINITIONS: RecordDefinition[] = [
   { key: "longest_life", label: "Longest time alive", category: "Combat", format: "duration", source: "scoreboard", value: (context) => positive(owner(context)?.longestTimeLiving) },
   { key: "gold", label: "Most gold earned", category: "Economy", value: ({ match }) => positive(match.goldEarned) },
   { key: "cs", label: "Most creep score", category: "Economy", value: ({ match }) => positive(match.totalMinionsKilled + match.neutralMinions) },
-  { key: "damage_per_minute", label: "Highest damage per minute", category: "Economy", format: "per-minute", value: ({ match }) => positive(match.damageToChampions / minutes(match)) },
-  { key: "gold_per_minute", label: "Highest gold per minute", category: "Economy", format: "per-minute", value: ({ match }) => positive(match.goldPerMin ?? match.goldEarned / minutes(match)) },
-  { key: "cs_per_minute", label: "Highest CS per minute", category: "Economy", format: "per-minute", value: ({ match }) => positive(match.csPerMin ?? (match.totalMinionsKilled + match.neutralMinions) / minutes(match)) },
+  { key: "damage_per_minute", label: "Highest damage per minute", category: "Economy", format: "per-minute", value: ({ match }) => perMinute(match, match.damageToChampions) },
+  { key: "gold_per_minute", label: "Highest gold per minute", category: "Economy", format: "per-minute", value: ({ match }) => perMinute(match, match.goldEarned) },
+  { key: "cs_per_minute", label: "Highest CS per minute", category: "Economy", format: "per-minute", value: ({ match }) => perMinute(match, match.totalMinionsKilled + match.neutralMinions) },
   { key: "damage_per_gold", label: "Most efficient damage", category: "Economy", format: "decimal", source: "scoreboard", value: damagePerGold },
   { key: "combat_conversion", label: "Best combat conversion", category: "Economy", format: "decimal", source: "scoreboard", value: combatConversion },
   { key: "damage_share", label: "Highest damage share", category: "Performance", format: "percent", source: "scoreboard", value: (context) => teamShare(context, "damageToChampions") },
@@ -408,9 +408,9 @@ const DEFINITIONS: RecordDefinition[] = [
   { key: "wards_placed", label: "Most wards placed", category: "Vision", value: ({ match }) => positive(match.wardsPlaced) },
   { key: "wards_destroyed", label: "Most wards destroyed", category: "Vision", value: ({ match }) => positive(match.wardsKilled) },
   { key: "control_wards", label: "Most control wards", category: "Vision", value: ({ match }) => positive(match.controlWards) },
-  { key: "vision_per_minute", label: "Highest vision per minute", category: "Vision", format: "per-minute", value: ({ match }) => positive(match.visionScore / minutes(match)) },
-  { key: "fastest_win", label: "Fastest victory", category: "Performance", format: "duration", direction: "lowest", value: ({ match }) => match.win && !match.endedInEarlySurrender && match.durationSecs >= 300 ? match.durationSecs : undefined },
-  { key: "longest_game", label: "Longest game", category: "Performance", format: "duration", value: ({ match }) => positive(match.durationSecs) },
+  { key: "vision_per_minute", label: "Highest vision per minute", category: "Vision", format: "per-minute", value: ({ match }) => perMinute(match, match.visionScore) },
+  { key: "fastest_win", label: "Fastest victory", category: "Performance", format: "duration", direction: "lowest", value: ({ match }) => match.win && !match.endedInEarlySurrender && hasDuration(match) && match.durationSecs >= 300 ? match.durationSecs : undefined },
+  { key: "longest_game", label: "Longest game", category: "Performance", format: "duration", value: ({ match }) => hasDuration(match) ? match.durationSecs : undefined },
   { key: "biggest_comeback", label: "Biggest comeback victory", category: "Timeline", source: "timeline", value: biggestComeback },
   { key: "largest_team_lead", label: "Largest lead established", category: "Timeline", source: "timeline", value: largestTeamLead },
   { key: "largest_personal_lead", label: "Largest personal gold lead", category: "Timeline", source: "timeline", value: biggestPersonalLead },
@@ -438,9 +438,10 @@ const DEFINITIONS: RecordDefinition[] = [
 ]
 
 export function evaluateRecords(contexts: RecordContext[]): PersonalRecord[] {
+  const verified = contexts.map(withVerifiedRoster)
   return DEFINITIONS.flatMap((definition) => {
     let best: { context: RecordContext; value: number } | undefined
-    for (const context of contexts) {
+    for (const context of verified) {
       const value = finite(definition.value(context))
       if (value === undefined) continue
       const earlierTie = best && value === best.value && (

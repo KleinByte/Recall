@@ -1,4 +1,5 @@
 import type { ChallengeRow } from "./types.js"
+import { challengeChampionLists, isClassicChampionId } from "../../../src/shared/challenge-eligibility.js"
 
 /**
  * Challenges the player is actively chasing.
@@ -26,18 +27,28 @@ export interface ChampionStatus {
  * calling a champion "needed" for one would be untrue.
  */
 export function isChampionChallenge(challenge: ChallengeRow): boolean {
-  return challenge.idListType === "CHAMPION" && challenge.isRetired !== 1
+  return challenge.idListType === "CHAMPION" && challenge.isRetired !== 1 &&
+    challenge.category !== "LEGACY"
 }
 
-function completedIdsOf(challenge: ChallengeRow): number[] {
+function modeApplies(challenge: ChallengeRow, mode: string, championId: number): boolean {
+  let modes: unknown
   try {
-    const parsed = JSON.parse(challenge.completedIds) as unknown
-    return Array.isArray(parsed) ? (parsed as number[]) : []
+    modes = JSON.parse(challenge.gameModes)
   } catch {
-    // A malformed list means we know of nothing completed, which is the safe
-    // reading: it prompts a second look rather than claiming a champion is done.
-    return []
+    return false
   }
+  if (!Array.isArray(modes)) return false
+  if (modes.length === 0) return true
+  const key = mode.trim().toUpperCase()
+  if (key === "MAYHEM") return modes.includes("KIWI") || modes.includes("KIWI_JADE")
+  if (key === "LEAGUE_CLASSIC" || key === "JADE" || key === "KJADE") {
+    return modes.includes("JADE") || modes.includes("KJADE") ||
+      (isClassicChampionId(championId) && modes.includes("CLASSIC"))
+  }
+  if (key === "SR_SWIFTPLAY") return modes.includes("SWIFTPLAY")
+  if (key.startsWith("SR_")) return modes.includes("CLASSIC")
+  return modes.includes(key)
 }
 
 /**
@@ -49,15 +60,18 @@ function completedIdsOf(challenge: ChallengeRow): number[] {
 export function championStatusFor(
   challenge: ChallengeRow,
   championId: number,
+  mode?: string | null,
 ): ChampionStatus | undefined {
-  if (!isChampionChallenge(challenge)) return undefined
-
-  const completed = completedIdsOf(challenge)
+  if (!isChampionChallenge(challenge) || (mode && !modeApplies(challenge, mode, championId))) {
+    return undefined
+  }
+  const { completed, needed } = challengeChampionLists(challenge)
+  if (!completed || (!completed.has(championId) && !needed(championId))) return undefined
 
   return {
     challengeId: challenge.challengeId,
     name: challenge.name,
-    completed: completed.includes(championId),
-    completedCount: completed.length,
+    completed: completed.has(championId),
+    completedCount: completed.size,
   }
 }

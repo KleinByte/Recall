@@ -82,6 +82,20 @@ const challengeRow = (overrides: Partial<LcuChallenge> = {}) =>
   )
 
 describe("championsNeededFor", () => {
+  it("counts only eligible, unfinished picks once and excludes archived challenges", () => {
+    const rows = [
+      challengeRow({ id: 1, availableIds: [22, 60022], completedIds: [22] }),
+      challengeRow({ id: 2, availableIds: [] }),
+      challengeRow({ id: 3, category: "LEGACY" }),
+      challengeRow({ id: 4, availableIds: undefined }),
+    ]
+    const needs = championsNeededFor(rows, [22, 51, 60022, 60022, 60051])
+    expect(needs.get(60022)?.map((entry) => entry.challengeId)).toEqual([1])
+    expect(needs.get(22)?.map((entry) => entry.challengeId)).toEqual([2])
+    expect(needs.get(51)?.map((entry) => entry.challengeId)).toEqual([2])
+    expect(needs.has(60051)).toBe(false)
+  })
+
   it("lists the challenges a champion still counts toward", () => {
     const challenges = [
       challengeRow({ id: 101301, completedIds: [1, 2] }),

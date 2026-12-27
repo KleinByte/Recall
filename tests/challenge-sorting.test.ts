@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { challengeGoalProgress } from "../src/shared/challenge-eligibility.js"
 import {
   buildChallengeGroups,
   challengeGameModeLabel,
@@ -9,6 +10,7 @@ import {
   challengeMatchesKind,
   challengeMatchesMap,
   challengeMatchesCategory,
+  challengeRemaining,
   challengeTierProgress,
   isChallengeCompleted,
   selectIncompleteChallenges,
@@ -45,6 +47,23 @@ const challenge = (
 })
 
 describe("challenge presentation helpers", () => {
+  it("handles decreasing rank values for tier progress, saved targets and completion", () => {
+    const rank = (currentValue: number) => challenge({
+      isReverseDirection: 1, currentThreshold: 5, nextThreshold: 3, currentValue,
+    })
+    expect(isChallengeCompleted(rank(5))).toBe(false)
+    expect(challengeRemaining(rank(5))).toBe(2)
+    expect(challengeTierProgress(rank(5))).toBe(0)
+    expect(challengeTierProgress(rank(4))).toBe(.5)
+    expect(challengeGoalProgress(rank(4), 3)).toBe(.5)
+    expect(challengeGoalProgress(rank(4), 5)).toBe(1)
+    expect(isChallengeCompleted(rank(3))).toBe(true)
+    expect(isChallengeCompleted(rank(2))).toBe(true)
+    expect(isChallengeCompleted(rank(0))).toBe(false)
+    expect(challengeRemaining(rank(0))).toBeNull()
+    expect(challengeGoalProgress(rank(0), 3)).toBe(0)
+  })
+
   it("measures progress within the current tier", () => {
     expect(challengeTierProgress(challenge())).toBe(0.9)
   })

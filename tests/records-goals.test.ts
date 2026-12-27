@@ -215,6 +215,24 @@ describe("GoalsRepository", () => {
     expect(stored[0].achievedAt).toBeUndefined()
   })
 
+  it("refuses invalid targets before writing data, including the unranked zero floor", () => {
+    const rank = {
+      puuid: PUUID,
+      kind: "rank" as const,
+      targetKey: "RANKED_JADE",
+      targetValue: 1200,
+      label: "Reach Gold",
+    }
+    for (const targetValue of [0, -1, NaN, Infinity]) {
+      expect(() => goals.add({ ...rank, targetValue })).toThrow()
+    }
+    expect(() => goals.add({ ...rank, targetKey: " " })).toThrow()
+    expect(() => goals.add({ ...rank, label: "" })).toThrow()
+    expect(goals.list(PUUID)).toHaveLength(0)
+    goals.add(rank)
+    expect(goals.list(PUUID)[0].targetKey).toBe("RANKED_JADE")
+  })
+
   it("keeps goals for different accounts apart", () => {
     goals.add({
       puuid: PUUID,

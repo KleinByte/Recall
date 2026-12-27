@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
+import { computed, onMounted, ref, watch } from "vue"
 import GradeBadge from "../components/GradeBadge.vue"
 import {
   Button,
@@ -15,6 +15,7 @@ import { useCoalescedTask } from "../helpers/use-coalesced-task"
 import { openChampion } from "../helpers/navigation"
 import {
   championIconUrl,
+  championVariantName,
   formatCompact,
   formatDecimal,
   formatPercent,
@@ -39,7 +40,7 @@ import type {
 
 const props = defineProps<{
   champions: Champion[] | null
-  connected: boolean
+  hasAccount: boolean
 }>()
 const events = useApiEvents()
 
@@ -100,6 +101,8 @@ const CHAMPION_ROLE_LABELS: Readonly<Record<ChampionRole, string>> = Object.free
 const stats = ref<ChampionStatRow[]>([])
 const profile = ref<ProfileSummary | null>(null)
 const ranking = ref<ChampionRanking | null>(null)
+const loading = ref(false)
+const loadFailed = ref(false)
 const sortKey = ref<SortKey>("rank")
 const sortDirection = ref<SortDirection>("desc")
 const search = ref("")
@@ -137,28 +140,27 @@ function masteryPointsLabel(points: number) {
 }
 
 async function load() {
-  if (!props.champions) return
-
-  try {
-    const [nextStats, nextProfile, nextRanking] = await Promise.all([
-      api.getChampionStats({}),
-      api.getProfile(),
-      api.getRankedChampions({}),
-    ])
-
-    stats.value = nextStats
-    profile.value = nextProfile
-    ranking.value = nextRanking
-  } catch {
-    stats.value = []
-  }
+  if (!props.hasAccount || !props.champions?.length) return
+  loading.value = true
+  const [nextStats, nextProfile, nextRanking] = await Promise.allSettled([
+    api.getChampionStats({}),
+    api.getProfile(),
+    api.getRankedChampions({}),
+  ])
+  if (nextStats.status === "fulfilled") stats.value = nextStats.value
+  if (nextProfile.status === "fulfilled") profile.value = nextProfile.value
+  if (nextRanking.status === "fulfilled") ranking.value = nextRanking.value
+  loadFailed.value = [nextStats, nextProfile, nextRanking].some((result) => result.status === "rejected")
+  loading.value = false
 }
 
 const refresh = useCoalescedTask(load)
 
+watch([() => props.champions, () => props.hasAccount], () => void refresh())
 onMounted(() => {
   void refresh()
   events.on("stats:updated", () => void refresh())
+  events.on("profile:updated", () => void refresh())
   events.on("lcu:status", () => void refresh())
 })
 
@@ -200,6 +202,7 @@ const decorated = computed(() => {
 
     return {
       champion,
+      displayName: championVariantName(champion.name, champion.id),
       masteryLevel: mastery?.championLevel ?? 0,
       masteryPoints: mastery?.championPoints ?? 0,
       riotGrade: mastery?.highestGrade,
@@ -232,7 +235,7 @@ const championTaxonomyLabel = (champion: Champion) => [
 function matchesSearch(row: DecoratedChampion, needle: string) {
   if (!needle) return true
   const searchable = [
-    row.champion.name,
+    row.displayName,
     row.champion.alias,
     archetypeLabel(row.champion.primaryArchetype),
     ...row.champion.roles.map(roleLabel),
@@ -322,16 +325,23 @@ const rows = computed(() => {
 
   const direction = sortDirection.value === "asc" ? 1 : -1
 
+  // Missing readings stay below measured results in either direction.
+  const missing = (row: DecoratedChampion) => {
+    if (sortKey.value === "rank") return row.recallScore === undefined
+    if (sortKey.value === "riotGrade") return !row.riotGrade
+    if (sortKey.value === "mastery") return !row.masteryLevel
+    return ["winRate", "damage", "kda"].includes(sortKey.value) && !row.games
+  }
   return [...combined].sort((a, b) => {
+    const availability = Number(missing(a)) - Number(missing(b))
+    if (availability) return availability
     let comparison: number
     switch (sortKey.value) {
       case "name":
         comparison = a.champion.name.localeCompare(b.champion.name)
         break
       case "rank":
-        // Champions never played have no ranking and sink to the bottom.
-        comparison =
-          (a.recallScore ?? -Infinity) - (b.recallScore ?? -Infinity)
+        comparison = (a.recallScore ?? 0) - (b.recallScore ?? 0)
         break
       case "mastery":
         comparison = a.masteryPoints - b.masteryPoints
@@ -378,18 +388,28 @@ function clearFilters() {
     <PageHeader
       title="Champions"
       eyebrow="Performance archive"
-      description="Mastery, Recall grades, and recorded performance across your champion pool."
+      :description="hasAccount
+        ? 'Mastery, Recall grades, and recorded performance across your champion pool.'
+        : 'Browse the roster. Sign in to League to see your mastery, grades, and recorded games.'"
     />
 
     <EmptyState
-      v-if="!champions"
+      v-if="!champions?.length"
       class="notice"
       title="Champion list unavailable"
       description="Start the League client so Recall can read your champion collection."
     />
 
     <template v-else>
+      <EmptyState v-if="loadFailed" compact tone="warning" role="alert"
+        title="Some champion data is unavailable"
+        description="Retry to refresh match history, mastery and grades.">
+        <template #actions>
+          <Button size="compact" :disabled="loading" @click="refresh">Retry</Button>
+        </template>
+      </EmptyState>
       <Surface
+        v-if="hasAccount"
         as="section"
         variant="quiet"
         padding="compact"
@@ -400,7 +420,7 @@ function clearFilters() {
           density="compact"
           label="Champions played"
           :value="pool.playedChampions.toString()"
-          :hint="`of ${pool.totalChampions} owned`"
+          :hint="`of ${pool.totalChampions} champions`"
         />
         <StatTile
           density="compact"
@@ -475,7 +495,7 @@ function clearFilters() {
         </div>
 
         <p class="muted result-count">
-          {{ rows.length }} shown
+          <span role="status">{{ loading ? "Loading champions…" : `${rows.length} shown` }}</span>
           <Button
             v-if="isFiltered"
             variant="ghost"
@@ -490,7 +510,7 @@ function clearFilters() {
 
       <Surface variant="inset" padding="none" class="table-card">
         <div class="table-scroll">
-          <table class="champions">
+          <table class="champions" aria-label="Champion performance" :aria-busy="loading">
             <thead>
               <tr>
                 <th class="rank-col" scope="col">
@@ -569,7 +589,7 @@ function clearFilters() {
                 class="champion-row"
                 :class="{ untouched: row.games === 0 }"
                 tabindex="0"
-                :aria-label="`Open ${row.champion.name}`"
+                :aria-label="`Open ${row.displayName}`"
                 @click="openChampion(row.champion.id)"
                 @keydown.enter.prevent="openChampion(row.champion.id)"
                 @keydown.space.prevent="openChampion(row.champion.id)"
@@ -583,7 +603,7 @@ function clearFilters() {
                     loading="lazy"
                   />
                   <span class="champ-copy">
-                    <span class="champ-name">{{ row.champion.name }}</span>
+                    <span class="champ-name">{{ row.displayName }}</span>
                     <small>{{ championTaxonomyLabel(row.champion) }}</small>
                   </span>
                 </td>

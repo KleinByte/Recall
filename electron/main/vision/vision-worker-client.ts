@@ -27,6 +27,7 @@ type WorkerFactory = () => WorkerPort
 interface PendingTask {
   resolve(value: unknown): void
   reject(error: Error): void
+  timeout: ReturnType<typeof setTimeout>
 }
 
 function defaultWorkerFactory(): WorkerPort {
@@ -70,6 +71,8 @@ export interface VisionWorkerPortClient {
   }): Promise<VisionFrameResult>
   reset(sessionId?: string): Promise<void>
   ping(): Promise<VisionRuntimeInfo | "pong">
+  /** Free an idle worker while keeping this client reusable for the next match. */
+  release?(): Promise<void>
   close(): Promise<void>
 }
 
@@ -108,13 +111,14 @@ export class VisionWorkerClient implements VisionWorkerPortClient {
   }
 
   async setRoster(sessionId: string, gameId: number, templates: ChampionMarkerTemplate[]) {
-    this.roster = {
+    const roster = {
       sessionId,
       gameId,
       templates: templates.map((template) => ({ ...template, rgba: Uint8Array.from(template.rgba) })),
     }
+    this.roster = roster
     await this.ensureInitialized()
-    await this.request({ task: "set-roster", ...this.roster })
+    if (this.roster === roster) await this.request({ task: "set-roster", ...roster })
   }
 
   async setCampTemplates(templates: CampVisualTemplateAsset[]) {
@@ -151,8 +155,12 @@ export class VisionWorkerClient implements VisionWorkerPortClient {
   }
 
   async reset(sessionId?: string) {
+    if (sessionId && this.roster && sessionId !== this.roster.sessionId) return
     this.roster = undefined
-    if (!this.worker || this.initializedWorker !== this.worker) return
+    const worker = this.worker
+    if (!worker) return
+    await this.initializing
+    if (this.roster || this.worker !== worker || this.initializedWorker !== worker) return
     await this.request({ task: "reset", sessionId })
   }
 
@@ -163,10 +171,17 @@ export class VisionWorkerClient implements VisionWorkerPortClient {
 
   async close() {
     this.closing = true
+    await this.release()
+  }
+
+  async release() {
     const worker = this.worker
     this.worker = undefined
     this.initializedWorker = undefined
     this.initializing = undefined
+    this.runtimeInfo = undefined
+    this.roster = undefined
+    this.campTemplates = []
     this.rejectPending(new Error("vision_worker_closed"))
     if (worker) await worker.terminate()
   }
@@ -176,42 +191,49 @@ export class VisionWorkerClient implements VisionWorkerPortClient {
     const worker = this.getWorker()
     if (this.initializedWorker === worker && this.runtimeInfo) return this.runtimeInfo
     if (this.initializing) return this.initializing
-    this.initializing = (async () => {
+    const initializing = (async () => {
       const runtime = await this.request<VisionRuntimeInfo>({
         task: "initialize",
         canonicalSize: this.canonicalSize,
       })
       if (this.worker !== worker) throw new Error("vision_worker_replaced_during_initialize")
-      this.initializedWorker = worker
-      this.runtimeInfo = runtime
       if (this.campTemplates.length) {
         await this.request({ task: "set-camp-templates", templates: this.campTemplates })
       }
+      if (this.worker !== worker) throw new Error("vision_worker_replaced_during_initialize")
       if (this.roster) {
         await this.request({ task: "set-roster", ...this.roster })
       }
+      if (this.worker !== worker) throw new Error("vision_worker_replaced_during_initialize")
+      this.initializedWorker = worker
+      this.runtimeInfo = runtime
       return runtime
     })().finally(() => {
-      this.initializing = undefined
+      if (this.initializing === initializing) this.initializing = undefined
     })
-    return this.initializing
+    this.initializing = initializing
+    return initializing
   }
 
   private request<TResult>(task: VisionWorkerTask, transferList?: readonly ArrayBuffer[]): Promise<TResult> {
     if (this.closing) return Promise.reject(new Error("vision_worker_closed"))
     const id = this.nextId++
     return new Promise<TResult>((resolve, reject) => {
-      let worker: WorkerPort
-      try {
-        worker = this.getWorker()
-      } catch (error) {
-        reject(error instanceof Error ? error : new Error(String(error)))
-        return
-      }
-      this.pending.set(id, { resolve: (value) => resolve(value as TResult), reject })
+      const worker = this.worker
+      if (!worker) return reject(new Error("vision_worker_unavailable"))
+      // A blocked native inference or WASM call emits neither error nor exit.
+      // Bound the wait so capture retries and game shutdown can still proceed.
+      const timeout = setTimeout(() => {
+        if (this.worker !== worker || !this.pending.has(id)) return
+        this.handleFailure(worker, new Error(`vision_worker_timeout:${task.task}`))
+        void worker.terminate().catch(() => undefined)
+      }, task.task === "initialize" ? 30_000 : 5_000)
+      timeout.unref?.()
+      this.pending.set(id, { resolve: (value) => resolve(value as TResult), reject, timeout })
       try {
         worker.postMessage({ id, ...task } as VisionWorkerRequest, transferList)
       } catch (error) {
+        clearTimeout(timeout)
         this.pending.delete(id)
         reject(error instanceof Error ? error : new Error(String(error)))
       }
@@ -224,13 +246,7 @@ export class VisionWorkerClient implements VisionWorkerPortClient {
     worker.on("message", (response) => this.handleResponse(response))
     worker.on("error", (error) => this.handleFailure(worker, error))
     worker.on("exit", (code) => {
-      if (this.worker !== worker) return
-      this.worker = undefined
-      this.initializedWorker = undefined
-      if (!this.closing) {
-        this._restarts += 1
-        this.rejectPending(new Error(`vision_worker_exited:${code}`))
-      }
+      this.handleFailure(worker, new Error(`vision_worker_exited:${code}`))
     })
     this.worker = worker
     return worker
@@ -239,6 +255,7 @@ export class VisionWorkerClient implements VisionWorkerPortClient {
   private handleResponse(response: VisionWorkerResponse) {
     const pending = this.pending.get(response.id)
     if (!pending) return
+    clearTimeout(pending.timeout)
     this.pending.delete(response.id)
     if (response.ok) pending.resolve(response.result)
     else {
@@ -252,12 +269,17 @@ export class VisionWorkerClient implements VisionWorkerPortClient {
     if (this.worker !== worker) return
     this.worker = undefined
     this.initializedWorker = undefined
+    this.initializing = undefined
+    this.runtimeInfo = undefined
     this._restarts += 1
     this.rejectPending(error)
   }
 
   private rejectPending(error: Error) {
-    for (const task of this.pending.values()) task.reject(error)
+    for (const task of this.pending.values()) {
+      clearTimeout(task.timeout)
+      task.reject(error)
+    }
     this.pending.clear()
   }
 }

@@ -85,8 +85,31 @@ export interface SummaryMetricDerivationInput {
 
 export type SummaryMetricObservation = RawMetricObservation<SummaryMetricKey>
 
-const finiteNonnegative = (value: number | undefined): value is number =>
+const finiteNonnegative = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0
+
+/** The Grade and the Skill Report read the same optional scoreboard facts. */
+export function parseExtendedMetrics(value: string | null | undefined): Record<string, unknown> {
+  if (!value) return {}
+  try {
+    const parsed = JSON.parse(value) as unknown
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+export function optionalMetric(
+  stored: number | null | undefined,
+  extended: Record<string, unknown>,
+  key: string,
+): number | undefined {
+  if (finiteNonnegative(stored)) return stored
+  const value = extended[key]
+  return finiteNonnegative(value) ? value : undefined
+}
 
 const riftObjectiveEvidence = (context: MatchGradeModeContext) =>
   context.ruleset !== "howling_abyss"

@@ -17,6 +17,17 @@ beforeEach(() => {
 })
 
 describe("getStyleAverages", () => {
+  it("excludes invalid or conflicting duration evidence from pace averages", () => {
+    repo.insertMany([
+      buildMatchRow({ gameId: 1, durationSecs: 1200 }),
+      buildMatchRow({ gameId: 2, durationSecs: 0 }),
+      buildMatchRow({ gameId: 3, durationSecs: 300, durationQuality: "inconsistent" }),
+    ])
+    expect(repo.getStyleAverages({ puuid: PUUID })).toMatchObject({
+      games: 3, csPerMin: 3, goldPerMin: 700, damagePerMin: 1500,
+    })
+  })
+
   it("expresses one game as proportions of what the player did", () => {
     repo.insertMany([buildMatchRow({ gameId: 1 })])
 

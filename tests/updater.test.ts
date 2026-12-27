@@ -136,6 +136,9 @@ describe("createUpdaterService", () => {
     updater.emit("update-downloaded", { version: "1.2.0" })
 
     const installing = service.install()
+    await expect(service.install()).resolves.toBe(false)
+    await service.check()
+    expect(updater.checkForUpdates).toHaveBeenCalledOnce()
     expect(updater.quitAndInstall).not.toHaveBeenCalled()
     finish()
 
@@ -203,6 +206,27 @@ describe("createUpdaterService", () => {
       publish: vi.fn(),
     })
     await expect(service.start()).resolves.toBeUndefined()
+    expect(service.status()).toMatchObject({ kind: "error" })
+    service.stop()
+  })
+
+  it("keeps one timer and one set of listeners across starts and stops", async () => {
+    vi.useFakeTimers()
+    const updater = client()
+    const service = createUpdaterService({ updater, isPackaged: true, publish: vi.fn() })
+    try {
+      await service.start()
+      await service.start()
+      expect(vi.getTimerCount()).toBe(1)
+      service.stop()
+      expect(vi.getTimerCount()).toBe(0)
+      await service.start()
+      expect(updater.listenerCount("update-downloaded")).toBe(1)
+      expect(updater.listenerCount("error")).toBe(1)
+    } finally {
+      service.stop()
+      vi.useRealTimers()
+    }
   })
 
   it("sets status to checking immediately when retry() is called", async () => {

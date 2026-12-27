@@ -81,15 +81,18 @@ export function proposeBackupRetention(
   const budgetBytes = Math.max(MINIMUM_AUTOMATIC_BACKUP_BUDGET, 8 * currentDatabaseBytes)
   const ordered = [...input].sort((left, right) => right.createdAt - left.createdAt ||
     left.fileName.localeCompare(right.fileName))
+  const userProtected = (candidate: RetentionCandidate) =>
+    candidate.reason === "manual" || candidate.reason === "pre-clear" ||
+    candidate.protection?.kind === "until_user_deletes"
   const verifiedAutomatic = ordered.filter((candidate) =>
-    candidate.integrity === "ok" && candidate.reason !== "manual" &&
-    candidate.reason !== "pre-clear" && candidate.reason !== "legacy_unclassified")
+    candidate.integrity === "ok" && !userProtected(candidate) &&
+    candidate.reason !== "legacy_unclassified")
   const newestAutomatic = verifiedAutomatic[0]?.fileName
   const keep = new Map<string, string>()
   for (const candidate of ordered) {
     if (candidate.reason === "legacy_unclassified") keep.set(candidate.fileName, "legacy_unclassified")
     else if (candidate.integrity !== "ok") keep.set(candidate.fileName, "unverified_or_corrupt")
-    else if (candidate.reason === "manual" || candidate.reason === "pre-clear") {
+    else if (userProtected(candidate)) {
       keep.set(candidate.fileName, "user_protected")
     } else if (candidate.fileName === newestAutomatic) keep.set(candidate.fileName, "newest_healthy")
     else if (candidate.protection?.kind === "through_release" &&
@@ -98,7 +101,7 @@ export function proposeBackupRetention(
     }
   }
   const protectedBytes = ordered.filter((entry) => keep.has(entry.fileName) &&
-    entry.reason !== "manual" && entry.reason !== "pre-clear" && entry.reason !== "legacy_unclassified")
+    !userProtected(entry) && entry.reason !== "legacy_unclassified")
     .reduce((sum, entry) => sum + entry.sizeBytes, 0)
   const dailyAnchors: RetentionCandidate[] = []
   const days = new Set<string>()
@@ -136,8 +139,8 @@ export function proposeBackupRetention(
     budgetBytes,
     protectedBytes,
     excessProtectedBytes: Math.max(0, protectedBytes - budgetBytes),
-    unfilledDailySlots: Math.max(0, 7 - days.size),
-    unfilledMonthlySlots: Math.max(0, 3 - months.size),
+    unfilledDailySlots: 7 - dailyAnchors.filter((entry) => keep.has(entry.fileName)).length,
+    unfilledMonthlySlots: 3 - monthlyAnchors.filter((entry) => keep.has(entry.fileName)).length,
     keep: ordered.filter((entry) => keep.has(entry.fileName))
       .map((entry) => ({ fileName: entry.fileName, reason: keep.get(entry.fileName)! })),
     delete: deletions,

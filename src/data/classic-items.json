@@ -1,6 +1,6 @@
 {
-  "version": "16.15.1",
-  "source": "https://ddragon.leagueoflegends.com/cdn/16.15.1/data/en_US/item.json",
+  "version": "16.24.1",
+  "source": "https://ddragon.leagueoflegends.com/cdn/16.24.1/data/en_US/item.json",
   "mapId": 453,
   "items": [
     {
@@ -556,7 +556,7 @@
       "name": "Rapid Firecannon"
     },
     {
-      "id": 3097,
+      "id": 3095,
       "name": "Stormrazor"
     },
     {
@@ -910,10 +910,6 @@
     {
       "id": 4637,
       "name": "Demonic Embrace"
-    },
-    {
-      "id": 4641,
-      "name": "Stirring Wardstone"
     },
     {
       "id": 4642,
@@ -1608,6 +1604,14 @@
       "name": "Feral Flare"
     },
     {
+      "id": 773161,
+      "name": "Moonflair Spellblade"
+    },
+    {
+      "id": 773162,
+      "name": "Cloak and Dagger"
+    },
+    {
       "id": 773165,
       "name": "Morellonomicon"
     },
@@ -1666,6 +1670,10 @@
     {
       "id": 773504,
       "name": "Ardent Censer"
+    },
+    {
+      "id": 773512,
+      "name": "Zz'Rot Portal"
     }
   ]
 }

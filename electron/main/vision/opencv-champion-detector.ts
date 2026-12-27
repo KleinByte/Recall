@@ -33,6 +33,7 @@ const DEFAULT_OPTIONS: OpenCvChampionDetectorOptions = {
   houghIntervalFrames: 2,
 }
 const MAX_RETAINED_PROPOSALS = 32
+const STRONG_MODEL_CONFIDENCE = 0.5
 const MINIMUM_HOUGH_OVERLAY_STORM = 7
 const TEMPLATE_SIZE = 24
 const PORTRAIT_DIAMETER_RATIOS = [0.66, 0.72, 0.78] as const
@@ -263,8 +264,8 @@ function portraitCorrelation(left: PreparedPortrait, right: PreparedPortrait) {
  * without turning a lower YOLO threshold into unconditional observations.
  */
 export function modelIdentityScore(portraitScore: number, modelConfidence: number) {
-  if (modelConfidence >= 0.5) return clamp(0.74 + modelConfidence * 0.25)
-  if (modelConfidence < 0.1) return 0
+  if (modelConfidence >= STRONG_MODEL_CONFIDENCE) return clamp(0.74 + modelConfidence * 0.25)
+  if (modelConfidence < 0.1 || portraitScore <= 0.62) return 0
   return clamp(
     0.68 + modelConfidence * 0.25 + Math.max(0, portraitScore - 0.62) * 0.35,
   )
@@ -408,7 +409,6 @@ export class OpenCvChampionDetector {
       this.cv.cvtColor(rgb, hsv, this.cv.COLOR_RGB2HSV)
       const ringRanges = this.ringRanges(hsv)
       const proposalsByTeam: Record<ChampionVisionTeam, MarkerProposal[]> = { ally: [], enemy: [] }
-      const footprints: ChampionMarkerProposalFootprint[] = []
       const addProposal = (input: {
         team: ChampionVisionTeam
         centerX: number
@@ -425,22 +425,19 @@ export class OpenCvChampionDetector {
       }) => {
         if (input.diameter < this.options.minimumDiameter ||
             input.diameter > this.options.maximumDiameter) return
-        const existing = proposalsByTeam[input.team].find((proposal) =>
+        const teamProposals = proposalsByTeam[input.team]
+        const existingIndex = teamProposals.findIndex((proposal) =>
           Math.hypot(proposal.centerX - input.centerX, proposal.centerY - input.centerY) <=
             Math.max(4, Math.min(input.diameter, proposal.footprint.diameterPx ?? input.diameter) * 0.32))
-        if (existing) {
-          if (input.source === "model") {
-            existing.modelChampionKey = input.modelChampionKey
-            existing.modelConfidence = input.modelConfidence
-            existing.positionConfidence = Math.max(
-              existing.positionConfidence,
-              clamp(0.55 + (input.modelConfidence ?? 0) * 0.45),
-            )
-            Object.assign(existing.footprint, {
-              proposalSource: "model",
-              modelConfidence: input.modelConfidence,
-            })
-          }
+        const existing = teamProposals[existingIndex]
+        if (existing && (input.source !== "model" ||
+            (existing.modelConfidence ?? 0) >= (input.modelConfidence ?? 0))) return
+        // A weak box can corroborate a real ring. Keep the ring's measured
+        // geometry and confidence until the portrait agrees with the model.
+        if (existing && (input.modelConfidence ?? 0) < STRONG_MODEL_CONFIDENCE) {
+          existing.modelChampionKey = input.modelChampionKey
+          existing.modelConfidence = input.modelConfidence
+          Object.assign(existing.footprint, { modelConfidence: input.modelConfidence })
           return
         }
         const portraits: PreparedPortrait[] = []
@@ -474,7 +471,9 @@ export class OpenCvChampionDetector {
           ringSectors: input.ringSectors,
           modelConfidence: input.modelConfidence,
         }
-        proposalsByTeam[input.team].push({
+        // A strong model box replaces the entire proposal. A connected
+        // component merged with terrain often has a displaced centroid.
+        const proposal: MarkerProposal = {
           team: input.team,
           centerX: input.centerX,
           centerY: input.centerY,
@@ -486,8 +485,9 @@ export class OpenCvChampionDetector {
           modelChampionKey: input.modelChampionKey,
           modelConfidence: input.modelConfidence,
           footprint,
-        })
-        footprints.push(footprint)
+        }
+        if (existing) teamProposals[existingIndex] = proposal
+        else teamProposals.push(proposal)
       }
       for (const team of ["ally", "enemy"] as const) {
         const mask = orInRange(this.cv, hsv, ringRanges[team], ringRanges.kernel)
@@ -699,6 +699,19 @@ export class OpenCvChampionDetector {
         } finally {
           safeDelete(allyMask, enemyMask)
         }
+
+        // Mixed ring colours can produce an opposing-team contour at the
+        // very same portrait. Keep independently recognized stacked boxes,
+        // but don't turn that contour into a second player's observation.
+        for (const team of ["ally", "enemy"] as const) {
+          const opponents = proposalsByTeam[team === "ally" ? "enemy" : "ally"]
+            .filter((proposal) => (proposal.modelConfidence ?? 0) >= STRONG_MODEL_CONFIDENCE)
+          proposalsByTeam[team] = proposalsByTeam[team].filter((proposal) =>
+            (proposal.modelConfidence ?? 0) >= STRONG_MODEL_CONFIDENCE ||
+            !opponents.some((opponent) =>
+              Math.hypot(proposal.centerX - opponent.centerX, proposal.centerY - opponent.centerY) <=
+                Math.min(proposal.footprint.diameterPx ?? 0, opponent.footprint.diameterPx ?? 0) * 0.2))
+        }
       }
 
       // Blitz jungle-route overlays draw many cyan circles and numbered camp
@@ -856,13 +869,13 @@ export class OpenCvChampionDetector {
           }
         }
       }
-      const retainedFootprints = new Set([
-        ...proposalsByTeam.ally,
-        ...proposalsByTeam.enemy,
-      ].map((proposal) => proposal.footprint))
-      const proposals = footprints.filter((footprint) => retainedFootprints.has(footprint))
-        .sort((a, b) => b.ringConfidence - a.ringConfidence ||
-        a.team.localeCompare(b.team) || a.center.y - b.center.y || a.center.x - b.center.x)
+      // The pipeline also uses these footprints to mask occluded camps. A
+      // busy frame must never push an accepted champion beyond the debug cap.
+      const proposals = [...proposalsByTeam.ally, ...proposalsByTeam.enemy]
+        .map((proposal) => proposal.footprint)
+        .sort((a, b) => Number(b.identityAccepted === true) - Number(a.identityAccepted === true) ||
+          b.ringConfidence - a.ringConfidence ||
+          a.team.localeCompare(b.team) || a.center.y - b.center.y || a.center.x - b.center.x)
         .slice(0, MAX_RETAINED_PROPOSALS)
       return { observations: observations.sort((a, b) => a.participantKey.localeCompare(b.participantKey)), proposals }
     } finally {

@@ -1,4 +1,7 @@
 import { publicAssetUrl } from "./assets"
+import { api } from "./api"
+import { loadDataDragonVersion } from "./ddragon"
+import { itemAsset } from "./items"
 
 const DDRAGON = "https://ddragon.leagueoflegends.com"
 const COMMUNITY = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global"
@@ -13,18 +16,13 @@ export interface GameAsset {
 
 export interface GameAssetCatalog {
   version: string
+  augmentSource?: "league_client" | "communitydragon"
   items: Record<number, GameAsset>
   augments: Record<number, GameAsset>
   abilities: Record<number, GameAsset[]>
 }
 
 export type AugmentRarity = "Silver" | "Gold" | "Prismatic"
-
-interface DDragonItem {
-  name?: string
-  description?: string
-  image?: { full?: string }
-}
 
 interface DDragonChampion {
   key?: string
@@ -47,6 +45,7 @@ interface CommunityAugment {
   nameTRA?: string
   name?: string
   descriptionTRA?: string
+  summaryDescription?: string
   description?: string
   iconPath?: string
   augmentSmallIconPath?: string
@@ -55,10 +54,13 @@ interface CommunityAugment {
 
 let catalogPromise: Promise<GameAssetCatalog> | undefined
 
-export function normalizeAugmentId(value: unknown): number | undefined {
+function normalizeCatalogId(value: unknown): number | undefined {
+  if (typeof value !== "number" && (typeof value !== "string" || !/^\d+$/.test(value))) return undefined
   const id = Number(value)
   return Number.isSafeInteger(id) && id > 0 ? id : undefined
 }
+
+export { normalizeCatalogId as normalizeAugmentId }
 
 /** Riot prefixes Cherry/Mayhem rarity enum values with `k` in game data. */
 export function normalizeAugmentRarity(value: unknown): AugmentRarity | undefined {
@@ -73,8 +75,12 @@ export function normalizeAugmentRarity(value: unknown): AugmentRarity | undefine
   return undefined
 }
 
+function nonEmptyString(value: unknown) {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined
+}
+
 function communityIcon(path?: string) {
-  if (!path) return ""
+  if (typeof path !== "string" || !path.trim()) return ""
   const normalized = path.replace(/^\/+/, "").toLowerCase()
   const assetIndex = normalized.indexOf("assets/")
   return `${COMMUNITY}/default/${assetIndex >= 0 ? normalized.slice(assetIndex + 7) : normalized}`
@@ -82,6 +88,8 @@ function communityIcon(path?: string) {
 
 export function itemIconUrl(itemId?: number, version = "latest") {
   if (!itemId) return publicAssetUrl("recall-icon.png")
+  const bundled = itemAsset(itemId)
+  if (!bundled.fallback) return bundled.iconUrl
   return version === "latest"
     ? publicAssetUrl("recall-icon.png")
     : `${DDRAGON}/cdn/${version}/img/item/${itemId}.png`
@@ -125,82 +133,92 @@ export function playbackWorldObjectiveIconUrl(
 export const timelineKillIconUrl = () => publicAssetUrl("game-data/ui/timeline-kill.png")
 export const aramPoroIconUrl = () => publicAssetUrl("game-data/ui/aram-poro.png")
 
+async function fetchCatalog<T>(url: string): Promise<T | undefined> {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(6_000) })
+    if (response.ok) return await response.json() as T
+  } catch {
+    // Game reviews must remain usable when a CDN or network is unavailable.
+  }
+  return undefined
+}
+
+async function clientCatalog<T>(
+  read: () => Promise<unknown>,
+  filename: string,
+): Promise<{ rows: T[]; source: "league_client" | "communitydragon" }> {
+  // A connected League client has the current mode-specific assets even when
+  // a public mirror is behind. Older clients may omit either catalog.
+  const validRows = (rows: unknown): T[] => Array.isArray(rows)
+    ? rows.filter((row) => row && typeof row === "object" && normalizeCatalogId(row.id) !== undefined)
+    : []
+  const local = validRows(await Promise.resolve().then(read).catch(() => undefined))
+  if (local.length) return { rows: local, source: "league_client" }
+  const rows = validRows(await fetchCatalog<unknown>(`${COMMUNITY}/en_gb/v1/${filename}.json`))
+  return { rows, source: "communitydragon" }
+}
+
+async function loadCatalog(): Promise<GameAssetCatalog> {
+  const patch = loadDataDragonVersion()
+  const [clientItems, augmentData, version, championData] = await Promise.all([
+    clientCatalog<CommunityItem>(api.getClientItems, "items"),
+    clientCatalog<CommunityAugment>(api.getClientAugments, "cherry-augments"),
+    patch,
+    patch.then((version) => fetchCatalog<{ data?: Record<string, DDragonChampion> }>(
+      `${DDRAGON}/cdn/${version}/data/en_US/championFull.json`,
+    )),
+  ])
+  const items: Record<number, GameAsset> = {}
+  const augments: Record<number, GameAsset> = {}
+  const abilities: Record<number, GameAsset[]> = {}
+  for (const item of clientItems.rows) {
+    const itemId = normalizeCatalogId(item.id)
+    if (itemId === undefined) continue
+    const bundled = itemAsset(itemId)
+    items[itemId] = {
+      name: nonEmptyString(item.name) ?? bundled.name,
+      description: nonEmptyString(item.description),
+      icon: bundled.fallback ? communityIcon(item.iconPath) || itemIconUrl(itemId, version) : bundled.iconUrl,
+    }
+  }
+  for (const augment of augmentData.rows) {
+    const augmentId = normalizeCatalogId(augment.id)
+    if (augmentId === undefined) continue
+    augments[augmentId] = {
+      name: nonEmptyString(augment.nameTRA) ?? nonEmptyString(augment.name) ?? `Augment ${augmentId}`,
+      description: nonEmptyString(augment.descriptionTRA) ?? nonEmptyString(augment.summaryDescription) ??
+        nonEmptyString(augment.description),
+      icon: communityIcon(augment.augmentSmallIconPath) || communityIcon(augment.iconPath),
+      rarity: normalizeAugmentRarity(augment.rarity),
+    }
+  }
+  for (const champion of Object.values(championData?.data ?? {})) {
+    const championId = Number(champion?.key)
+    if (!Number.isSafeInteger(championId) || championId <= 0 || !Array.isArray(champion.spells)) continue
+    abilities[championId] = champion.spells.map((spell, index) => {
+      const icon = nonEmptyString(spell?.image?.full)
+      return {
+        name: nonEmptyString(spell?.name) ?? `Ability ${index + 1}`,
+        description: nonEmptyString(spell?.description),
+        icon: icon
+          ? `${DDRAGON}/cdn/${version}/img/spell/${encodeURIComponent(icon)}`
+          : publicAssetUrl("recall-icon.png"),
+      }
+    })
+  }
+  return { version, items, augments, abilities, augmentSource: augmentData.source }
+}
+
 export function loadGameAssets(): Promise<GameAssetCatalog> {
-  catalogPromise ??= (async () => {
-    let version = "latest"
-    const items: Record<number, GameAsset> = {}
-    const augments: Record<number, GameAsset> = {}
-    const abilities: Record<number, GameAsset[]> = {}
-    try {
-      const versions = await fetch(`${DDRAGON}/api/versions.json`).then(
-        (response) => response.ok ? response.json() as Promise<string[]> : [],
-      )
-      version = versions[0] ?? version
-      const [itemData, championData] = await Promise.all([
-        fetch(`${DDRAGON}/cdn/${version}/data/en_US/item.json`).then((response) => response.ok
-          ? response.json() as Promise<{ data?: Record<string, DDragonItem> }>
-          : Promise.resolve({} as { data?: Record<string, DDragonItem> })),
-        fetch(`${DDRAGON}/cdn/${version}/data/en_US/championFull.json`).then((response) => response.ok
-          ? response.json() as Promise<{ data?: Record<string, DDragonChampion> }>
-          : Promise.resolve({} as { data?: Record<string, DDragonChampion> })),
-      ])
-      for (const [id, item] of Object.entries(itemData.data ?? {})) {
-        items[Number(id)] = {
-          name: item.name ?? `Item ${id}`,
-          description: item.description,
-          icon: `${DDRAGON}/cdn/${version}/img/item/${item.image?.full ?? `${id}.png`}`,
-        }
+  if (!catalogPromise) {
+    const pending = loadCatalog()
+    catalogPromise = pending
+    void pending.then((catalog) => {
+      if (!Object.keys(catalog.augments).length || !Object.keys(catalog.items).length ||
+          !Object.keys(catalog.abilities).length) {
+        if (catalogPromise === pending) catalogPromise = undefined
       }
-      for (const champion of Object.values(championData.data ?? {})) {
-        const championId = Number(champion.key)
-        if (!Number.isSafeInteger(championId) || championId <= 0) continue
-        abilities[championId] = (champion.spells ?? []).map((spell, index) => ({
-          name: spell.name ?? `Ability ${index + 1}`,
-          description: spell.description,
-          icon: spell.image?.full
-            ? `${DDRAGON}/cdn/${version}/img/spell/${spell.image.full}`
-            : publicAssetUrl("recall-icon.png"),
-        }))
-      }
-    } catch {
-      // The review remains usable offline and falls back to stable asset URLs.
-    }
-    try {
-      const clientItems = await fetch(
-        `${COMMUNITY}/en_gb/v1/items.json`,
-      ).then((response) => response.ok ? response.json() as Promise<CommunityItem[]> : [])
-      for (const item of clientItems) {
-        const itemId = Number(item.id)
-        if (!Number.isSafeInteger(itemId) || itemId <= 0 || items[itemId]) continue
-        items[itemId] = {
-          name: item.name ?? `Item ${itemId}`,
-          description: item.description,
-          icon: communityIcon(item.iconPath) || publicAssetUrl("recall-icon.png"),
-        }
-      }
-    } catch {
-      // Mode-specific items still have readable IDs when the client catalog is offline.
-    }
-    try {
-      const augmentData = await fetch(
-        `${COMMUNITY}/en_gb/v1/cherry-augments.json`,
-      ).then((response) => response.ok
-        ? response.json() as Promise<CommunityAugment[]>
-        : [])
-      for (const augment of augmentData) {
-        const augmentId = normalizeAugmentId(augment.id)
-        if (augmentId === undefined) continue
-        augments[augmentId] = {
-          name: augment.nameTRA ?? augment.name ?? `Augment ${augmentId}`,
-          description: augment.descriptionTRA ?? augment.description,
-          icon: communityIcon(augment.augmentSmallIconPath ?? augment.iconPath),
-          rarity: normalizeAugmentRarity(augment.rarity),
-        }
-      }
-    } catch {
-      // IDs and capture completeness still render when the catalog is unavailable.
-    }
-    return { version, items, augments, abilities }
-  })()
+    }, () => { if (catalogPromise === pending) catalogPromise = undefined })
+  }
   return catalogPromise
 }

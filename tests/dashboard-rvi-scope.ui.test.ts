@@ -3,6 +3,7 @@
 import { flushPromises, mount } from "@vue/test-utils"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import DashboardPage from "../src/pages/DashboardPage.vue"
+import { displayTimezone, setDisplayTimezone } from "../src/helpers/display-time"
 import type { PerformanceProfile, StatsSummary } from "../src/types/stats"
 
 const apiMocks = vi.hoisted(() => ({
@@ -10,6 +11,7 @@ const apiMocks = vi.hoisted(() => ({
   getMatches: vi.fn(),
   getRankedChampions: vi.fn(),
   getProfile: vi.fn(),
+  getProfileTrend: vi.fn(),
   listChallenges: vi.fn(),
   getRankedHistory: vi.fn(),
   getRviProfile: vi.fn(),
@@ -63,14 +65,116 @@ function mountDashboard() {
 
 describe("Dashboard RVI scope", () => {
   beforeEach(() => {
+    vi.clearAllMocks()
     apiMocks.getSummary.mockResolvedValue(summary)
     apiMocks.getMatches.mockResolvedValue([])
     apiMocks.getRankedChampions.mockResolvedValue({
       ranked: [], earlySignals: [], best: [], worst: [],
     })
     apiMocks.getProfile.mockResolvedValue({ challenges: null, ranked: null, mastery: [] })
+    apiMocks.getProfileTrend.mockResolvedValue([])
     apiMocks.listChallenges.mockResolvedValue([])
     apiMocks.getRankedHistory.mockResolvedValue([])
+  })
+
+  it("includes the first ranked change after midnight and rolls the day over while open", async () => {
+    const midnight = new Date(2026, 11, 12).getTime()
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    vi.setSystemTime(midnight - 1_000)
+    apiMocks.getRankedHistory.mockResolvedValue([
+      { queue: "JADE_RANKED", points: [
+        { recordedAt: midnight - 90_000_000, points: 1040 },
+        { recordedAt: midnight - 2_000, points: 1063 },
+      ] },
+      { queue: "RANKED_TFT", points: [
+        { recordedAt: midnight - 3_000, points: 1200 },
+        { recordedAt: midnight - 2_000, points: 1400 },
+      ] },
+    ])
+    const wrapper = mountDashboard()
+    try {
+      await flushPromises()
+      const lp = () => wrapper.findAll(".reading").find((entry) => entry.text().includes("LP today"))!.get("dd").text()
+      expect(lp()).toBe("+23")
+      await vi.advanceTimersByTimeAsync(1_200)
+      await flushPromises()
+      expect(lp()).toBe("–")
+      expect(apiMocks.getSummary).toHaveBeenLastCalledWith({ sinceMs: midnight })
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    [Date.UTC(2026, 2, 8, 6), 23],
+    [Date.UTC(2026, 10, 1, 5), 25],
+  ])("reschedules the dashboard's current session in the selected timezone at %i", async (start, hours) => {
+    const prior = displayTimezone.value
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    vi.setSystemTime(start)
+    setDisplayTimezone("UTC")
+    const wrapper = mountDashboard()
+    try {
+      await flushPromises()
+      setDisplayTimezone("America/Chicago")
+      await flushPromises()
+      expect(apiMocks.getSummary).toHaveBeenLastCalledWith({ sinceMs: start })
+      await vi.advanceTimersByTimeAsync(hours * 3_600_000 - 1)
+      await flushPromises()
+      expect(apiMocks.getSummary).toHaveBeenLastCalledWith({ sinceMs: start })
+      await vi.advanceTimersByTimeAsync(100)
+      await flushPromises()
+      expect(apiMocks.getSummary).toHaveBeenLastCalledWith({ sinceMs: start + hours * 3_600_000 })
+    } finally {
+      wrapper.unmount()
+      setDisplayTimezone(prior)
+      vi.useRealTimers()
+    }
+  })
+
+  it("skips incomplete profile categories while preserving valid totals", async () => {
+    apiMocks.getProfileTrend.mockResolvedValue([
+      { recordedAt: Date.now() - 7 * 86_400_000, totalScore: 340 },
+      { recordedAt: Date.now(), totalScore: 355 },
+    ])
+    apiMocks.getProfile.mockResolvedValue({ challenges: {
+      overallLevel: "GOLD", totalScore: 355, percentile: 12,
+      categoryJson: JSON.stringify([null, {}, { category: "VETERANCY", current: 73, max: 150 }]),
+    } })
+    const wrapper = mountDashboard()
+    await flushPromises()
+    expect(wrapper.get(".overall").text()).toContain("355 points")
+    expect(wrapper.get(".overall").text()).toContain("+15 points since")
+    expect(wrapper.findAll(".category")).toHaveLength(1)
+    expect(wrapper.get(".category").text()).toContain("VETERANCY")
+    expect(wrapper.get(".category").text()).not.toContain("NaN")
+    wrapper.unmount()
+  })
+
+  it("keeps the archive available if the champion panel fails and retries without losing the scope", async () => {
+    apiMocks.getRankedChampions.mockRejectedValueOnce(new Error("Unavailable"))
+    apiMocks.getRviProfile.mockResolvedValue(profile(64))
+    const wrapper = mountDashboard()
+    await flushPromises()
+    expect(wrapper.find(".status-deck").exists()).toBe(true)
+    await wrapper.get('select[aria-label="RVI scope"]').setValue("allRift")
+    await wrapper.get('[role="alert"] button').trigger("click")
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain("64 · All Summoner's Rift")
+    wrapper.unmount()
+  })
+
+  it("lets a failed profile retry without switching the scope", async () => {
+    apiMocks.getRviProfile.mockRejectedValueOnce(new Error("Unavailable")).mockResolvedValueOnce(profile(58))
+    const wrapper = mountDashboard()
+    await flushPromises()
+    expect(wrapper.text()).toContain("RVI profile unavailable")
+    await wrapper.get(".rvi-panel .ui-empty-actions button").trigger("click")
+    await flushPromises()
+    expect(wrapper.text()).toContain("58 · Ranked Solo/Duo")
+    wrapper.unmount()
   })
 
   it("defaults to Solo/Duo and keeps its selector visible while loading and building", async () => {

@@ -28,6 +28,22 @@ export interface ActiveGameRecord {
   lifecycle: GameLifecycleSnapshot
 }
 
+/** Port 2999 has no match ID. Only a fresh gameflow response can authorize
+ * reuse of an interrupted session, including its timer and roster. */
+export function confirmedGameJournal(
+  saved: ActiveGameRecord | undefined,
+  ownerPuuid: string,
+  current: LiveSession,
+): ActiveGameRecord | undefined {
+  if (!saved || saved.ownerPuuid !== ownerPuuid ||
+      current.phase !== "InProgress" || saved.session.phase !== "InProgress" ||
+      !Number.isSafeInteger(current.gameId) || !current.gameId || current.gameId < 1 ||
+      current.gameId !== saved.session.gameId || current.gameId !== saved.lifecycle.gameId) {
+    return undefined
+  }
+  return saved
+}
+
 function durableSession(session: LiveSession): LiveSession {
   const { game: _game, ...metadata } = session
   return metadata
@@ -142,6 +158,22 @@ export class ActiveGameRepository {
   clear(ownerPuuid: string) {
     this.db.prepare("DELETE FROM active_game_sessions WHERE owner_puuid = ?")
       .run(ownerPuuid)
+  }
+
+  /** A crash can leave a running journal after history already has the
+   * finished match. Keep unresolved games, including other accounts. */
+  clearCompleted(now = Date.now()) {
+    this.db.prepare(`
+      DELETE FROM active_game_sessions
+      WHERE EXISTS (
+        SELECT 1 FROM matches m
+        WHERE m.puuid = active_game_sessions.owner_puuid
+          AND m.game_id = active_game_sessions.game_id
+          AND m.played_at >= 0 AND m.duration_secs > 0
+          AND m.played_at + 1000 * m.duration_secs <= ?
+          AND (m.game_end_timestamp IS NULL OR m.game_end_timestamp <= ?)
+      )
+    `).run(now, now)
   }
 
   private fromRow(row?: ActiveGameRow): ActiveGameRecord | undefined {

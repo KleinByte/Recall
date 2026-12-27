@@ -6,6 +6,13 @@ import type {
 import { clamp, normalizedDistance } from "./contracts.js"
 
 const POINT_EPSILON = 0.0001
+export const DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE = 0.68
+
+// A compact run stores its minimum confidence. Keep weaker intervals separate
+// so one sample cannot hide otherwise visible observations on either side.
+function samePlaybackConfidenceBand(left: number, right: number) {
+  return (left >= DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE) === (right >= DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE)
+}
 
 export interface TimedPathPoint {
   timestamp: number
@@ -86,6 +93,7 @@ export function timedPathPoints(segment: PathSegment): TimedPathPoint[] {
   const exactTimes = segment.pointTimesMs
   const hasExactTimes = exactTimes?.length === segment.points.length &&
     exactTimes.every((timestamp, index) => Number.isFinite(timestamp) &&
+      timestamp >= segment.startTimeMs - 1 && timestamp <= segment.endTimeMs + 1 &&
       (index === 0 || timestamp >= exactTimes[index - 1]))
   const fractions = hasExactTimes ? undefined : cumulativePointFractions(segment.points)
   return segment.points.map((point, index) => ({
@@ -153,6 +161,11 @@ export function smoothTimedPath(
     for (let offset = -2; offset <= 2; offset += 1) {
       const neighbour = despiked[index + offset]
       if (!neighbour || Math.abs(neighbour.timestamp - sample.timestamp) > maximumGapMs * 2) continue
+      if (Math.abs(offset) === 2) {
+        const adjacent = offset < 0 ? previous : next
+        if (Math.abs(neighbour.timestamp - adjacent.timestamp) > maximumGapMs ||
+            normalizedDistance(neighbour.point, adjacent.point) > maximumNeighbourDistance) continue
+      }
       const weight = weights[offset + 2]
       x += neighbour.point.x * weight
       y += neighbour.point.y * weight
@@ -249,8 +262,10 @@ export function preparePathRuns(
     const previous = runs.at(-1)
     const previousPoint = previous?.points.at(-1)
     const continuous = Boolean(
-      previous && previous.kind === segment.kind && previousPoint &&
-      segment.startTimeMs - previousPoint.timestamp <= 1 &&
+      previous && previous.participantKey === segment.participantKey &&
+      previous.kind === segment.kind && previousPoint &&
+      (segment.kind !== "observed" || samePlaybackConfidenceBand(previous.confidence, segment.confidence)) &&
+      Math.abs(segment.startTimeMs - previousPoint.timestamp) <= 1 &&
       samePoint(previousPoint.point, points[0].point),
     )
     if (continuous) {
@@ -322,7 +337,9 @@ export function compactObservedPathSegments(segments: PathSegment[]) {
     const previous = compacted.at(-1)
     const previousPoint = previous?.points.at(-1)
     const canMerge = segment.kind === "observed" && previous?.kind === "observed" &&
+      previous.gameId === segment.gameId && previous.modelVersion === segment.modelVersion &&
       previous.participantKey === segment.participantKey &&
+      samePlaybackConfidenceBand(previous.confidence, segment.confidence) &&
       Math.abs(segment.startTimeMs - previous.endTimeMs) <= 1 &&
       previousPoint !== undefined && points[0] !== undefined &&
       samePoint(previousPoint, points[0].point)

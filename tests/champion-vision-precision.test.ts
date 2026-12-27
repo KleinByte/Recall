@@ -114,6 +114,7 @@ describe("champion marker precision", () => {
   it("requires portrait corroboration for weak model identities", () => {
     expect(modelIdentityScore(0.73, 0.14)).toBeGreaterThan(0.72)
     expect(modelIdentityScore(0.5, 0.14)).toBeLessThan(0.72)
+    expect(modelIdentityScore(0.5, 0.49)).toBe(0)
     expect(modelIdentityScore(0.2, 0.91)).toBeGreaterThan(0.9)
   })
 
@@ -303,6 +304,64 @@ describe("champion marker precision", () => {
         modelConfidence: expect.closeTo(0.91),
         identityAccepted: true,
       }))
+    } finally { detector.close() }
+  })
+
+  it("keeps the strongest box and its center when a ring and weaker box overlap", async () => {
+    const canvas = frame(100, 100, [8, 10, 12, 255])
+    drawMarker(canvas, frame(15, 15, [100, 100, 100, 255]), 46, 50, [20, 185, 250, 255])
+    const detector = new OpenCvChampionDetector(await loadOpenCv())
+    detector.setTemplates(["Garen", "Zac"].map((championName, index) =>
+      createChampionMarkerTemplate({
+        participantKey: `ally:${championName}`,
+        championName,
+        team: "ally",
+        isLocal: false,
+      }, patternedIcon(15, index))))
+    const box = { centerX: 50 / 99, centerY: 50 / 99, width: 0.2, height: 0.2 }
+    try {
+      const found = detector.detect({
+        frame: canvas,
+        gameId: 7,
+        gameTimeMs: 12_345,
+        learnedDetections: [
+          { ...box, championKey: "garen", championName: "Garen", confidence: 0.96 },
+          { ...box, championKey: "zac", championName: "Zac", confidence: 0.3 },
+        ],
+      })
+      expect(found.observations).toEqual([expect.objectContaining({
+        championName: "Garen",
+        position: { x: expect.closeTo(box.centerX), y: expect.closeTo(box.centerY) },
+      })])
+      expect(found.proposals).toContainEqual(expect.objectContaining({
+        modelConfidence: 0.96, identityAccepted: true,
+      }))
+    } finally { detector.close() }
+  })
+
+  it("does not assign a single overlapping portrait to both teams from ring colour alone", async () => {
+    const canvas = frame(100, 100, [8, 10, 12, 255])
+    const icon = patternedIcon(15)
+    drawMarker(canvas, icon, 50, 50, [255, 20, 20, 255])
+    const detector = new OpenCvChampionDetector(await loadOpenCv())
+    detector.setTemplates(["ally", "enemy"].map((team) => createChampionMarkerTemplate({
+      participantKey: team,
+      championName: team === "ally" ? "Garen" : "Zac",
+      team: team as "ally" | "enemy",
+      isLocal: false,
+    }, icon)))
+    const box = { centerX: 50 / 99, centerY: 50 / 99, width: 0.2, height: 0.2 }
+    const ally = { ...box, championKey: "garen", championName: "Garen", confidence: 0.96 }
+    const enemy = { ...box, championKey: "zac", championName: "Zac", confidence: 0.86 }
+    try {
+      const single = detector.detect({
+        frame: canvas, gameId: 7, gameTimeMs: 12_345, learnedDetections: [ally],
+      })
+      expect(single.observations.map((observation) => observation.team)).toEqual(["ally"])
+      const stacked = detector.detect({
+        frame: canvas, gameId: 7, gameTimeMs: 12_595, learnedDetections: [ally, enemy],
+      })
+      expect(stacked.observations.map((observation) => observation.team)).toEqual(["ally", "enemy"])
     } finally { detector.close() }
   })
 

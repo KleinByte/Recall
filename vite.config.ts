@@ -17,6 +17,25 @@ const mainProcessExternals = [
 const rendererEntryBudgetBytes = 250 * 1024
 const minimapTrainingGlob = "**/.minimap-training/**"
 
+/** Reuse the vision portrait bank in offline history, charts and map playback. */
+function championPortraits(): Plugin {
+  return {
+    name: "recall-champion-portraits",
+    apply: "build",
+    generateBundle() {
+      const root = "resources/champion-portraits"
+      const manifest = JSON.parse(fs.readFileSync(`${root}/manifest.json`, "utf8"))
+      for (const portrait of manifest.champions) {
+        this.emitFile({
+          type: "asset",
+          fileName: `game-data/champion-icons/${portrait.id}.png`,
+          source: fs.readFileSync(`${root}/${portrait.file}`),
+        })
+      }
+    },
+  }
+}
+
 function rendererEntryBudget(): Plugin {
   return {
     name: "recall-renderer-entry-budget",
@@ -50,6 +69,7 @@ export default defineConfig(({ command }) => {
     base: isServe ? "/" : "./",
     plugins: [
       vue(),
+      championPortraits(),
       rendererEntryBudget(),
       electron({
         main: {

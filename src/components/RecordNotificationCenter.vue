@@ -4,6 +4,7 @@ import { FontAwesomeIcon } from "@fortawesome/vue-fontawesome"
 import { faBell } from "@fortawesome/free-solid-svg-icons"
 import { Button as UiButton, EmptyState, Surface } from "./ui"
 import { formatRecordValue } from "../helpers/format"
+import { formatDisplayTime } from "../helpers/display-time"
 import type { RecordNotification } from "../types/notifications"
 
 const props = defineProps<{ notifications: RecordNotification[] }>()
@@ -27,7 +28,7 @@ function openRecord(gameId: number) {
 }
 
 function timestamp(value: number) {
-  return new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(value)
+  return formatDisplayTime(value, { hour: "numeric", minute: "2-digit" })
 }
 </script>
 

@@ -5,6 +5,7 @@ import TempoGauge from "../components/TempoGauge.vue"
 import EmptyState from "../components/ui/EmptyState.vue"
 import PageHeader from "../components/ui/PageHeader.vue"
 import { api } from "../helpers/api"
+import { compareAugments } from "../helpers/augment-ranking"
 import { useApiEvents } from "../helpers/use-api-events"
 import {
   championIconUrl,
@@ -14,6 +15,7 @@ import {
   formatPercent,
 } from "../helpers/format"
 import { recallGradeFromRecallScore } from "../shared/recall-grade"
+import { hasLiveTeams, isMayhemMatch, liveEstimateMode } from "../shared/league-queues"
 import {
   itemIconUrl,
   loadGameAssets,
@@ -30,6 +32,7 @@ import type {
 const props = defineProps<{
   champions: Champion[] | null
   aramStats: AramStats | null
+  aramModifiedAt?: number
 }>()
 const events = useApiEvents()
 
@@ -75,13 +78,14 @@ async function loadRecommendations(force = false) {
   const signature = `${live.value.mode ?? "none"}:${ids.slice().sort((a, b) => a - b).join(",")}:${objective.value}`
   if (!force && signature === recommendationSignature) return
   recommendationSignature = signature
+  const revision = ++recommendationRevision
+  recommendations.value = []
 
   if (!live.value.mode || ids.length === 0) {
-    recommendations.value = []
+    loading.value = false
     return
   }
 
-  const revision = ++recommendationRevision
   loading.value = true
   try {
     const result = await api.getChampionRecommendations(
@@ -107,7 +111,8 @@ function liveChampionFor(session: LiveSession) {
 }
 
 function isMayhemSession(session: LiveSession) {
-  return session.mode === "mayhem" || session.game?.gameMode?.startsWith("KIWI") === true
+  return liveEstimateMode(session.game, session) === "aram" &&
+    (session.mode === "mayhem" || isMayhemMatch(session) || isMayhemMatch(session.game))
 }
 
 async function loadAugmentHistory(force = false) {
@@ -115,16 +120,17 @@ async function loadAugmentHistory(force = false) {
   const signature = `${isMayhemSession(live.value)}:${championId}`
   if (!force && signature === augmentSignature) return
   augmentSignature = signature
+  const revision = ++augmentRevision
+  augmentHistory.value = []
 
   if (!isMayhemSession(live.value) || championId <= 0) {
-    augmentHistory.value = []
+    augmentLoading.value = false
     return
   }
 
-  const revision = ++augmentRevision
   augmentLoading.value = true
   try {
-    const summaries = await api.getOwnerAugmentSummaries(undefined, championId)
+    const summaries = await api.getOwnerAugmentSummaries(undefined, championId, "mayhem")
     if (revision === augmentRevision) augmentHistory.value = summaries
   } catch {
     if (revision === augmentRevision) {
@@ -142,11 +148,21 @@ async function update(next: LiveSession) {
 }
 
 onMounted(async () => {
-  const stored = await api.getRecommendationObjective()
-  if (stored) objective.value = stored
+  let updated = false
+  events.on("live:updated", (next: LiveSession) => {
+    updated = true
+    void update(next)
+  })
+  events.on("challenges:pins-updated", () => void loadRecommendations(true))
+  events.on("challenges:updated", () => void loadRecommendations(true))
   void loadGameAssets().then((result) => { assets.value = result })
-  await update(await api.getLiveSession())
-  events.on("live:updated", (next: LiveSession) => void update(next))
+  const [stored, initial] = await Promise.all([
+    api.getRecommendationObjective().catch(() => undefined),
+    api.getLiveSession(),
+  ])
+  if (stored) objective.value = stored
+  if (!updated) await update(initial)
+  else await loadRecommendations()
 })
 
 const localPlayer = computed(() =>
@@ -256,8 +272,8 @@ function choiceReasons(id: number) {
 }
 
 const selectedModifiers = computed<ChampionStats | undefined>(() => {
-  const selected = champion(localChampionId.value)
-  return selected ? props.aramStats?.[selected.alias] : undefined
+  if (live.value.mode !== "aram") return undefined
+  return props.aramStats?.[localChampionId.value]
 })
 
 const modifierChips = computed(() => {
@@ -271,7 +287,9 @@ const modifierChips = computed(() => {
     { label: "Shielding", value: value.aramShielding, text: percent(value.aramShielding), bad: value.aramShielding < 0 },
     { label: "Ability haste", value: value.aramAbilityHaste, text: `${value.aramAbilityHaste > 0 ? "+" : ""}${value.aramAbilityHaste}`, bad: value.aramAbilityHaste < 0 },
     { label: "Tenacity", value: value.aramTenacity, text: percent(value.aramTenacity), bad: value.aramTenacity < 0 },
-  ].filter((entry) => entry.value !== 0)
+    { label: "Attack speed", value: value.aramAttackSpeed, text: percent(value.aramAttackSpeed), bad: value.aramAttackSpeed < 0 },
+    { label: "Energy regen", value: value.aramEnergyRegen, text: percent(value.aramEnergyRegen), bad: value.aramEnergyRegen < 0 },
+  ].filter((entry) => Number.isFinite(entry.value) && entry.value !== 0)
 })
 
 async function changeObjective() {
@@ -280,8 +298,12 @@ async function changeObjective() {
   await loadRecommendations(true)
 }
 
+function liveScore(player: LiveGamePlayer | undefined, key: "kills" | "deaths" | "assists" | "creepScore") {
+  return !player || player.missingScores?.includes(key) ? "—" : player.scores[key]
+}
+
 function playerKda(player: LiveGamePlayer) {
-  return `${player.scores.kills}/${player.scores.deaths}/${player.scores.assists}`
+  return (["kills", "deaths", "assists"] as const).map((key) => liveScore(player, key)).join("/")
 }
 
 function playerItems(player: LiveGamePlayer) {
@@ -298,29 +320,19 @@ const localLivePlayer = computed(() =>
 )
 const activeChampionId = computed(() => liveChampionFor(live.value))
 const mayhemLive = computed(() => isMayhemSession(live.value))
-const augmentRecommendationScore = (summary: OwnerAugmentSummary) => {
-  const confidence = Math.min(1, summary.games / 8)
-  return (summary.averageGrade ?? -0.25) * confidence - (1 - confidence) * 0.08
-}
 const bestAugments = computed(() => [...augmentHistory.value]
-  .sort((left, right) =>
-    augmentRecommendationScore(right) - augmentRecommendationScore(left) ||
-    right.games - left.games ||
-    right.damagePerMinute - left.damagePerMinute,
-  )
+  .sort(compareAugments)
   .slice(0, 4))
-const teamScore = computed(() =>
-  live.value.game?.allies.reduce(
-    (sum, player) => sum + player.scores.kills,
-    0,
-  ) ?? 0,
-)
-const enemyScore = computed(() =>
-  live.value.game?.enemies.reduce(
-    (sum, player) => sum + player.scores.kills,
-    0,
-  ) ?? 0,
-)
+const separateTeams = computed(() => live.value.game && hasLiveTeams(live.value.game, live.value))
+const scoreboard = computed(() => {
+  const game = live.value.game
+  if (!game) return []
+  return separateTeams.value ? [game.allies, game.enemies] : [[...game.allies, ...game.enemies]]
+})
+function teamScore(players: LiveGamePlayer[]) {
+  if (players.some((player) => player.missingScores?.includes("kills"))) return "—"
+  return players.reduce((sum, player) => sum + player.scores.kills, 0)
+}
 const recentEvents = computed(() =>
   [...(live.value.game?.events ?? [])]
     .filter((event) =>
@@ -330,7 +342,8 @@ const recentEvents = computed(() =>
     .slice(0, 8),
 )
 
-const analysis = computed(() => live.value.game?.analysis)
+const analysis = computed(() => liveEstimateMode(live.value.game, live.value) === "unsupported"
+  ? undefined : live.value.game?.analysis)
 const allyResourceShare = computed(() => {
   const resources = analysis.value?.resources
   if (!resources) return 50
@@ -529,7 +542,10 @@ function eventLabel(name: string) {
               </span>
             </div>
             <p v-else-if="live.mode === 'aram'" class="muted small">
-              No ARAM balance modifiers found for this champion.
+              {{ selectedModifiers ? "No ARAM modifiers listed." : "ARAM balance data unavailable." }}
+            </p>
+            <p v-if="selectedModifiers && aramModifiedAt" class="muted small">
+              League Wiki · {{ new Date(aramModifiedAt).toLocaleDateString() }}
             </p>
           </template>
         </section>
@@ -604,8 +620,9 @@ function eventLabel(name: string) {
     <template v-else>
       <section v-if="live.game" class="live-summary">
         <article class="metric-card score">
-          <span>Team score</span>
-          <strong>{{ teamScore }} <i>–</i> {{ enemyScore }}</strong>
+          <span>{{ separateTeams ? "Team score" : "Players" }}</span>
+          <strong v-if="separateTeams">{{ teamScore(live.game.allies) }} <i>–</i> {{ teamScore(live.game.enemies) }}</strong>
+          <strong v-else>{{ live.game.allies.length + live.game.enemies.length }}</strong>
         </article>
         <article class="metric-card">
           <span>Game time</span>
@@ -617,15 +634,15 @@ function eventLabel(name: string) {
         </article>
         <article class="metric-card">
           <span>CS</span>
-          <strong>{{ localLivePlayer?.scores.creepScore ?? "—" }}</strong>
+          <strong>{{ liveScore(localLivePlayer, "creepScore") }}</strong>
         </article>
         <article class="metric-card">
           <span>Current gold</span>
-          <strong>{{ Math.round(live.game.activePlayer?.currentGold ?? 0).toLocaleString() }}</strong>
+          <strong>{{ live.game.activePlayer?.currentGold == null ? "—" : Math.round(live.game.activePlayer.currentGold).toLocaleString() }}</strong>
         </article>
         <article class="metric-card">
           <span>Level</span>
-          <strong>{{ localLivePlayer?.level ?? live.game.activePlayer?.level ?? "—" }}</strong>
+          <strong>{{ localLivePlayer?.level || live.game.activePlayer?.level || "—" }}</strong>
         </article>
       </section>
 
@@ -722,11 +739,11 @@ function eventLabel(name: string) {
             <span class="freshness">Updated live</span>
           </div>
           <div
-            v-for="(team, teamIndex) in [live.game.allies, live.game.enemies]"
+            v-for="(team, teamIndex) in scoreboard"
             :key="teamIndex"
             class="live-team"
           >
-            <h3>{{ teamIndex === 0 ? "Your team" : "Opponents" }}</h3>
+            <h3>{{ !separateTeams ? "All players" : teamIndex === 0 ? "Your team" : "Opponents" }}</h3>
             <article
               v-for="player in team"
               :key="`${player.team}-${player.riotId}-${player.championName}`"
@@ -746,7 +763,7 @@ function eventLabel(name: string) {
                 </span>
               </div>
               <strong class="live-kda">{{ playerKda(player) }}</strong>
-              <span class="live-cs">{{ player.scores.creepScore }} CS</span>
+              <span class="live-cs">{{ liveScore(player, "creepScore") }} CS</span>
               <div class="live-items">
                 <img
                   v-for="item in playerItems(player)"

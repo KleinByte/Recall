@@ -119,6 +119,15 @@ async function animationSample(page: Page, selector: string, name: string) {
   }, name)
 }
 
+// A CSS animation can be running before its first compositor frame. Sample
+// within the phase and demand actual forward motion on both native windows.
+async function expectMotion(page: Page, selector: string, name: string, initialTime: number) {
+  await expect.poll(
+    async () => (await animationSample(page, selector, name)).currentTime,
+    { message: name + " must advance", intervals: [35, 50, 75, 100], timeout: 1_300 },
+  ).toBeGreaterThan(initialTime)
+}
+
 test("Tempo motion advances on the Live page and locked Alt+T overlay", async () => {
   const userData = await mkdtemp(path.join(os.tmpdir(), "recall-overlay-e2e-"))
   const environment = { ...process.env }
@@ -167,13 +176,7 @@ test("Tempo motion advances on the Live page and locked Alt+T overlay", async ()
       "master-rupture",
     )
     expect(mainRuptureBefore.playState).toBe("running")
-    await main.waitForTimeout(220)
-    const mainRuptureAfter = await animationSample(
-      main,
-      ".master-rupture",
-      "master-rupture",
-    )
-    expect(mainRuptureAfter.currentTime).toBeGreaterThan(mainRuptureBefore.currentTime)
+    await expectMotion(main, ".master-rupture", "master-rupture", mainRuptureBefore.currentTime)
 
     await expect(main.locator(".tempo-gauge.tier-master.phase-burning")).toBeVisible()
     const mainOrbitBefore = await animationSample(main, ".halo-band-orbit", "orbit-spin")
@@ -183,9 +186,7 @@ test("Tempo motion advances on the Live page and locked Alt+T overlay", async ()
       reducedMotion: false,
     })
     expect(mainOrbitBefore.currentTime).toBeGreaterThanOrEqual(0)
-    await main.waitForTimeout(220)
-    const mainOrbitAfter = await animationSample(main, ".halo-band-orbit", "orbit-spin")
-    expect(mainOrbitAfter.currentTime).toBeGreaterThan(mainOrbitBefore.currentTime)
+    await expectMotion(main, ".halo-band-orbit", "orbit-spin", mainOrbitBefore.currentTime)
 
     await publishLiveSession(application, "main", stableSession)
     await expect(main.locator(".tempo-gauge.tier-master.phase-discharging")).toBeVisible()
@@ -201,16 +202,7 @@ test("Tempo motion advances on the Live page and locked Alt+T overlay", async ()
       reducedMotion: false,
       visibilityState: "visible",
     })
-    await main.waitForTimeout(220)
-    const mainDischargeAfter = await animationSample(
-      main,
-      ".halo-band-orbit",
-      "orbit-retract",
-    )
-    expect(
-      mainDischargeAfter.currentTime,
-      JSON.stringify({ before: mainDischargeBefore, after: mainDischargeAfter }),
-    ).toBeGreaterThan(mainDischargeBefore.currentTime)
+    await expectMotion(main, ".halo-band-orbit", "orbit-retract", mainDischargeBefore.currentTime)
     expect(await main.locator(".titlebar-mark").evaluate((element) =>
       getComputedStyle(element, "::before").animationPlayState)).toBe("paused")
 
@@ -268,13 +260,7 @@ test("Tempo motion advances on the Live page and locked Alt+T overlay", async ()
       "master-rupture",
     )
     expect(overlayRuptureBefore.playState).toBe("running")
-    await overlay.waitForTimeout(220)
-    const overlayRuptureAfter = await animationSample(
-      overlay,
-      ".master-rupture",
-      "master-rupture",
-    )
-    expect(overlayRuptureAfter.currentTime).toBeGreaterThan(overlayRuptureBefore.currentTime)
+    await expectMotion(overlay, ".master-rupture", "master-rupture", overlayRuptureBefore.currentTime)
 
     await expect(overlay.locator(".tempo-gauge.tier-master.phase-burning")).toBeVisible()
     const overlayOrbitBefore = await animationSample(overlay, ".halo-band-orbit", "orbit-spin")
@@ -284,9 +270,7 @@ test("Tempo motion advances on the Live page and locked Alt+T overlay", async ()
       reducedMotion: false,
     })
     expect(overlayOrbitBefore.currentTime).toBeGreaterThanOrEqual(0)
-    await overlay.waitForTimeout(220)
-    const overlayOrbitAfter = await animationSample(overlay, ".halo-band-orbit", "orbit-spin")
-    expect(overlayOrbitAfter.currentTime).toBeGreaterThan(overlayOrbitBefore.currentTime)
+    await expectMotion(overlay, ".halo-band-orbit", "orbit-spin", overlayOrbitBefore.currentTime)
 
     await publishLiveSession(application, "overlay", stableSession)
     await expect(overlay.locator(".tempo-gauge.tier-master.phase-discharging")).toBeVisible()
@@ -302,16 +286,7 @@ test("Tempo motion advances on the Live page and locked Alt+T overlay", async ()
       reducedMotion: false,
       visibilityState: "visible",
     })
-    await overlay.waitForTimeout(220)
-    const overlayDischargeAfter = await animationSample(
-      overlay,
-      ".halo-band-orbit",
-      "orbit-retract",
-    )
-    expect(
-      overlayDischargeAfter.currentTime,
-      JSON.stringify({ before: overlayDischargeBefore, after: overlayDischargeAfter }),
-    ).toBeGreaterThan(overlayDischargeBefore.currentTime)
+    await expectMotion(overlay, ".halo-band-orbit", "orbit-retract", overlayDischargeBefore.currentTime)
 
     await overlay.emulateMedia({ reducedMotion: "reduce" })
     await expect(overlay.locator(".halo-band-orbit")).toHaveCSS("animation-name", "none")

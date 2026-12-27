@@ -90,7 +90,8 @@ const timeline = (): CompactTimeline => ({
 function richContext(): RecordContext {
   const mine = participant(1, 100, {
     kills: 18,
-    assists: 22,
+    deaths: 1,
+    assists: 12,
     goldEarned: 17_000,
     damageToChampions: 48_000,
     damageObjectives: 9_000,
@@ -111,7 +112,8 @@ function richContext(): RecordContext {
       gradeScore: 2.4,
       recallScore: 88.9,
       kills: 18,
-      assists: 22,
+      deaths: 1,
+      assists: 12,
       damageToChampions: 48_000,
       damageTaken: 41_000,
       damageSelfMitigated: 35_000,
@@ -147,6 +149,104 @@ function richContext(): RecordContext {
 }
 
 describe("expanded personal records", () => {
+  it("does not award a carry score when takedowns exceed the team's kills", () => {
+    const context = richContext()
+    expect(evaluateRecords([context]).some((record) => record.key === "carry_score")).toBe(true)
+    context.player!.assists += 1
+    expect(evaluateRecords([context]).some((record) => record.key === "carry_score")).toBe(false)
+  })
+
+  it("requires all owner deaths in the timeline before counting deathless stretches", () => {
+    const context = richContext()
+    const record = () => evaluateRecords([context]).find((row) => row.key === "longest_deathless")
+    expect(record()?.value).toBe(700)
+    context.match.deaths = 3
+    expect(record()).toBeUndefined()
+    context.player!.deaths = 3
+    expect(record()).toBeUndefined()
+    context.timeline!.events = []
+    expect(record()).toBeUndefined()
+    context.match.deaths = context.player!.deaths = 0
+    expect(record()?.value).toBe(1_200)
+  })
+
+  it("discards duplicate and out-of-bounds death timestamps", () => {
+    const context = richContext()
+    const record = () => evaluateRecords([context]).find((row) => row.key === "longest_deathless")
+    const death = context.timeline!.events.find((event) => event.targetId === 1)!
+    for (const timestamp of [-1, 1_200_001, Number.NaN]) {
+      death.timestamp = timestamp
+      expect(record()).toBeUndefined()
+    }
+    death.timestamp = 500_000
+    context.match.deaths = context.player!.deaths = 2
+    context.timeline!.events.push({ ...death })
+    expect(record()).toBeUndefined()
+  })
+
+  it("keeps player totals, but withholds team and opponent records from partial scoreboards", () => {
+    const context = richContext()
+    context.participants = [context.player!]
+    const keys = evaluateRecords([context]).map((record) => record.key)
+    expect(keys).toContain("damage")
+    for (const key of [
+      "damage_share", "gold_share", "objective_share", "team_damage_gap", "carry_score", "lane_cs_15",
+    ]) expect(keys).not.toContain(key)
+  })
+
+  it("derives rates from the actual duration and never from stale cached rates", () => {
+    const context = richContext()
+    context.match = { ...context.match, durationSecs: 1200, csPerMin: 999, goldPerMin: 99999 }
+    const records = evaluateRecords([context])
+    expect(records.find((record) => record.key === "gold_per_minute")?.value).toBe(850)
+    expect(records.find((record) => record.key === "cs_per_minute")?.value).toBe(6.9)
+    for (const [durationSecs, durationQuality] of [
+      [0, "invalid"], [46_000, "source_reported"], [1200, "inconsistent"],
+    ] as const) {
+      context.match = { ...context.match, durationSecs, durationQuality }
+      const invalid = evaluateRecords([context])
+      expect(invalid.some((record) => record.format === "per-minute")).toBe(false)
+      expect(invalid.some((record) => record.key === "longest_game")).toBe(false)
+      expect(invalid.some((record) => record.key === "fastest_win")).toBe(false)
+      expect(invalid.some((record) => record.key === "kills")).toBe(true)
+    }
+  })
+
+  it("requires a nearby frame and both matched players for lane leads", () => {
+    const context = richContext()
+    context.timeline!.frames.pop()
+    expect(evaluateRecords([context]).some((record) => record.key === "lane_gold_15")).toBe(false)
+    for (const frame of context.timeline!.frames) {
+      frame.participants = frame.participants.filter((participant) => participant.participantId !== 6)
+      frame.teamGoldComplete = false
+    }
+    const keys = evaluateRecords([context]).map((record) => record.key)
+    expect(keys).not.toContain("largest_personal_lead")
+    expect(keys).not.toContain("biggest_comeback")
+    expect(keys).not.toContain("lane_gold_10")
+  })
+
+  it("does not turn missing opponent gold or farm into a record, but counts observed zeros", () => {
+    const context = richContext()
+    const frames = context.timeline!.frames
+    for (const frame of frames) {
+      const rival = frame.participants[1]
+      rival.totalGold = 0
+      rival.minionsKilled = 0
+      rival.missingFields = ["totalGold", "minionsKilled"]
+    }
+    const keys = evaluateRecords([context]).map((record) => record.key)
+    expect(keys).not.toContain("largest_personal_lead")
+    expect(keys).not.toContain("lane_gold_15")
+    expect(keys).not.toContain("lane_cs_10")
+    frames[1].participants[1].missingFields = ["jungleMinionsKilled"]
+    expect(evaluateRecords([context]).some((record) => record.key === "lane_cs_10")).toBe(false)
+    frames[1].participants[1].missingFields = []
+    const observed = evaluateRecords([context])
+    expect(observed.find((record) => record.key === "lane_cs_10")?.value).toBe(78)
+    expect(observed.find((record) => record.key === "lane_gold_10")?.value).toBe(3_800)
+  })
+
   it("covers match, scoreboard, timeline, and mode-specific records without lobby placement", () => {
     const records = evaluateRecords([richContext()])
     const keys = records.map((record) => record.key)

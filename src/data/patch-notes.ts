@@ -21,6 +21,17 @@ function note(
 /** Shipped releases, newest first. */
 export const patchNotes: readonly PatchNoteRelease[] = [
   note(
+    "3.7.3",
+    "2026-12-27",
+    "League 26.24 and match review fixes",
+    "Recall now shows your connected client version and keeps more of your match review available offline.",
+    "Updates champion, item and rune data, including League Classic, and reads item and augment information from the connected client.",
+    "Keeps the playback cursor on the right match when history refreshes and restores saved timelines from retained game data.",
+    "Recovers minimap capture after layout changes and rejects conflicting champion markers.",
+    "Checks champion and queue eligibility for pinned challenges and refreshes progress from Settings.",
+    "Corrects per-minute stats, ranked progress and comparisons across play sessions. Existing match grades keep their original reference.",
+  ),
+  note(
     "3.7.2",
     "2026-08-26",
     "Resilient history startup",

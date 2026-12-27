@@ -6,39 +6,65 @@ import { useApiEvents } from "../helpers/use-api-events"
 import { championIconUrl, championNameById } from "../helpers/format"
 import type { Champion } from "../types/lol"
 import type { ChampionStatus } from "../types/stats"
+import type { LiveSession } from "../types/live"
 
 const props = defineProps<{ champions: Champion[] | null }>()
 const events = useApiEvents()
 
 const championId = ref<number | null>(null)
 const statuses = ref<ChampionStatus[]>([])
+let revision = 0
 
 async function refresh(id: number | null) {
-  if (id === null) {
-    statuses.value = []
-    return
-  }
-
+  const request = ++revision
+  statuses.value = []
+  if (id === null) return
   try {
-    statuses.value = await api.getChampionStatus(id)
+    const result = await api.getChampionStatus(id)
+    if (request === revision) statuses.value = result
   } catch {
-    statuses.value = []
+    if (request === revision) statuses.value = []
   }
 }
 
 onMounted(() => {
+  let receivedUpdate = false
+  let draftMode: string | undefined
+  function showDraft(live: LiveSession) {
+    const local = live.allies.find((player) => player.cellId === live.localPlayerCellId)
+    const selected = live.phase === "ChampSelect"
+      ? local?.championId || local?.championPickIntent || null : null
+    const nextMode = live.gameMode ?? live.mode
+    if (selected === championId.value && draftMode !== nextMode) void refresh(selected)
+    draftMode = nextMode
+    championId.value = selected
+  }
+  events.on("live:updated", (live: LiveSession) => {
+    receivedUpdate = true
+    showDraft(live)
+  })
+  void api.getLiveSession().then((live) => {
+    if (!receivedUpdate) showDraft(live)
+  })
+  events.on("challenges:updated", () => void refresh(championId.value))
+  events.on("challenges:pins-updated", () => void refresh(championId.value))
   events.on("pick", (id: number | null) => {
+    receivedUpdate = true
     championId.value = id
   })
 
   // The banner belongs to champion select; once the game starts it has said
   // everything it can.
   events.on("game-start", () => {
+    receivedUpdate = true
     championId.value = null
   })
 
   events.on("lcu:status", (payload: { connected: boolean }) => {
-    if (!payload.connected) championId.value = null
+    if (!payload.connected) {
+      receivedUpdate = true
+      championId.value = null
+    }
   })
 })
 

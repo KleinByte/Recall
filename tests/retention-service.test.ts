@@ -17,6 +17,7 @@ describe("backup retention v2", () => {
     expect(proposal.mode).toBe("report_only")
     expect(proposal.delete.length).toBeGreaterThan(0)
     expect(proposal.reclaimableBytes).toBeGreaterThan(0)
+    expect(proposal.unfilledDailySlots).toBe(2)
   })
 
   it("never proposes a legacy, corrupt, manual, or newest healthy artifact", () => {
@@ -45,5 +46,16 @@ describe("backup retention v2", () => {
     ], 1, 1, now)
 
     expect(proposal.delete.map((entry) => entry.fileName)).toEqual(["old-update.db"])
+  })
+
+  it("honors an explicit user protection even on an otherwise automatic backup", () => {
+    const proposal = proposeBackupRetention([
+      { fileName: "new.db", createdAt: 40, reason: "daily", sizeBytes: 600_000_000,
+        integrity: "ok", protection: { kind: "none" } },
+      { fileName: "pinned.db", createdAt: 30, reason: "daily", sizeBytes: 600_000_000,
+        integrity: "ok", protection: { kind: "until_user_deletes" } },
+    ], 1)
+    expect(proposal.delete).toEqual([])
+    expect(proposal.keep).toContainEqual({ fileName: "pinned.db", reason: "user_protected" })
   })
 })

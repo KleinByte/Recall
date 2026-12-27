@@ -19,6 +19,7 @@ import type {
 } from "./contracts.js"
 import {
   evaluateMinimapVisualCv,
+  findMinimapOutlines,
   OpenCvMinimapLocator,
 } from "./opencv-calibration.js"
 import { OpenCvCampDetector } from "./opencv-camp-detector.js"
@@ -78,8 +79,18 @@ export class VisionPipeline {
     calibration?: MinimapCalibration
   }): VisionCalibrationResult {
     const cached = input.calibration
+    const outlines = findMinimapOutlines(input.frame, input.hints)
+    // A resized HUD still contains familiar map texture in the old crop. A
+    // visible change of frame geometry requires fresh full-frame validation.
+    const geometryChanged = cached && outlines.some(({ placement, rect }) => {
+      const prior = cached.minimapRect
+      const tolerance = Math.max(2, prior.width * 0.01)
+      return placement !== cached.placement ||
+        Math.abs(rect.x - prior.x) > tolerance || Math.abs(rect.y - prior.y) > tolerance ||
+        Math.abs(rect.width - prior.width) > tolerance
+    })
     if (cached && validateCalibration(cached, input.frame.width, input.frame.height) &&
-        calibrationMatchesHints(cached, input.hints)) {
+        !geometryChanged && calibrationMatchesHints(cached, input.hints)) {
       const source = frameToMat(this.cv, input.frame)
       try {
         const minimapMat = cropAndResize(
@@ -90,20 +101,25 @@ export class VisionPipeline {
           this.canonicalSize,
         )
         try {
-          return {
-            calibration: cached,
-            diagnostics: {
-              evaluatedCandidates: 0,
-              visuallyValidCandidates: 1,
-              bestScore: cached.confidence,
-              bestPlacement: cached.placement,
-            },
-            minimap: matToFrame(
-              minimapMat,
-              input.frame.capturedMonotonicMs,
-              input.frame.frameSequence,
-            ),
-            visual: evaluateMinimapVisualCv(this.cv, minimapMat),
+          // A saved crop can still fit the window after the HUD moves. If its
+          // pixels no longer look like the map, search this same frame again.
+          const visual = evaluateMinimapVisualCv(this.cv, minimapMat)
+          if (visual.valid) {
+            return {
+              calibration: cached,
+              diagnostics: {
+                evaluatedCandidates: 0,
+                visuallyValidCandidates: 1,
+                bestScore: cached.confidence,
+                bestPlacement: cached.placement,
+              },
+              minimap: matToFrame(
+                minimapMat,
+                input.frame.capturedMonotonicMs,
+                input.frame.frameSequence,
+              ),
+              visual,
+            }
           }
         } finally {
           minimapMat.delete()
@@ -113,7 +129,7 @@ export class VisionPipeline {
       }
     }
 
-    const located = this.locator.locate(input.frame, input.hints)
+    const located = this.locator.locate(input.frame, input.hints, outlines)
     return {
       ...located,
       diagnostics: this.locator.getDiagnostics(),
@@ -148,18 +164,21 @@ export class VisionPipeline {
       }
 
       const championStarted = performance.now()
-      const champion = this.champions.detect({
+      // Rejected frames must not seed identity continuity or adaptive camp
+      // templates, even though main will also discard their observations.
+      const usable = visual?.valid !== false
+      const champion = usable ? this.champions.detect({
         frame,
         rgba,
         gameId: input.gameId,
         gameTimeMs: input.gameTimeMs,
         learnedDetections: input.learned?.detections,
-      })
+      }) : { proposals: [], observations: [] }
       const championMs = performance.now() - championStarted + (input.learned?.inferenceMs ?? 0)
 
       let campObservations: VisionFrameResult["campObservations"] = []
       const campStarted = performance.now()
-      if (input.includeCamps) {
+      if (input.includeCamps && usable) {
         const occludedCampKeys = new Set<CampKey>()
         for (const camp of CAMP_BY_KEY.values()) {
           if (champion.proposals.some((proposal) =>
@@ -205,7 +224,9 @@ export class VisionPipeline {
       this.activeGameId = undefined
       this.champions.clearTemplates()
       this.camps.resetAdaptive()
+      return true
     }
+    return false
   }
 
   close() {

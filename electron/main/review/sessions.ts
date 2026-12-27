@@ -1,5 +1,6 @@
 import type { MatchRow, TrackedMode } from "../matches/types.js"
-import { groupTimedGames } from "../../../src/helpers/time-contract-core.js"
+import { canonicalPlayEndMs, groupTimedGames } from "../../../src/helpers/time-contract-core.js"
+import { terminatedMatch } from "../matches/eligibility.js"
 
 export type SessionBoundaryAction = "split" | "join"
 
@@ -18,9 +19,17 @@ export interface ReviewSession {
   lowestMatch?: MatchRow
   trend?: "improved" | "declined" | "stable"
   trendDelta?: number
+  trendUnit?: "recall_score" | "normal_score"
   modes: { mode: TrackedMode; games: number; wins: number }[]
   champions: { championId: number; games: number; wins: number }[]
   matches: MatchRow[]
+}
+
+export function comparableReviewGame(match: MatchRow) {
+  return match.isMatched !== 0 && match.durationSecs >= 300 &&
+    canonicalPlayEndMs(match) !== undefined && match.ownerEligibleForProgression !== 0 &&
+    match.durationQuality !== "invalid" && match.durationQuality !== "inconsistent" &&
+    !terminatedMatch(match)
 }
 
 export function buildSessions(
@@ -36,11 +45,17 @@ function summarizeSession(
   matches: MatchRow[],
   timing?: { kind: "analytical" | "unanalysable"; startAt?: number; endAt?: number; playTimeMs: number },
 ): ReviewSession {
-  const eligible = matches.filter((match) => match.durationSecs >= 300)
-  const graded = eligible.filter((match) => match.gradeScore !== undefined)
+  const eligible = matches.filter(comparableReviewGame)
+  const legacyGrades = eligible.filter((match) => Number.isFinite(match.gradeScore))
+  const scored = eligible.filter(({ recallScore }) =>
+    recallScore !== undefined && Number.isFinite(recallScore) && recallScore >= 0 && recallScore <= 100)
+  // Never average across the two scales. Retain legacy-only summaries for
+  // histories that predate the persisted 0–100 Recall Score.
+  const graded = scored.length ? scored : legacyGrades
+  const score = (row: MatchRow) => scored.length ? row.recallScore! : row.gradeScore!
   const modes = new Map<TrackedMode, { games: number; wins: number }>()
   const champions = new Map<number, { games: number; wins: number }>()
-  for (const match of matches) {
+  for (const match of eligible) {
     const mode = modes.get(match.mode) ?? { games: 0, wins: 0 }
     mode.games += 1
     mode.wins += match.win
@@ -50,19 +65,18 @@ function summarizeSession(
     champion.wins += match.win
     champions.set(match.championId, champion)
   }
-  const sortedGraded = [...graded].sort(
-    (a, b) => (b.gradeScore ?? 0) - (a.gradeScore ?? 0),
-  )
+  const sortedGraded = [...graded].sort((a, b) => score(b) - score(a))
   let trend: ReviewSession["trend"]
   let trendDelta: number | undefined
   if (graded.length >= 4) {
     const half = Math.floor(graded.length / 2)
     const average = (rows: MatchRow[]) =>
-      rows.reduce((sum, match) => sum + (match.gradeScore ?? 0), 0) / rows.length
+      rows.reduce((sum, match) => sum + score(match), 0) / rows.length
     trendDelta = average(graded.slice(half)) - average(graded.slice(0, half))
-    trend = trendDelta >= .25
+    const threshold = scored.length ? 10 : .25
+    trend = trendDelta >= threshold
       ? "improved"
-      : trendDelta <= -.25
+      : trendDelta <= -threshold
         ? "declined"
         : "stable"
   }
@@ -78,14 +92,15 @@ function summarizeSession(
     wins,
     losses: eligible.length - wins,
     winRate: eligible.length ? wins / eligible.length : 0,
-    avgGradeScore: graded.length
-      ? graded.reduce((sum, match) => sum + (match.gradeScore ?? 0), 0) / graded.length
+    avgGradeScore: legacyGrades.length
+      ? legacyGrades.reduce((sum, match) => sum + match.gradeScore!, 0) / legacyGrades.length
       : undefined,
     championCount: champions.size,
     bestMatch: sortedGraded[0],
     lowestMatch: sortedGraded.at(-1),
     trend,
     trendDelta,
+    trendUnit: trend ? (scored.length ? "recall_score" : "normal_score") : undefined,
     modes: [...modes].map(([mode, value]) => ({ mode, ...value })),
     champions: [...champions].map(([championId, value]) => ({ championId, ...value })),
     matches,

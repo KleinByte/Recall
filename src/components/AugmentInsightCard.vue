@@ -2,6 +2,7 @@
 import { computed } from "vue"
 import { recallGradeFromRecallScore } from "../shared/recall-grade"
 import { normalizeAugmentRarity } from "../helpers/game-assets"
+import { publicAssetUrl } from "../helpers/assets"
 import type { OwnerAugmentSummary } from "../types/review"
 
 const props = defineProps<{
@@ -18,6 +19,11 @@ const props = defineProps<{
 const tier = computed(() => recallGradeFromRecallScore(props.summary?.averageRecallScore) ?? "—")
 const rarity = computed(() => normalizeAugmentRarity(props.rarity))
 const rarityClass = computed(() => rarity.value?.toLowerCase() ?? "unknown")
+function showFallback(event: Event) {
+  const image = event.currentTarget as HTMLImageElement
+  const fallback = publicAssetUrl("recall-icon.png")
+  if (image.src !== fallback) image.src = fallback
+}
 const cleanDescription = computed(() => (props.description ?? "")
   .replaceAll(/<[^>]+>/g, " ")
   .replaceAll(/\s+/g, " ")
@@ -32,20 +38,21 @@ const cleanDescription = computed(() => (props.description ?? "")
   >
     <span v-if="rank" class="augment-rank">#{{ rank }}</span>
     <span class="augment-art">
-      <img :src="icon" :alt="name" />
+      <img :src="icon" :alt="name" @error="showFallback" />
     </span>
     <div class="augment-copy">
       <span class="augment-kicker">{{ rarity || "Augment" }}</span>
       <strong>{{ name }}</strong>
       <p v-if="cleanDescription && !compact">{{ cleanDescription }}</p>
       <div v-if="summary" class="augment-metrics">
-        <span><b>{{ summary.games }}</b> games</span>
+        <span><b>{{ summary.games }}</b> {{ summary.games === 1 ? "game" : "games" }}</span>
         <span><b>{{ summary.kda.toFixed(2) }}</b> KDA</span>
         <span><b>{{ Math.round(summary.damagePerMinute).toLocaleString() }}</b> DPM</span>
       </div>
       <span v-else class="augment-empty">No personal sample yet</span>
     </div>
-    <div class="augment-tier" :class="`grade-${tier[0]?.toLowerCase() || 'new'}`">
+    <div class="augment-tier" :class="`grade-${tier[0]?.toLowerCase() || 'new'}`"
+      :title="summary ? `${summary.gradedGames} of ${summary.games} games graded` : undefined">
       <small>Personal tier</small>
       <strong>{{ tier }}</strong>
     </div>

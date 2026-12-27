@@ -36,7 +36,8 @@ describe("performance and resource lifecycle", () => {
     expect(discovery).toContain("DISCOVERY_INTERVAL_MS = 10_000")
     expect(discovery).toContain("this.discovering")
     expect(discovery).toContain("clearInterval(this.discoveryTimer)")
-    expect(events).toContain("this.socket?.terminate()")
+    expect(events).toContain("this.socket.terminate()")
+    expect(events).toContain('this.socket.on("error", () => undefined)')
     expect(events).toContain("this.removeAllListeners()")
   })
 
@@ -82,29 +83,41 @@ describe("performance and resource lifecycle", () => {
     expect(dashboard).toContain('queueRefresh("ranked")')
     expect(dashboard).not.toContain('events.on("lcu:status"')
     expect(main).toContain('if (changed) broadcast(win, "profile:updated")')
-    expect(main).toContain('if (imported > 0 && state.status !== "running")')
+    expect(main).toContain("onDataChanged: () => { dataChanged = true }")
+    expect(main).toContain('if ((dataChanged || imported > 0) && state.status !== "running")')
     expect(main).not.toContain("imported >= 10")
   })
 
-  it("enriches retained timelines before freezing a direct Recall recipe cutover", () => {
+  it("enriches timelines before automatic mode freezes and direct Recall recipe cutovers", () => {
     const main = read("electron/main/index.ts")
     const sessionStart = main.indexOf("async function startSession(")
     const sessionEnd = main.indexOf("function stopSession", sessionStart)
     const startSession = main.slice(sessionStart, sessionEnd)
-    const start = main.indexOf("async function afterSync(")
+    const start = main.indexOf("async function publishSyncResult(")
     const end = main.indexOf("async function snapshotRanked", start)
     const afterSync = main.slice(start, end)
+    const freeze = main.slice(main.indexOf("async function ensureRecallFrozen("), main.indexOf("function getDataTrustService("))
+    const backfill = main.slice(main.indexOf("async function startRiotHistoryBackfill("), start)
 
     expect(main).toContain("if (needsDirectCutover && !win) return status")
     expect(startSession).toContain("getMatchGradingService().needsDirectCutover()")
-    expect(startSession.indexOf("startRiotHistoryBackfill(win, true)")).toBeLessThan(
-      startSession.indexOf("await runSync(win)"),
-    )
+    const importAt = startSession.indexOf("startRiotHistoryBackfill(win, restartHistoryForCutover(history)")
+    expect(importAt).toBeGreaterThan(-1)
+    expect(importAt).toBeLessThan(startSession.indexOf("await runSync(win)"))
+    expect(startSession).toContain("syncOnComplete: false")
+    expect(backfill).not.toContain("ensureRecallFrozen(")
+    expect(backfill).toContain("await runSync(win)")
+    expect(backfill).toContain("if (riotBackfillTask === task) riotBackfillTask = undefined")
     expect(afterSync.indexOf(".queueRecentMatches(")).toBeGreaterThan(-1)
     expect(afterSync.indexOf(".queueRecentMatches(")).toBeLessThan(
-      afterSync.indexOf("ensureRecallFrozen(win)"),
+      afterSync.indexOf("ensureRecallFrozen(win, { active, timelines })"),
     )
-    expect(afterSync).toContain("if (needsDirectCutover) await trackedTimelineTask")
+    expect(freeze.indexOf("await enrichment.timelines")).toBeGreaterThan(
+      freeze.indexOf("service.needsAutomaticReferenceUpdate(status)"),
+    )
+    expect(freeze.indexOf("await enrichment.timelines")).toBeLessThan(freeze.indexOf("createAsync("))
+    expect(freeze).toContain("session !== enrichment.active")
+    expect(freeze).toContain(".captureCandidates(owner, Number.MAX_SAFE_INTEGER, 1)")
     expect(afterSync).toContain("if (needsDirectCutover && riotBackfillTask)")
   })
 

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
+import { computed, onMounted, reactive, ref } from "vue"
+import MinimapTrackingStatus from "../components/MinimapTrackingStatus.vue"
 import {
   Button as UiButton,
   EmptyState,
@@ -10,8 +11,11 @@ import {
   Tabs as UiTabs,
 } from "../components/ui"
 import { api } from "../helpers/api"
+import { formatDisplayDateTime } from "../helpers/display-time"
+import { ARAM_SOURCE } from "../helpers/aram-balance"
 import { useApiEvents } from "../helpers/use-api-events"
 import { useCoalescedTask } from "../helpers/use-coalesced-task"
+import { useOverlayStatus } from "../helpers/use-overlay-status"
 import { updatePresentation } from "../helpers/update"
 import { modeLabel } from "../helpers/format"
 import type { UpdateStatus } from "../types/update"
@@ -28,14 +32,14 @@ const props = defineProps<{
   isColoredWhenDone: boolean
   showChampionNames: boolean
   connected: boolean
+  refreshAramStats: () => Promise<void>
+  aramModifiedAt?: number
 }>()
 const events = useApiEvents()
 
 const emit = defineEmits<{
   (event: "update:isColoredWhenDone", value: boolean): void
   (event: "update:showChampionNames", value: boolean): void
-  (event: "refetch"): void
-  (event: "refetch-aram-stats"): void
   (event: "view-patch-notes"): void
   (event: "install-update"): void
 }>()
@@ -43,20 +47,91 @@ const emit = defineEmits<{
 const meta = ref<StatsMeta | null>(null)
 const busy = ref(false)
 const message = ref("")
+const refreshingData = ref<"challenges" | "aram">()
+const dataMessage = ref("")
+
+async function refreshGameData(kind: "challenges" | "aram") {
+  if (refreshingData.value) return
+  refreshingData.value = kind
+  dataMessage.value = ""
+  try {
+    if (kind === "challenges") {
+      const result = await api.refreshChallenges()
+      if (result.unavailable) throw new Error("League challenges unavailable")
+      dataMessage.value = result.total
+        ? `Checked ${result.total} challenges. ${result.changed} updated.`
+        : "League has no challenge data yet. Try again after signing in."
+    } else {
+      await props.refreshAramStats()
+      dataMessage.value = "ARAM balance data refreshed."
+    }
+  } catch {
+    dataMessage.value = kind === "challenges"
+      ? "Couldn’t refresh challenges. Check that League is open and signed in."
+      : "Couldn’t refresh ARAM balance data. Check your connection and try again."
+  } finally {
+    refreshingData.value = undefined
+  }
+}
 const updateStatus = ref<UpdateStatus>({ kind: "checking" })
 const update = computed(() => updatePresentation(updateStatus.value))
 const riotApiKey = ref("")
 const riotKeyConfigured = ref(false)
 const riotKeyProtected = ref(false)
 const riotKeyMessage = ref("")
+const keyBusy = ref(false)
 const riotHistory = ref<RiotHistoryBackfillState>()
 const trust = ref<DataTrustReport>()
-const trustBusy = ref(false)
+const trustReading = ref(false)
+const trustError = ref("")
+const backupBusy = ref(false)
+let reportRevision = 0
 const cleanupPreview = ref<BackupCleanupPreview>()
 const cleanupMessage = ref("")
-const launchAtLogin = ref(true)
-const minimapTelemetryEnabled = ref(true)
 const isDevelopment = import.meta.env.DEV
+const preferenceError = ref("")
+
+function useSavedToggle(
+  initial: boolean,
+  read: () => Promise<boolean | undefined>,
+  save: (value: boolean) => Promise<boolean>,
+  available = true,
+) {
+  const toggle = reactive({ checked: initial, pending: true, change })
+  onMounted(async () => {
+    if (!available) return
+    try {
+      toggle.checked = (await read()) ?? initial
+    } catch {
+      preferenceError.value = "Couldn’t load a setting. Reopen Settings to try again."
+    } finally {
+      toggle.pending = false
+    }
+  })
+  async function change(event: Event) {
+    const input = event.target as HTMLInputElement
+    const requested = input.checked
+    input.checked = toggle.checked
+    if (toggle.pending || !available) return
+    toggle.pending = true
+    preferenceError.value = ""
+    try {
+      toggle.checked = await save(requested)
+      if (toggle.checked !== requested) preferenceError.value = "That setting isn’t available right now."
+    } catch {
+      preferenceError.value = "Couldn’t save that setting. Your previous choice is still shown."
+    } finally {
+      toggle.pending = false
+    }
+  }
+  return toggle
+}
+
+const login = useSavedToggle(true, api.getLaunchAtLogin, api.saveLaunchAtLogin)
+const telemetry = useSavedToggle(true, api.getMinimapTelemetryEnabled, api.saveMinimapTelemetryEnabled)
+const samples = useSavedToggle(false, api.getMinimapVisionDebugEnabled, api.saveMinimapVisionDebugEnabled, isDevelopment)
+const preview = useSavedToggle(false, api.getMinimapVisionDebugOverlayEnabled, api.saveMinimapVisionDebugOverlayEnabled, isDevelopment)
+const minimapTelemetryEnabled = computed(() => telemetry.checked && !telemetry.pending)
 const settingsTab = ref(
   import.meta.env.DEV && document.documentElement.dataset.showcaseScene === "cleanup"
     ? "data"
@@ -74,19 +149,22 @@ const settingsPanelTitle = computed(() => {
   if (settingsTab.value === "gameplay") return "Gameplay & overlays"
   return "Development tools"
 })
-const minimapVisionDebugEnabled = ref(false)
-const minimapVisionOverlayEnabled = ref(false)
 const displayTimezone = ref("")
 const resolvedTimezone = ref("UTC")
 const timezoneMessage = ref("")
+const timezoneBusy = ref(false)
 const recall = ref<PerformanceReferenceStatus>()
 const rebuildingReference = ref(false)
+const rebuildProgress = ref<{ processed: number; total: number }>()
 const referenceMessage = ref("")
-const tempoOverlay = ref<TempoOverlayStatus>({
+const dataBusy = computed(() => busy.value || rebuildingReference.value || backupBusy.value)
+const trustBusy = computed(() => trustReading.value || dataBusy.value)
+const tempo = useOverlayStatus<TempoOverlayStatus>({
   visible: false,
   locked: false,
   shortcutRegistered: false,
 })
+const tempoOverlay = tempo.status
 
 const riotHistoryMessage = computed(() => {
   const history = riotHistory.value
@@ -109,7 +187,11 @@ const riotHistoryMessage = computed(() => {
 })
 
 async function loadMeta() {
-  meta.value = await api.getStatsMeta()
+  try {
+    meta.value = await api.getStatsMeta()
+  } catch {
+    message.value = "Couldn’t read the current match count."
+  }
 }
 
 const refreshTrust = useCoalescedTask(() => loadTrust())
@@ -117,56 +199,66 @@ const refreshTrust = useCoalescedTask(() => loadTrust())
 onMounted(() => {
   void loadMeta()
   events.on("stats:updated", () => void loadMeta())
-  void api.getUpdateStatus().then((status) => { updateStatus.value = status })
-  events.onUpdateStatus((status) => { updateStatus.value = status })
+  let hasUpdate = false
+  events.onUpdateStatus((status) => {
+    hasUpdate = true
+    updateStatus.value = status
+  })
+  void api.getUpdateStatus().then((status) => {
+    if (!hasUpdate) updateStatus.value = status
+  }).catch(() => {
+    if (!hasUpdate) updateStatus.value = { kind: "error", message: "Couldn’t read the update status." }
+  })
+  let hasHistory = false
   void api.getRiotApiKeyStatus().then((status) => {
     riotKeyConfigured.value = status.configured
     riotKeyProtected.value = status.protected
-    riotHistory.value = status.history
+    if (!hasHistory) riotHistory.value = status.history
+  }).catch(() => {
+    riotKeyMessage.value = "Couldn’t check local key storage. Reopen Settings to try again."
   })
   events.on("riot-history:updated", (status: RiotHistoryBackfillState) => {
+    hasHistory = true
     riotHistory.value = status
   })
   void refreshTrust()
   events.on("data-trust:updated", () => void refreshTrust())
-  void api.getLaunchAtLogin().then((value) => {
-    launchAtLogin.value = value !== false
-  })
-  void api.getMinimapTelemetryEnabled().then((value) => {
-    minimapTelemetryEnabled.value = value !== false
-  })
-  if (isDevelopment) {
-    void api.getMinimapVisionDebugEnabled().then((value) => {
-      minimapVisionDebugEnabled.value = value === true
-    })
-    void api.getMinimapVisionDebugOverlayEnabled().then((value) => {
-      minimapVisionOverlayEnabled.value = value === true
-    })
-  }
+  let hasTimezone = false
   void api.getDisplayTimezone().then((value) => {
+    if (hasTimezone) return
     displayTimezone.value = value.override ?? ""
     resolvedTimezone.value = value.timeZone
+  }).catch(() => {
+    if (!hasTimezone) timezoneMessage.value = "Couldn’t read the display timezone."
   })
   events.on("recall:timezone-changed", (value: { timeZone: string; override?: string }) => {
+    hasTimezone = true
     displayTimezone.value = value.override ?? ""
     resolvedTimezone.value = value.timeZone
   })
-  void api.getTempoOverlayStatus().then((status) => { tempoOverlay.value = status })
-  events.on("tempo-overlay:status", (status: TempoOverlayStatus) => {
-    tempoOverlay.value = status
-  })
+  events.on("tempo-overlay:status", tempo.receive)
+  void tempo.request(api.getTempoOverlayStatus, tempoUnavailable)
   void loadRecall()
   events.on("performance-reference:updated", (status: PerformanceReferenceStatus) => {
     recall.value = status
   })
+  events.on("performance-reference:progress", (progress: { processed: number; total: number }) => {
+    if (rebuildingReference.value && progress.total > 0) rebuildProgress.value = progress
+  })
 })
 
 async function loadRecall() {
-  recall.value = await api.getPerformanceReferenceStatus()
+  try {
+    recall.value = await api.getPerformanceReferenceStatus()
+  } catch {
+    referenceMessage.value = "Couldn’t read the comparison baseline."
+  }
 }
 
 async function rebuildPerformanceReference() {
+  if (rebuildingReference.value) return
   rebuildingReference.value = true
+  rebuildProgress.value = undefined
   referenceMessage.value = ""
   try {
     const result = await api.rebuildPerformanceReference()
@@ -179,15 +271,13 @@ async function rebuildPerformanceReference() {
     referenceMessage.value = (error as Error).message
   } finally {
     rebuildingReference.value = false
+    rebuildProgress.value = undefined
   }
 }
 
-function setLaunchAtLogin(value: boolean) {
-  launchAtLogin.value = value
-  void api.saveLaunchAtLogin(value)
-}
-
 async function saveTimezone() {
+  if (timezoneBusy.value) return
+  timezoneBusy.value = true
   timezoneMessage.value = ""
   try {
     const result = await api.saveDisplayTimezone(displayTimezone.value.trim())
@@ -196,29 +286,24 @@ async function saveTimezone() {
     timezoneMessage.value = "Display timezone saved."
   } catch {
     timezoneMessage.value = "Enter a valid IANA timezone, such as America/Chicago."
+  } finally {
+    timezoneBusy.value = false
   }
 }
 
 async function useSystemTimezone() {
-  const result = await api.useSystemTimezone()
-  displayTimezone.value = ""
-  resolvedTimezone.value = result.timeZone
-  timezoneMessage.value = "Using the system timezone."
-}
-
-function setMinimapTelemetryEnabled(value: boolean) {
-  minimapTelemetryEnabled.value = value
-  void api.saveMinimapTelemetryEnabled(value)
-}
-
-function setMinimapVisionDebugEnabled(value: boolean) {
-  minimapVisionDebugEnabled.value = value
-  void api.saveMinimapVisionDebugEnabled(value)
-}
-
-function setMinimapVisionOverlayEnabled(value: boolean) {
-  minimapVisionOverlayEnabled.value = value
-  void api.saveMinimapVisionDebugOverlayEnabled(value)
+  if (timezoneBusy.value) return
+  timezoneBusy.value = true
+  try {
+    const result = await api.useSystemTimezone()
+    displayTimezone.value = ""
+    resolvedTimezone.value = result.timeZone
+    timezoneMessage.value = "Using the system timezone."
+  } catch {
+    timezoneMessage.value = "Couldn’t restore the system timezone. Please try again."
+  } finally {
+    timezoneBusy.value = false
+  }
 }
 
 async function toggleMinimapVisionOverlay() {
@@ -229,35 +314,56 @@ async function resetMinimapVisionOverlayPosition() {
   await api.resetMinimapVisionDebugPosition()
 }
 
-async function toggleTempoOverlay() {
-  tempoOverlay.value = await api.toggleTempoOverlay()
+function tempoUnavailable() {
+  preferenceError.value = "Couldn’t reach the Tempo overlay. Try again or use the tray menu."
 }
 
-async function resetTempoOverlayPosition() {
-  tempoOverlay.value = await api.resetTempoOverlayPosition()
+function changeTempo(read: () => Promise<TempoOverlayStatus>) {
+  preferenceError.value = ""
+  return tempo.request(read, tempoUnavailable)
 }
 
 async function loadTrust(check = false) {
-  trustBusy.value = true
+  const revision = ++reportRevision
+  trustReading.value = true
+  trustError.value = ""
   try {
-    trust.value = check ? await api.checkDataTrust() : await api.getDataTrust()
+    const report = check ? await api.checkDataTrust() : await api.getDataTrust()
+    if (revision === reportRevision) trust.value = report
+  } catch {
+    if (revision === reportRevision) trustError.value = "Couldn’t verify local data. Use Check now to retry."
   } finally {
-    trustBusy.value = false
+    if (revision === reportRevision) trustReading.value = false
   }
 }
 
-async function createBackup() {
-  trustBusy.value = true
+async function runBackupAction(task: () => Promise<void>, failure: string) {
+  if (trustBusy.value) return
+  backupBusy.value = true
+  cleanupMessage.value = ""
   try {
-    await api.createBackup()
+    await task()
+  } catch {
+    cleanupMessage.value = failure
   } finally {
-    trustBusy.value = false
+    backupBusy.value = false
   }
+}
+
+function createBackup() {
+  return runBackupAction(async () => {
+    await api.createBackup()
+    cleanupMessage.value = "Database backup created."
+  }, "Couldn’t create a backup. Check available disk space and folder permissions.")
 }
 
 async function deleteBackup(fileName: string) {
   if (!window.confirm("Delete this database backup? This cannot be undone.")) return
-  await api.deleteBackup(fileName)
+  await runBackupAction(async () => {
+    const deleted = await api.deleteBackup(fileName)
+    cleanupPreview.value = undefined
+    cleanupMessage.value = deleted ? "Backup deleted." : "That backup is no longer available."
+  }, "Couldn’t delete the backup. Refresh the list and try again.")
 }
 
 async function restoreBackup(fileName: string) {
@@ -265,12 +371,17 @@ async function restoreBackup(fileName: string) {
   if (!window.confirm(
     "Recall will create a pre-restore backup, replace the active database, and restart. Continue?",
   )) return
-  await api.restoreBackup(fileName)
+  await runBackupAction(async () => {
+    if (!await api.restoreBackup(fileName)) throw new Error("restore_unavailable")
+    cleanupMessage.value = "Backup verified. Restarting Recall…"
+  }, "Couldn’t prepare this backup for restore. Check its integrity and try again.")
 }
 
 async function reviewBackupCleanup() {
-  cleanupMessage.value = ""
-  cleanupPreview.value = await api.previewBackupCleanup()
+  await runBackupAction(async () => {
+    cleanupPreview.value = undefined
+    cleanupPreview.value = await api.previewBackupCleanup()
+  }, "Couldn’t check which backups can be removed. Please try again.")
 }
 
 async function applyBackupCleanup() {
@@ -280,15 +391,11 @@ async function applyBackupCleanup() {
     `Delete ${preview.items.length} old backup artifact(s) and reclaim about ${bytes(preview.reclaimableBytes)}? ` +
     "Recall will create a protected pre-cleanup backup first.",
   )) return
-  trustBusy.value = true
-  try {
+  await runBackupAction(async () => {
+    cleanupPreview.value = undefined
     const result = await api.applyBackupCleanup(preview.items.map((item) => item.id))
     cleanupMessage.value = `Removed ${result.deleted} old artifact(s) and reclaimed ${bytes(result.reclaimedBytes)}.`
-    cleanupPreview.value = undefined
-    await loadTrust()
-  } finally {
-    trustBusy.value = false
-  }
+  }, "Cleanup didn’t finish. Review the current list before trying again.")
 }
 
 const bytes = (value?: number) => {
@@ -299,37 +406,53 @@ const bytes = (value?: number) => {
 }
 
 async function saveRiotKey() {
+  if (keyBusy.value || !riotKeyProtected.value || !riotApiKey.value.trim()) return
+  keyBusy.value = true
   riotKeyMessage.value = ""
   try {
     await api.saveRiotApiKey(riotApiKey.value)
     riotApiKey.value = ""
     riotKeyConfigured.value = true
     riotKeyMessage.value = props.connected
-      ? "API key saved. Choose Enrich historical details to start an explicit import."
+      ? `API key saved. Choose “${historyImportAction.value}” to start.`
       : "API key saved. Open and sign in to the League client before starting an import."
   } catch (error) {
     riotKeyMessage.value = (error as Error).message
+  } finally {
+    keyBusy.value = false
   }
 }
 
 async function clearRiotKey() {
-  await api.clearRiotApiKey()
-  riotApiKey.value = ""
-  riotKeyConfigured.value = false
-  if (riotHistory.value?.status === "running") {
-    riotHistory.value = { ...riotHistory.value, status: "paused" }
+  if (keyBusy.value) return
+  keyBusy.value = true
+  try {
+    await api.clearRiotApiKey()
+    riotApiKey.value = ""
+    riotKeyConfigured.value = false
+    if (riotHistory.value?.status === "running") {
+      riotHistory.value = { ...riotHistory.value, status: "paused" }
+    }
+    riotKeyMessage.value = "API key removed from this device."
+  } catch {
+    riotKeyMessage.value = "Couldn’t remove the saved key. Please try again."
+  } finally {
+    keyBusy.value = false
   }
-  riotKeyMessage.value = "API key removed from this device."
 }
 
-function retryRiotHistory() {
-  void api.retryRiotHistory()
-}
-
-function reimportRiotDetails() {
-  riotKeyMessage.value =
-    "Scanning full Match-V5 history beyond the League client's latest 20 games…"
-  void api.reimportRiotDetails()
+const startingHistory = ref(false)
+async function startHistoryImport(restart: boolean) {
+  if (!props.connected || startingHistory.value || riotHistory.value?.status === "running") return
+  startingHistory.value = true
+  try {
+    const started = await (restart ? api.reimportRiotDetails() : api.retryRiotHistory())
+    riotKeyMessage.value = started ? "" : "Check your API key and sign in to League before importing."
+  } catch {
+    riotKeyMessage.value = "Couldn’t start the import. Check your League connection and try again."
+  } finally {
+    startingHistory.value = false
+  }
 }
 
 const historyImportAction = computed(() => {
@@ -361,11 +484,14 @@ async function resync() {
   message.value = ""
   try {
     const result = await api.syncNow()
-    message.value =
-      result.inserted > 0
+    message.value = result.historyUnavailable
+      ? "Match history is unavailable. Try again after signing in to League."
+      : result.inserted > 0
         ? `Recorded ${result.inserted} new game${result.inserted === 1 ? "" : "s"}.`
         : "Already up to date."
     await Promise.all([loadMeta(), loadRecall(), refreshTrust()])
+  } catch {
+    message.value = "Couldn’t refresh match history. Check your League connection and try again."
   } finally {
     busy.value = false
   }
@@ -379,6 +505,8 @@ async function exportHistory() {
     message.value = result.filePath
       ? `Exported ${result.exported} matches.`
       : "Export cancelled."
+  } catch {
+    message.value = "Couldn’t export match history. Check the destination and try again."
   } finally {
     busy.value = false
   }
@@ -390,6 +518,8 @@ async function createFullBackup() {
   try {
     const result = await api.createFullBackup()
     message.value = result.created ? "Created a lossless full Recall backup." : "Backup cancelled."
+  } catch {
+    message.value = "Couldn’t create the full backup. Check the destination and available disk space."
   } finally {
     busy.value = false
   }
@@ -405,13 +535,15 @@ async function clearHistory() {
         ? `Deleted ${result.deleted} recorded matches.`
         : "Nothing was deleted."
     await Promise.all([loadMeta(), loadRecall()])
+  } catch {
+    message.value = "Couldn’t finish clearing history. Check Data Trust Center before trying again."
   } finally {
     busy.value = false
   }
 }
 
 const formatDate = (value?: number) =>
-  value ? new Date(value).toLocaleString() : "—"
+  value ? formatDisplayDateTime(value) : "—"
 </script>
 
 <template>
@@ -446,9 +578,9 @@ const formatDate = (value?: number) =>
           "
         />
         <span>
-          Grey out completed champions
+          Show completed champions in color
           <span class="muted hint">
-            Otherwise incomplete champions are greyed instead.
+            In Challenges, completed portraits appear in grayscale when this is off.
           </span>
         </span>
       </label>
@@ -468,8 +600,8 @@ const formatDate = (value?: number) =>
       </label>
 
       <label v-show="settingsTab === 'general'" class="setting">
-        <input type="checkbox" :checked="launchAtLogin"
-          @change="setLaunchAtLogin(($event.target as HTMLInputElement).checked)" />
+        <input type="checkbox" :checked="login.checked" :disabled="login.pending"
+          @change="login.change" />
         <span>
           Start Recall with Windows
           <span class="muted hint">Opens hidden in the notification area so game recording is ready.</span>
@@ -477,21 +609,22 @@ const formatDate = (value?: number) =>
       </label>
 
       <label v-show="settingsTab === 'gameplay'" class="setting">
-        <input type="checkbox" :checked="minimapTelemetryEnabled"
-          @change="setMinimapTelemetryEnabled(($event.target as HTMLInputElement).checked)" />
+        <input type="checkbox" :checked="telemetry.checked" :disabled="telemetry.pending"
+          @change="telemetry.change" />
         <span>
           Track minimap movement and jungle clears
           <span class="muted hint">
-            Requires Advanced jungle timers in League's Interface settings. Recall processes the game window
-            locally and normally stores only confirmed points and timings.
+            Turn on Advanced jungle timers in League’s Interface settings for camp tracking.
+            Recall processes the game window locally and saves confirmed positions and timings.
           </span>
+          <MinimapTrackingStatus v-if="settingsTab === 'gameplay' && minimapTelemetryEnabled" />
         </span>
       </label>
 
       <label v-if="isDevelopment && settingsTab === 'development'" class="setting">
-        <input type="checkbox" :checked="minimapVisionDebugEnabled"
-          :disabled="!minimapTelemetryEnabled"
-          @change="setMinimapVisionDebugEnabled(($event.target as HTMLInputElement).checked)" />
+        <input type="checkbox" :checked="samples.checked"
+          :disabled="!minimapTelemetryEnabled || samples.pending"
+          @change="samples.change" />
         <span>
           Keep temporary minimap vision samples
           <span class="muted hint">
@@ -502,9 +635,9 @@ const formatDate = (value?: number) =>
       </label>
 
       <label v-if="isDevelopment && settingsTab === 'development'" class="setting">
-        <input type="checkbox" :checked="minimapVisionOverlayEnabled"
-          :disabled="!minimapTelemetryEnabled"
-          @change="setMinimapVisionOverlayEnabled(($event.target as HTMLInputElement).checked)" />
+        <input type="checkbox" :checked="preview.checked"
+          :disabled="!minimapTelemetryEnabled || preview.pending"
+          @change="preview.change" />
         <span>
           Enable minimap CV debug overlay
           <span class="muted hint">
@@ -515,7 +648,7 @@ const formatDate = (value?: number) =>
       </label>
 
       <div
-        v-if="isDevelopment && settingsTab === 'development' && minimapVisionOverlayEnabled"
+        v-if="isDevelopment && settingsTab === 'development' && minimapTelemetryEnabled && preview.checked"
         class="tempo-overlay-setting"
       >
         <div>
@@ -528,23 +661,25 @@ const formatDate = (value?: number) =>
         </div>
       </div>
 
+      <p v-if="preferenceError" class="danger-note note" role="alert">{{ preferenceError }}</p>
       <div v-show="settingsTab === 'general'" class="timezone-setting">
         <UiField label="Display timezone" compact>
           <input
             v-model="displayTimezone"
+            :disabled="timezoneBusy"
             class="league-input"
             placeholder="America/Chicago"
             @keyup.enter="saveTimezone"
           />
         </UiField>
         <div class="actions">
-          <UiButton type="button" @click="saveTimezone">Save timezone</UiButton>
-          <UiButton type="button" variant="ghost" @click="useSystemTimezone">
+          <UiButton type="button" :disabled="timezoneBusy" @click="saveTimezone">Save timezone</UiButton>
+          <UiButton type="button" variant="ghost" :disabled="timezoneBusy" @click="useSystemTimezone">
             Use system timezone
           </UiButton>
         </div>
         <span class="muted hint">Current: {{ resolvedTimezone }}</span>
-        <span v-if="timezoneMessage" class="muted hint">{{ timezoneMessage }}</span>
+        <span v-if="timezoneMessage" role="status" class="muted hint">{{ timezoneMessage }}</span>
       </div>
 
       <div v-show="settingsTab === 'gameplay'" class="tempo-overlay-setting">
@@ -553,19 +688,21 @@ const formatDate = (value?: number) =>
           <span class="muted hint">
             {{ tempoOverlay.shortcutRegistered
               ? "Press Alt+T from anywhere to show or hide the dial. Use Borderless mode in League."
-              : "Alt+T is unavailable because another app owns it. Use this button or the tray menu instead." }}
+              : "Alt+T is unavailable. Use this button or the tray menu instead." }}
           </span>
           <span v-if="tempoOverlay.visible" class="muted hint">
-            {{ tempoOverlay.locked
-              ? "Visible and click-through. Press Alt+T twice to reopen it for placement."
-              : "Visible in placement mode. Drag its bezel, then choose Lock on the overlay." }}
+            {{ !tempoOverlay.locked
+              ? "Visible in placement mode. Drag its bezel, then choose Lock on the overlay."
+              : tempoOverlay.shortcutRegistered
+                ? "Visible and click-through. Press Alt+T twice to reopen it for placement."
+                : "Visible and click-through. Hide the overlay, then show it again to move it." }}
           </span>
         </div>
         <div class="actions">
-          <UiButton type="button" @click="toggleTempoOverlay">
+          <UiButton type="button" @click="changeTempo(api.toggleTempoOverlay)">
             {{ tempoOverlay.visible ? "Hide overlay" : "Show overlay" }}
           </UiButton>
-          <UiButton type="button" variant="ghost" @click="resetTempoOverlayPosition">
+          <UiButton type="button" variant="ghost" @click="changeTempo(api.resetTempoOverlayPosition)">
             Reset position
           </UiButton>
         </div>
@@ -641,35 +778,34 @@ const formatDate = (value?: number) =>
             autocomplete="off"
             spellcheck="false"
             placeholder="Paste a regenerated Riot API key"
-            :disabled="!riotKeyProtected"
+            :disabled="!riotKeyProtected || keyBusy"
             @keyup.enter="saveRiotKey"
           />
         </UiField>
-        <UiButton variant="primary" :disabled="!riotApiKey || !riotKeyProtected" @click="saveRiotKey">
+        <UiButton variant="primary" :disabled="!riotApiKey.trim() || !riotKeyProtected || keyBusy" @click="saveRiotKey">
           {{ riotKeyConfigured ? "Replace key" : "Save key" }}
         </UiButton>
-        <UiButton v-if="riotKeyConfigured" variant="danger" @click="clearRiotKey">Remove key</UiButton>
+        <UiButton v-if="riotKeyConfigured" variant="danger" :disabled="keyBusy" @click="clearRiotKey">Remove key</UiButton>
       </div>
-      <p class="muted note">{{ riotKeyMessage || (riotKeyConfigured ? "A key is configured on this device." : "No API key configured.") }}</p>
+      <p role="status" class="muted note">{{ riotKeyMessage || (riotKeyConfigured ? "A key is configured on this device." : "No API key configured.") }}</p>
       <p v-if="riotKeyConfigured" class="muted note" :class="{ 'danger-note': riotHistory?.status === 'error' }">
         {{ riotHistoryMessage }}
       </p>
       <div v-if="riotKeyConfigured && (riotHistory?.status === 'error' || riotHistory?.status === 'paused')" class="actions">
-        <UiButton :disabled="!connected" @click="retryRiotHistory">
+        <UiButton :disabled="!connected || startingHistory || keyBusy" @click="startHistoryImport(false)">
           Resume history import
         </UiButton>
       </div>
       <div v-if="riotKeyConfigured" class="actions">
         <UiButton
-          :disabled="riotHistory?.status === 'running'"
-          @click="reimportRiotDetails">
+          :disabled="!connected || startingHistory || keyBusy || riotHistory?.status === 'running'"
+          @click="startHistoryImport(true)">
           {{ historyImportAction }}
         </UiButton>
       </div>
       <p v-if="riotKeyConfigured" class="muted note">
-        Scans every Match‑V5 page Riot makes available—not only the League client's
-        latest 20 games—and captures augments and other detailed fields. Progress is
-        durable and resumes after restart.
+        {{ connected ? "Scans every available Match‑V5 page for match details and augments." : "Sign in to League to import your match history." }}
+        Saved progress resumes after restart.
       </p>
     </Panel>
 
@@ -719,10 +855,14 @@ const formatDate = (value?: number) =>
           <span>
             Recalibrating an already-frozen mode uses up to 100 recent games. Its new baseline applies only to games played afterward.
           </span>
+          <span v-if="rebuildProgress" role="status" class="rebuild-progress">
+            Recalibrating · {{ rebuildProgress.processed.toLocaleString() }} of {{ rebuildProgress.total.toLocaleString() }} matches
+            <progress aria-label="Recalibration progress" :value="rebuildProgress.processed" :max="rebuildProgress.total" />
+          </span>
         </div>
         <UiButton
           variant="primary"
-          :disabled="busy || rebuildingReference || (recall?.supportedScopes.length ?? 0) === 0"
+          :disabled="dataBusy || (recall?.supportedScopes.length ?? 0) === 0"
           @click="rebuildPerformanceReference"
         >
           {{ rebuildingReference ? "Recalibrating…" : "Recalibrate all modes" }}
@@ -731,25 +871,25 @@ const formatDate = (value?: number) =>
       <p v-if="referenceMessage" class="muted note">{{ referenceMessage }}</p>
 
       <div class="actions">
-        <UiButton :disabled="busy || !connected" @click="resync">
+        <UiButton :disabled="dataBusy || !connected" @click="resync">
           Resync now
         </UiButton>
-        <UiButton :disabled="busy" @click="exportHistory">
+        <UiButton :disabled="dataBusy" @click="exportHistory">
           Match summary CSV
         </UiButton>
-        <UiButton :disabled="busy" @click="createFullBackup">
+        <UiButton :disabled="dataBusy" @click="createFullBackup">
           Full Recall backup
         </UiButton>
         <UiButton
           variant="danger"
-          :disabled="busy"
+          :disabled="dataBusy || !meta"
           @click="clearHistory"
         >
           Clear active history (recoverable)
         </UiButton>
       </div>
 
-      <p v-if="message" class="muted note">{{ message }}</p>
+      <p v-if="message" role="status" class="muted note">{{ message }}</p>
     </Panel>
 
     <Panel v-show="settingsTab === 'data'" title="Data Trust Center" class="trust-center">
@@ -762,6 +902,7 @@ const formatDate = (value?: number) =>
         </UiButton>
       </template>
 
+      <p v-if="trustError" class="danger-note note" role="alert">{{ trustError }}</p>
       <div v-if="trust" class="trust-grid">
         <p class="muted note">
           {{ trust.clientHealth.status === "healthy" ? "Client data healthy" : "Client data needs attention" }}
@@ -865,7 +1006,7 @@ const formatDate = (value?: number) =>
               Clean up safely
             </UiButton>
           </div>
-          <p v-if="cleanupMessage" class="muted">{{ cleanupMessage }}</p>
+          <p v-if="cleanupMessage" role="status" class="muted">{{ cleanupMessage }}</p>
           <EmptyState
             v-if="trust.backups.length === 0"
             compact
@@ -876,29 +1017,37 @@ const formatDate = (value?: number) =>
             <div><strong>{{ backup.reason }}</strong>
               <span class="muted">{{ formatDate(backup.createdAt) }} · {{ backup.matchCount }} matches · {{ bytes(backup.sizeBytes) }} · {{ backup.integrity }}</span></div>
             <div class="actions">
-              <UiButton size="compact" :disabled="backup.integrity !== 'ok'" @click="restoreBackup(backup.fileName)">Restore</UiButton>
-              <UiButton size="compact" variant="danger" @click="deleteBackup(backup.fileName)">Delete</UiButton>
+              <UiButton size="compact" :disabled="trustBusy || backup.integrity !== 'ok'" @click="restoreBackup(backup.fileName)">Restore</UiButton>
+              <UiButton size="compact" variant="danger" :disabled="trustBusy" @click="deleteBackup(backup.fileName)">Delete</UiButton>
             </div>
           </div>
         </Surface>
       </div>
       <EmptyState
-        v-else
+        v-else-if="!trustError"
         compact
         title="Checking local data"
         description="Recall is verifying database integrity and sync coverage."
       />
     </Panel>
 
-    <Panel v-show="settingsTab === 'gameplay'" title="Challenge data">
+    <Panel v-show="settingsTab === 'gameplay'" title="Game data">
       <div class="actions">
-        <UiButton @click="emit('refetch')">
-          Refresh challenges
+        <UiButton :disabled="!connected || !!refreshingData" @click="refreshGameData('challenges')">
+          {{ refreshingData === 'challenges' ? 'Checking challenges…' : 'Refresh challenges' }}
         </UiButton>
-        <UiButton @click="emit('refetch-aram-stats')">
-          Refresh ARAM balance data
+        <UiButton :disabled="!!refreshingData" @click="refreshGameData('aram')">
+          {{ refreshingData === 'aram' ? 'Refreshing balance data…' : 'Refresh ARAM balance data' }}
         </UiButton>
       </div>
+      <p v-if="!connected" class="muted note">Sign in to League to refresh challenges.</p>
+      <p v-if="dataMessage" class="muted note" role="status">{{ dataMessage }}</p>
+      <p class="muted note">
+        ARAM modifiers adapted from
+        <a :href="ARAM_SOURCE" target="_blank" rel="noreferrer">League of Legends Wiki contributors</a>
+        (<a href="https://creativecommons.org/licenses/by-sa/3.0/" target="_blank" rel="noreferrer">CC BY-SA 3.0</a>).
+        <span v-if="aramModifiedAt"> Source updated {{ new Date(aramModifiedAt).toLocaleDateString() }}.</span>
+      </p>
     </Panel>
 
     <Panel v-show="settingsTab === 'general'" title="About Recall" variant="quiet">
@@ -1115,6 +1264,13 @@ const formatDate = (value?: number) =>
 
 .league-input:focus { outline: none; border-color: var(--ui-border-emphasis); }
 .danger-note { color: var(--ui-negative); }
+.rebuild-progress progress { display: block; width: 100%; height: 6px; margin-top: var(--ui-space-1); accent-color: var(--ui-live); }
+.note a {
+  color: var(--ui-live);
+  text-underline-offset: 3px;
+}
+.note a:hover,
+.note a:focus-visible { color: var(--ui-text-heading); }
 
 @container recall-content (max-width: 620px) {
   .key-row { align-items: stretch; flex-direction: column; }

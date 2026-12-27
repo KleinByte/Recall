@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed } from "vue"
+import { computed, onBeforeUnmount, shallowRef, watch } from "vue"
 import MiniBar from "./ui/MiniBar.vue"
 import Button from "./ui/Button.vue"
 import Dialog from "./ui/Dialog.vue"
 import {
+  challengeChampionCountLabel,
   challengeGameModeLabel,
   challengeGameModes,
   challengeRemaining,
@@ -11,7 +12,10 @@ import {
   isChallengeCompleted,
 } from "../helpers/challenges"
 import { formatDecimal } from "../helpers/format"
-import type { ChallengeRow } from "../types/stats"
+import { formatDisplayTime } from "../helpers/display-time"
+import { api } from "../helpers/api"
+import { useApiEvents } from "../helpers/use-api-events"
+import type { ChallengeHistoryRow, ChallengeRow } from "../types/stats"
 
 const props = defineProps<{
   challenge: ChallengeRow
@@ -21,20 +25,65 @@ const emit = defineEmits<{
   (event: "close"): void
 }>()
 
-const completed = computed(() => isChallengeCompleted(props.challenge))
-const remaining = computed(() => challengeRemaining(props.challenge))
+const challenge = shallowRef(props.challenge)
+const completed = computed(() => isChallengeCompleted(challenge.value))
+const remaining = computed(() => challengeRemaining(challenge.value))
 
-const completedCount = computed(() => {
-  try {
-    const ids = JSON.parse(props.challenge.completedIds) as unknown
-    return Array.isArray(ids) ? ids.length : 0
-  } catch {
-    return 0
-  }
-})
+const completedCount = computed(() => challengeChampionCountLabel(challenge.value))
 
-const gameModes = computed(() => challengeGameModes(props.challenge)
+const gameModes = computed(() => challengeGameModes(challenge.value)
   .map(challengeGameModeLabel))
+
+const history = shallowRef<ChallengeHistoryRow[]>([])
+const events = useApiEvents()
+let revision = 0
+async function refreshHistory(refreshDetails = false) {
+  const request = ++revision
+  const { challengeId, puuid } = props.challenge
+  const [rows, latest] = await Promise.all([
+    api.getChallengeHistory(challengeId).catch(() => undefined),
+    refreshDetails ? api.getChallenge(challengeId).catch(() => undefined) : undefined,
+  ])
+  if (request !== revision) return
+  if (latest?.challengeId === challengeId && latest.puuid === puuid) challenge.value = latest
+  history.value = Array.isArray(rows) ? rows.filter((entry) =>
+    entry?.challengeId === challengeId && (!("puuid" in entry) || entry.puuid === puuid) &&
+    Number.isFinite(entry.currentValue) && Number.isFinite(entry.recordedAt) &&
+    Number.isFinite(new Date(entry.recordedAt).getTime())) : []
+}
+watch(() => props.challenge, (next) => {
+  challenge.value = next
+  history.value = []
+  void refreshHistory()
+}, { immediate: true })
+events.on("challenges:updated", () => void refreshHistory(true))
+onBeforeUnmount(() => { revision++ })
+
+const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 10 })
+function historyValue(value: number) {
+  if (!challenge.value.isReverseDirection) return numberFormat.format(value)
+  return value <= 0 && (challenge.value.nextThreshold ?? 1) > 0
+    ? "Unranked"
+    : `Rank ${numberFormat.format(value)}`
+}
+
+// History starts with a baseline and comes from SQLite oldest first. Catalog
+// changes without a score or tier change are not progress events.
+const changes = computed(() => {
+  const recent = []
+  for (let i = history.value.length - 1; i > 0 && recent.length < 3; i--) {
+    const current = history.value[i]
+    const previous = history.value[i - 1]
+    const value = current.currentValue !== previous.currentValue
+      ? `${historyValue(previous.currentValue)} → ${historyValue(current.currentValue)}`
+      : undefined
+    const tier = current.currentLevel !== previous.currentLevel
+      ? `${previous.currentLevel} → ${current.currentLevel}`
+      : undefined
+    if (value || tier) recent.push({ recordedAt: current.recordedAt, value, tier })
+  }
+  return recent
+})
 
 </script>
 
@@ -93,13 +142,16 @@ const gameModes = computed(() => challengeGameModes(props.challenge)
             <span class="numeric">
               {{ formatDecimal(challenge.currentValue, 0) }}
               <template v-if="challenge.nextThreshold !== null">
-                / {{ formatDecimal(challenge.nextThreshold, 0) }}
+                {{ challenge.isReverseDirection ? "→" : "/" }} {{ formatDecimal(challenge.nextThreshold, 0) }}
               </template>
             </span>
           </div>
           <MiniBar :value="challengeTierProgress(challenge)" />
           <p v-if="completed" class="remaining complete">
             Target reached
+          </p>
+          <p v-else-if="challenge.isReverseDirection" class="muted remaining">
+            {{ remaining === null ? "Rank not yet reported" : `Climb ${remaining} more ${remaining === 1 ? 'rank' : 'ranks'}` }}
           </p>
           <p v-else-if="remaining !== null" class="muted remaining">
             {{ formatDecimal(remaining, 0) }} remaining to the next tier
@@ -136,6 +188,19 @@ const gameModes = computed(() => challengeGameModes(props.challenge)
           <span v-if="challenge.isCapstone" class="tag">Capstone</span>
           <span v-if="challenge.isApex" class="tag apex">Apex</span>
         </div>
+
+        <section v-if="changes.length" class="history" aria-label="Recent challenge changes">
+          <h3 class="milestone-label">Recent changes</h3>
+          <ol>
+            <li v-for="change in changes" :key="change.recordedAt">
+              <time :datetime="new Date(change.recordedAt).toISOString()">
+                {{ formatDisplayTime(change.recordedAt, { dateStyle: "medium", timeStyle: "short" }) }}
+              </time>
+              <span v-if="change.tier" class="history-tier">{{ change.tier }}</span>
+              <strong v-if="change.value" class="numeric">{{ change.value }}</strong>
+            </li>
+          </ol>
+        </section>
   </Dialog>
 </template>
 
@@ -257,6 +322,40 @@ const gameModes = computed(() => challengeGameModes(props.challenge)
 .facts dd {
   margin: 0;
   text-align: right;
+}
+
+.objective-block,
+.progress-block,
+.facts,
+.tags,
+.history {
+  margin-top: var(--ui-space-3);
+}
+
+.history h3,
+.history ol {
+  margin: 0;
+  padding: 0;
+}
+
+.history li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--ui-space-1) var(--ui-space-3);
+  padding-top: var(--ui-space-2);
+  font-size: 12px;
+}
+
+.history time {
+  margin-right: auto;
+  color: var(--ui-text-subtle);
+}
+
+.history-tier {
+  color: var(--ui-text-heading);
+  font-size: var(--ui-text-micro);
+  letter-spacing: .04em;
 }
 
 .tags {

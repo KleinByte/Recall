@@ -4,6 +4,8 @@ import type {
   StyleAxis,
 } from "../types/stats"
 import { quantile } from "./statistics"
+import { displayTimezone } from "../helpers/display-time"
+import { calendarDayKey, calendarWeekday } from "../helpers/time-contract-core"
 
 export interface CalendarDay {
   date: string
@@ -12,15 +14,10 @@ export interface CalendarDay {
   wins: number
 }
 
-const localDateKey = (playedAt: number) => {
-  const date = new Date(playedAt)
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`
-}
-
 export function calendarDays(history: readonly SkillHistoryPoint[]): CalendarDay[] {
   const grouped = new Map<string, { games: number; wins: number; scores: number[] }>()
   for (const game of history.slice(-365)) {
-    const key = localDateKey(game.playedAt)
+    const key = calendarDayKey(game.playedAt, displayTimezone.value)
     const day = grouped.get(key) ?? { games: 0, wins: 0, scores: [] }
     day.games += 1
     day.wins += Number(game.win)
@@ -42,11 +39,14 @@ export const MIN_WEEKDAY_DISTRIBUTION_GAMES = 3
 export const MIN_DURATION_TREND_GAMES = 5
 
 export function weekdayRecallScoreGroups(history: readonly SkillHistoryPoint[]) {
+  const groups = WEEKDAYS.map(() => [] as number[])
+  for (const game of history) {
+    if (!Number.isFinite(game.recallScore)) continue
+    const index = (calendarWeekday(game.playedAt, displayTimezone.value) + 6) % 7
+    groups[index].push(game.recallScore as number)
+  }
   return WEEKDAYS.flatMap((label, index) => {
-    const values = history
-      .filter((game) => ((new Date(game.playedAt).getDay() + 6) % 7) === index &&
-        Number.isFinite(game.recallScore))
-      .map((game) => game.recallScore as number)
+    const values = groups[index]
     return values.length ? [{
       label,
       values,

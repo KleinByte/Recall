@@ -98,6 +98,23 @@ describe("database update snapshots", () => {
     expect(readFileSync(active)).toEqual(original)
   })
 
+  it("skips a newer empty snapshot and quarantines orphaned journals", () => {
+    const db = seedDatabase()
+    const valid = createUpdateSnapshot(db, active, backups, options)
+    db.close()
+    writeFileSync(path.join(backups, "stats-999.db"), "")
+    writeFileSync(active, "")
+    for (const suffix of ["-wal", "-shm", "-journal"]) writeFileSync(active + suffix, suffix)
+    expect(restoreLatestUpdateSnapshot(active, backups, options)).toBe(valid)
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      expect(existsSync(active + suffix)).toBe(false)
+      expect(readFileSync(`${active}.recovery-original-123${suffix}`, "utf8")).toBe(suffix)
+    }
+    const restored = new Database(active, { readonly: true })
+    expect(restored.prepare("SELECT value FROM history").get()).toEqual({ value: "kept" })
+    restored.close()
+  })
+
   it("does not restore an invalid snapshot", () => {
     mkdirSync(backups, { recursive: true })
     writeFileSync(path.join(backups, "stats-999.db"), "not sqlite")

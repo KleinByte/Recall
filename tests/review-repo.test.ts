@@ -43,6 +43,15 @@ describe("ReviewRepository", () => {
     expect(saved.tags.map((entry) => entry.name)).toEqual(["Review"])
   })
 
+  it("limits tag deletion to its owner and keeps the annotation", () => {
+    const tag = reviews.createTag(PUUID, "Late fights")
+    reviews.saveAnnotation(1, PUUID, { note: "Save R", bookmarked: true, tagIds: [tag.id] })
+    expect(reviews.deleteTag(tag.id, "other-account")).toBe(false)
+    expect(reviews.getAnnotation(1, PUUID).tags).toHaveLength(1)
+    expect(reviews.deleteTag(tag.id, PUUID)).toBe(true)
+    expect(reviews.getAnnotation(1, PUUID)).toMatchObject({ note: "Save R", bookmarked: true, tags: [] })
+  })
+
   it("cascades all match-owned review records when a match is deleted", () => {
     const tag = reviews.createTag(PUUID, "Saved")
     reviews.saveAnnotation(1, PUUID, {

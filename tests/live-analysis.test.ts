@@ -69,6 +69,164 @@ function snapshot(
 }
 
 describe("live resource and tempo analysis", () => {
+  it("does not combine six Arena trios into two apparent teams", () => {
+    const arena = snapshot(650)
+    arena.gameMode = "CHERRY"
+    arena.mapNumber = 30
+    for (let index = 5; index < 9; index++) {
+      arena.allies.push(player(`Ally${index}#NA1`, "ORDER"))
+      arena.enemies.push(player(`Enemy${index}#NA1`, "CHAOS"))
+    }
+    const tracker = new LiveTempoTracker()
+    expect(tracker.update(arena)).toBeUndefined()
+    expect(tracker.update({ ...arena, gameMode: undefined, mapNumber: undefined })).toBeUndefined()
+  })
+
+  it.each([
+    { queueId: 1700 }, { queueId: 1704 }, { queueId: 1710 }, { queueId: 1740 }, { queueId: 1750 },
+    { mapId: 30 }, { gameMode: "CHERRY" }, { queueName: "Arena" },
+    { queueId: 900 }, { queueId: 1900 }, { queueId: 3150 }, { gameMode: "ARURF" },
+    { queueId: 3500, gameMode: "KIWI" }, { mapId: 120, gameMode: "KIWI" },
+  ])("withholds estimates when only LCU metadata identifies unsupported modes %j", (session) => {
+    const partial = { ...snapshot(650), gameMode: undefined, mapNumber: undefined }
+    expect(new LiveTempoTracker().update(partial, session)).toBeUndefined()
+  })
+
+  it("preserves League Classic but excludes accelerated modes on the same map", () => {
+    const game = snapshot(650)
+    expect(new LiveTempoTracker().update({ ...game, gameMode: "JADE" })?.resources)
+      .toEqual(new LiveTempoTracker().update(game)?.resources)
+    expect(new LiveTempoTracker().update({ ...game, gameMode: "URF" })).toBeUndefined()
+    expect(new LiveTempoTracker().update(game, { queueId: 1900 })).toBeUndefined()
+    expect(new LiveTempoTracker().update({ ...game, gameMode: "KIWI", mapNumber: 120 })).toBeUndefined()
+  })
+
+  it("uses the same ARAM gold and death pace when either live feed is incomplete", () => {
+    const game = snapshot(650, {
+      scores: { kills: 0, deaths: 5, assists: 0, creepScore: 0, wardScore: 0 }, items: [],
+    })
+    const expected = new LiveTempoTracker().update({ ...game, gameMode: "ARAM", mapNumber: 12 })!
+    const partial = { ...game, gameMode: undefined, mapNumber: undefined }
+    for (const gameMode of ["KIWI", "KIWI_JADE", "ARAM"]) {
+      expect(new LiveTempoTracker().update({ ...partial, gameMode })).toEqual(expected)
+    }
+    expect(new LiveTempoTracker().update(partial, { mapId: 12 })).toEqual(expected)
+    expect(new LiveTempoTracker().update(partial, { mode: "mayhem" })).toEqual(expected)
+    expect(new LiveTempoTracker().update(partial, { queueId: 2450 })).toEqual(expected)
+    expect(new LiveTempoTracker().update(game)?.resources).not.toEqual(expected.resources)
+  })
+
+  it("labels both signs of the live player advantage from the local perspective", () => {
+    const game = snapshot(650)
+    game.allies.slice(0, 3).forEach((entry) => { entry.isDead = true })
+    const deficit = new LiveTempoTracker().update(game)!.winConfidence
+    expect(deficit.percent).toBeLessThan(50)
+    expect(deficit.factors).toContain("3-player live map deficit")
+    game.allies.forEach((entry) => { entry.isDead = false })
+    game.enemies.slice(0, 3).forEach((entry) => { entry.isDead = true })
+    const lead = new LiveTempoTracker().update(game)!.winConfidence
+    expect(lead.percent).toBeGreaterThan(50)
+    expect(lead.factors).toContain("3-player live map advantage")
+  })
+
+  it("keeps standing objective credit when history is missing or truncated, then clears on rewind", () => {
+    const tracker = new LiveTempoTracker()
+    const initial = snapshot(650)
+    const baron = { id: 9, name: "BaronKill", time: 532, killerName: "Owner#NA1", assisters: [] }
+    const turret = { id: 10, name: "TurretKilled", time: 653, killerName: "Owner#NA1", assisters: [] }
+    const before = tracker.update({ ...initial, events: [baron] })!
+    const during = tracker.update(snapshot(652))!
+    expect(during.winConfidence.percent).toBe(before.winConfidence.percent)
+    expect(during.tempo.factors.join(" ")).not.toMatch(/conceded|secured/i)
+    const truncated = tracker.update({ ...snapshot(654), events: [turret] })!
+    expect(truncated.tempo.factors.join(" ")).toMatch(/secured turret/i)
+    const recovered = tracker.update({ ...snapshot(656), events: [baron, turret] })!
+    expect(recovered.winConfidence.percent).toBe(truncated.winConfidence.percent)
+    expect(recovered.tempo.factors.join(" ")).not.toMatch(/conceded|secured/i)
+    expect(tracker.update(snapshot(100))?.winConfidence.percent).toBe(50)
+  })
+
+  it("counts late history without announcing a past objective or multikill as fresh", () => {
+    const tracker = new LiveTempoTracker()
+    tracker.update(snapshot(650))
+    const restored = tracker.update({ ...snapshot(652), events: [
+      { id: 9, name: "BaronKill", time: 532, killerName: "Owner#NA1", assisters: [] },
+      { id: 10, name: "Multikill", time: 540, killerName: "Owner#NA1", multiKill: 5, assisters: [] },
+    ] })!
+    expect(restored.winConfidence.percent).toBeGreaterThan(50)
+    expect(restored.tempo.factors.join(" ")).not.toMatch(/secured|pentakill/i)
+    expect(restored.tempo.surgeTier).toBeUndefined()
+    tracker.reset()
+    expect(tracker.update(snapshot(655))?.winConfidence.percent).toBe(50)
+  })
+
+  it("uses event time to resolve opposing multikills within one poll and ends an earlier surge", () => {
+    const tracker = new LiveTempoTracker()
+    tracker.update(snapshot(600))
+    const first = {
+      id: 1, name: "Multikill", time: 601, killerName: "Owner#NA1", multiKill: 2, assisters: [],
+    }
+    expect(tracker.update({ ...snapshot(602), events: [first] })?.tempo.score).toBe(100)
+    const allied = { ...first, id: 2, time: 603 }
+    const reply = { ...first, id: 3, time: 604, killerName: "Enemy0#NA1", multiKill: 5 }
+    const lost = tracker.update({ ...snapshot(604), events: [reply, allied] })!.tempo
+    expect(lost.score).toBeLessThan(20)
+    expect(lost.surgeTier).toBeUndefined()
+    expect(lost.factors.join(" ")).toMatch(/enemy pentakill/i)
+    expect(lost.factors.join(" ")).not.toMatch(/allied double/i)
+    const won = tracker.update({ ...snapshot(606), events: [
+      { ...reply, id: 4, time: 605 }, { ...allied, id: 5, time: 606 },
+    ] })!.tempo
+    expect(won).toMatchObject({ score: 100, surgeTier: "gold", label: "Double Kill" })
+    expect(won.factors.join(" ")).not.toMatch(/enemy pentakill/i)
+  })
+
+  it.each([
+    ["Shared#EUW", "enemy"],
+    ["Shared", "unknown"],
+    ["Shared#KR1", "unknown"],
+    ["Shared#NA1", "ally"],
+  ])("attributes an event from %s by tag before a shared name", (killerName, team) => {
+    const tracker = new LiveTempoTracker()
+    tracker.update(snapshot(600))
+    const next = snapshot(602, { riotId: "Shared#NA1" }, { riotId: "Shared#EUW" })
+    next.events = [
+      { id: 1, name: "DragonKill", time: 601, killerName, assisters: [] },
+      { id: 2, name: "Multikill", time: 602, killerName, multiKill: 2, assisters: [] },
+    ]
+    const analysis = tracker.update(next)!
+    expect(analysis.winConfidence.percent === 50).toBe(team === "unknown")
+    expect(analysis.tempo.surgeTier).toBe(team === "ally" ? "gold" : undefined)
+    if (team === "enemy") expect(analysis.tempo.score).toBeLessThan(20)
+  })
+
+  it("does not replay old kills after a temporarily missing event list", () => {
+    const tracker = new LiveTempoTracker()
+    const initial = snapshot(600)
+    initial.events = [{
+      id: 12, name: "Multikill", time: 430, killerName: "Owner#NA1", multiKill: 4, assisters: [],
+    }]
+    tracker.update(initial)
+    tracker.update(snapshot(602))
+    const next = tracker.update({ ...initial, gameTime: 604 })
+    expect(next?.tempo.surgeTier).toBeUndefined()
+  })
+
+  it("allows an enemy multikill to interrupt an earlier allied surge", () => {
+    const tracker = new LiveTempoTracker()
+    tracker.update(snapshot(600))
+    const allied = snapshot(602)
+    allied.events = [{
+      id: 1, name: "Multikill", time: 601, killerName: "Owner#NA1", multiKill: 2, assisters: [],
+    }]
+    expect(tracker.update(allied)?.tempo.score).toBe(100)
+    const reply = snapshot(604)
+    reply.events = [...allied.events, {
+      id: 2, name: "Multikill", time: 603, killerName: "Enemy0#NA1", multiKill: 2, assisters: [],
+    }]
+    expect(tracker.update(reply)?.tempo.score).toBeLessThan(20)
+  })
+
   it("uses visible inventory as a symmetric lower bound", () => {
     const richInventory = player("Owner#NA1", "ORDER", {
       scores: { kills: 0, deaths: 0, assists: 0, creepScore: 0, wardScore: 0 },

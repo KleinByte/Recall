@@ -431,6 +431,12 @@ describe("Grade and RVI canonical characterization", () => {
       .find((family) => family.key === "control_utility")?.metrics
       .find((metric) => metric.key === "ally_heal_shield_per_min")
 
+    // Only the graded lobby has a combat responsibility. The ungraded game
+    // increases eligibility without halving the one recorded weight.
+    const responsibility = aggregate.families.find((family) => family.key === "combat")?.responsibility
+    expect(responsibility?.averageWeight).toBeCloseTo(combat.weight, 12)
+    expect(responsibility?.coverage).toMatchObject({ eligibleGames: 2, observedGames: 1 })
+
     expect({
       algorithmVersion: aggregate.algorithmVersion,
       recipeId: aggregate.recipeId,
@@ -462,11 +468,11 @@ describe("Grade and RVI canonical characterization", () => {
       },
     }).toMatchInlineSnapshot(`
       {
-        "aggregateHash": "d7461b76e6762890edad4c77bb6efb722c74baef23309ddfe4839dc4d759da80",
+        "aggregateHash": "cf7b224d461ad65fa3a9e533926d3726c74ebb25889369d3daa97d3b58d31564",
         "algorithmVersion": 3,
         "families": [
           {
-            "averageResponsibility": 0.142857142857,
+            "averageResponsibility": 0.285714285714,
             "confidence": "learning",
             "eligibleGames": 2,
             "key": "combat",

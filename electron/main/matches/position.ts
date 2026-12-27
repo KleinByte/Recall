@@ -81,6 +81,30 @@ export function normalizePosition(facts: PositionFacts): NormalizedPosition {
     "UNKNOWN"
 }
 
+/** Labels and records must not infer an unknown lane from participant order. */
+export function scoreboardPosition(row: PositionFacts & {
+  role?: string
+  lane?: string
+  resolvedPosition?: string
+  positionResolverVersion?: number
+}): NormalizedPosition {
+  const role = upper(row.role)
+  const lane = upper(row.lcuLane ?? row.lane)
+  const stored = row.positionResolverVersion === POSITION_RESOLVER_VERSION
+    ? canonicalPosition(row.resolvedPosition) : undefined
+  return normalizePosition({
+    matchV5TeamPosition: row.matchV5TeamPosition,
+    matchV5IndividualPosition: row.matchV5IndividualPosition,
+    assignedPosition: row.assignedPosition,
+    legacyRole: stored ?? (role === "DUO_SUPPORT" ? "UTILITY" :
+      role === "DUO_CARRY" || role === "CARRY" ? "BOTTOM" : role),
+    lcuRole: row.lcuRole,
+    lcuLane: lane === "MID" ? "MIDDLE" : lane,
+    spell1Id: row.spell1Id,
+    spell2Id: row.spell2Id,
+  })
+}
+
 export interface TeamPositionFacts extends PositionFacts {
   participantId: number
   teamId: number

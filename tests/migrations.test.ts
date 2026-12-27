@@ -13,6 +13,7 @@ import {
 import { MatchesRepository } from "../electron/main/database/matches-repo.js"
 import { ReviewRepository } from "../electron/main/database/review-repo.js"
 import { buildMatchRow } from "./fixtures/matches.js"
+import { storeLegacyMatchGrade, storeLegacyParticipantGrades } from "./fixtures/legacy-grade-cache.js"
 import { migrationRehearsalCounts } from "../scripts/migration-rehearsal-contract.js"
 import {
   decodeStoredJsonBody,
@@ -106,6 +107,115 @@ describe("applyMigrations", () => {
       { gameId: 1, mode: "league_classic", family: "classic", isMatched: 1 },
       { gameId: 2, mode: "league_classic", family: "classic", isMatched: 0 },
     ])
+  })
+
+  it("updates v37 bot and ranked flags while preserving matches and grade artifacts", () => {
+    const db = new Database(":memory:")
+    for (const migration of migrations.slice(0, 37)) executeMigration(db, migration)
+    db.pragma("user_version = 37")
+    const puuid = "queue-owner"
+    const botIds = [860, 4210, 4220, 4240, 4250, 4260, 4320, 4321]
+    const repo = new MatchesRepository(db)
+    repo.insertMany([...botIds, 4300, 4310, 450].map((queueId) =>
+      buildMatchRow({
+        gameId: queueId, puuid, queueId, isMatched: 1, isRanked: 0,
+        ...(queueId >= 4300 ? { mode: "league_classic" as const, modeFamily: "classic" as const } : {}),
+      })))
+    db.prepare(`
+      INSERT INTO match_participants
+        (game_id, puuid, participant_id, team_id, is_player, champion_id, win,
+         kills, deaths, assists, gold_earned, damage_to_champions, damage_taken,
+         damage_self_mitigated, total_heal, time_ccing_others,
+         total_minions_killed, neutral_minions, vision_score, damage_objectives)
+      VALUES (860, ?, 1, 100, 1, 84, 1, 2, 2, 2, 10000, 10000, 10000, 5000, 1000, 5, 50, 0, 10, 1000)
+    `).run(puuid)
+    storeLegacyMatchGrade(db, { gameId: 860, puuid, grade: "A", score: 1 })
+    storeLegacyParticipantGrades(db, {
+      gameId: 860, puuid, storagePartition: 2,
+      grades: [{ participantId: 1, grade: "A", score: 1, compositePercentile: .8 }],
+    })
+    const readGrades = () => [
+      db.prepare("SELECT game_id, grade, grade_score FROM matches ORDER BY game_id").all(),
+      db.prepare("SELECT * FROM match_grade_results").all(),
+      db.prepare("SELECT * FROM match_grade_breakdown_versions").all(),
+    ]
+    const original = readGrades()
+    applyMigrations(db)
+    expect(readGrades()).toEqual(original)
+    expect(db.prepare("SELECT queue_id FROM matches WHERE is_matched = 1 ORDER BY queue_id")
+      .pluck().all()).toEqual([450, 4300, 4310])
+    expect(db.prepare("SELECT queue_id FROM matches WHERE is_ranked = 1").pluck().all()).toEqual([4310])
+    expect(repo.getSummary({ puuid }).games).toBe(3)
+    expect(db.pragma("foreign_key_check")).toEqual([])
+    db.close()
+  })
+
+  it("repairs v37 URF and Mayhem fallbacks without moving ready grades between modes", () => {
+    const db = new Database(":memory:")
+    for (const migration of migrations.slice(0, 37)) executeMigration(db, migration)
+    db.pragma("user_version = 37")
+    const repo = new MatchesRepository(db)
+    const puuid = "queue-owner"
+    const urf = [900, 1900, 3150].map((queueId, index) => buildMatchRow({
+      gameId: queueId, queueId, puuid, gameMode: "", mapId: index === 2 ? 0 : 11,
+      mode: index === 2 ? "other" : "sr_normal", modeFamily: index === 2 ? "other" : "sr",
+    }))
+    const mayhem = [2400, 2410, 2450, 3270, 3280, 4400].map((queueId, index) => buildMatchRow({
+      gameId: queueId, queueId, puuid, gameMode: index ? "" : "ARAM",
+      mapId: index === 0 ? 12 : index === 1 ? undefined : 0,
+      mode: index ? "other" : "aram", modeFamily: index ? "other" : "aram",
+    }))
+    const retained = [
+      buildMatchRow({ gameId: 450, queueId: 450, mapId: 12, puuid }),
+      buildMatchRow({ gameId: 3500, queueId: 3500, mapId: 120, gameMode: "KIWI",
+        mode: "other", modeFamily: "other", puuid }),
+      { ...mayhem[1], gameId: 21, mapId: 120 },
+      { ...urf[1], gameId: 22, queueId: 400 },
+      { ...urf[1], gameId: 23, mapId: 12 },
+      { ...mayhem[0], gameId: 24, mode: "league_classic" as const, modeFamily: "classic" as const },
+      { ...urf[1], puuid: "graded-owner" },
+      { ...mayhem[0], puuid: "graded-owner" },
+    ]
+    repo.insertMany([...urf, ...mayhem, ...retained])
+    storeLegacyMatchGrade(db, { gameId: 1900, puuid: "graded-owner", grade: "B", score: 0 })
+    // Immutable results can remain present without a match-level grade cache.
+    db.prepare(`
+      INSERT INTO match_participants
+        (game_id, puuid, participant_id, team_id, is_player, champion_id, win,
+         kills, deaths, assists, gold_earned, damage_to_champions, damage_taken,
+         damage_self_mitigated, total_heal, time_ccing_others,
+         total_minions_killed, neutral_minions, vision_score, damage_objectives)
+      VALUES (2400, 'graded-owner', 1, 100, 1, 84, 1, 2, 2, 2, 10000, 10000, 10000, 5000, 1000, 5, 50, 0, 10, 1000)
+    `).run()
+    storeLegacyParticipantGrades(db, {
+      gameId: 2400, puuid: "graded-owner", storagePartition: 2,
+      grades: [{ participantId: 1, grade: "A", score: 1, compositePercentile: .8 }],
+    })
+    const readGrades = () => [
+      db.prepare("SELECT * FROM matches WHERE puuid = 'graded-owner' ORDER BY game_id").all(),
+      db.prepare("SELECT * FROM match_participants").all(),
+      db.prepare("SELECT * FROM match_grade_attempts").all(),
+      db.prepare("SELECT * FROM match_grade_results").all(),
+      db.prepare("SELECT * FROM match_grade_breakdown_versions").all(),
+    ]
+    const originalGrades = readGrades()
+    applyMigrations(db)
+    expect(readGrades()).toEqual(originalGrades)
+    for (const row of retained) {
+      expect(repo.getMatch(row.gameId, row.puuid)).toMatchObject({
+        mode: row.mode, modeFamily: row.modeFamily, isMatched: row.isMatched,
+      })
+    }
+    expect(repo.getSummary({ puuid, mode: "urf" }).games).toBe(urf.length)
+    expect(repo.getSummary({ puuid, mode: "mayhem" }).games).toBe(mayhem.length)
+    for (const row of urf) {
+      expect(repo.getMatch(row.gameId, puuid)).toMatchObject({ mode: "urf", modeFamily: "other", isRanked: 0 })
+    }
+    for (const row of mayhem) {
+      expect(repo.getMatch(row.gameId, puuid)).toMatchObject({ mode: "mayhem", modeFamily: "aram" })
+    }
+    expect(db.pragma("foreign_key_check")).toEqual([])
+    db.close()
   })
 
   it("upgrades every historical schema version to the latest", () => {

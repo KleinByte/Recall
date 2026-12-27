@@ -173,6 +173,30 @@ function migrateCompressedSnapshotBodies(db: Database) {
   }
 }
 
+// Grade calibration is specific to the stored mode. A metadata migration
+// cannot move a ready score into another cohort without recalculating it.
+const ungradedModeV38 = `
+  grade IS NULL AND grade_score IS NULL AND role_fit_score IS NULL
+  AND COALESCE(grade_status, '') <> 'ready'
+  AND NOT EXISTS (
+    SELECT 1 FROM match_grade_attempts a
+    WHERE a.game_id = matches.game_id AND a.puuid = matches.puuid
+      AND a.grade_status = 'ready'
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM match_participants p
+    WHERE p.game_id = matches.game_id AND p.puuid = matches.puuid
+      AND (p.grade IS NOT NULL OR p.role_fit_score IS NOT NULL OR p.grade_status = 'ready')
+  )`
+
+// A scoreboard or timeline can commit just before an interrupted grade.
+// Mark the evidence in the same statement, including reimports and remaps.
+const queueGradeV38 = `
+  INSERT INTO pending_match_grades (game_id, puuid)
+    SELECT game_id, puuid FROM matches
+    WHERE game_id = NEW.game_id AND puuid = NEW.puuid AND is_matched = 1
+  ON CONFLICT(game_id, puuid) DO NOTHING;`
+
 export const migrations: Migration[] = [
   {
     version: 1,
@@ -2537,6 +2561,60 @@ export const migrations: Migration[] = [
     version: 37,
     up: MINIMAP_TELEMETRY_V37_UP,
     verify: verifyMinimapTelemetryV37,
+  },
+  {
+    // NULL means the previous release did not capture eligibility. An empty
+    // array means League explicitly supplied an unrestricted champion list.
+    version: 38,
+    up: `
+      ALTER TABLE challenges ADD COLUMN available_ids TEXT
+        CHECK (available_ids IS NULL OR (json_valid(available_ids) AND json_type(available_ids) = 'array'));
+      ALTER TABLE challenges ADD COLUMN is_reverse_direction INTEGER NOT NULL DEFAULT 0
+        CHECK (is_reverse_direction IN (0, 1));
+
+      CREATE TABLE pending_match_grades (
+        game_id INTEGER NOT NULL, puuid TEXT NOT NULL,
+        PRIMARY KEY (game_id, puuid),
+        FOREIGN KEY (game_id, puuid) REFERENCES matches (game_id, puuid) ON DELETE CASCADE
+      ) WITHOUT ROWID;
+      CREATE TRIGGER queue_new_lobby_grade AFTER INSERT ON match_participants
+      WHEN NEW.is_player = 1 BEGIN ${queueGradeV38} END;
+      CREATE TRIGGER queue_updated_lobby_grade AFTER UPDATE OF detail_version ON match_participants
+      WHEN NEW.is_player = 1 BEGIN ${queueGradeV38} END;
+      CREATE TRIGGER queue_new_timeline_grade AFTER INSERT ON match_timeline_sources
+      WHEN NEW.status = 'ready' BEGIN ${queueGradeV38} END;
+      CREATE TRIGGER queue_updated_timeline_grade AFTER UPDATE OF data_sha256 ON match_timeline_sources
+      WHEN NEW.status = 'ready' BEGIN ${queueGradeV38} END;
+
+      -- Canonical Grade and RVI commit in one transaction. A failed RVI
+      -- write also rolls back this acknowledgement, including during rebuild.
+      CREATE TRIGGER finish_pending_grade AFTER UPDATE OF grade_status ON matches
+      WHEN NEW.grade_status IS NOT NULL AND NEW.grade_algorithm_version = 3
+      BEGIN
+        DELETE FROM pending_match_grades WHERE game_id = NEW.game_id AND puuid = NEW.puuid;
+      END;
+
+      -- Match summaries are insert-once. Apply the 16.24 queue corrections
+      -- to existing databases too, preserving every game and frozen Grade.
+      UPDATE matches SET is_matched = 0, is_ranked = 0
+        WHERE queue_id IN (860, 4210, 4220, 4240, 4250, 4260, 4320, 4321)
+          AND (is_matched <> 0 OR is_ranked <> 0);
+      UPDATE matches SET is_ranked = 1 WHERE queue_id = 4310 AND is_ranked <> 1;
+
+      -- 16.24 queue IDs also identify games with missing mode or map data.
+      -- Restrict repairs to the old fallback modes and compatible maps.
+      UPDATE matches SET mode = 'urf', mode_family = 'other', is_ranked = 0
+        WHERE queue_id IN (900, 1900, 3150) AND mode IN ('sr_normal', 'other')
+          AND COALESCE(map_id, 0) IN (0, 11)
+          AND ${ungradedModeV38};
+      INSERT INTO pending_match_grades (game_id, puuid)
+        SELECT game_id, puuid FROM matches
+        WHERE queue_id IN (2400, 2410, 2450, 3270, 3280, 4400) AND mode IN ('aram', 'other')
+          AND COALESCE(map_id, 0) IN (0, 12)
+          AND ${ungradedModeV38};
+      UPDATE matches SET mode = 'mayhem', mode_family = 'aram'
+        WHERE (game_id, puuid) IN (SELECT game_id, puuid FROM pending_match_grades);
+    `,
   },
 ]
 

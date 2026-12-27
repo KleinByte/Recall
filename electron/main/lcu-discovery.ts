@@ -38,18 +38,23 @@ export function parseLeagueClientInstallPath(commandLine: string) {
 }
 
 export function parseLcuLockfile(lockfile: string): LcuCredentials | undefined {
-  const [processName, processId, portText, password, protocol] = lockfile
+  const [processName, processId, portText, password, protocol, extra] = lockfile
     .trim()
     .split(":")
   const port = Number(portText)
 
   if (
     processName !== "LeagueClient" ||
-    !Number.isInteger(Number(processId)) ||
+    extra !== undefined ||
+    !/^\d+$/.test(processId) ||
+    !/^\d+$/.test(portText) ||
+    !Number.isSafeInteger(Number(processId)) ||
+    Number(processId) <= 0 ||
     !Number.isInteger(port) ||
     port <= 0 ||
+    port > 65_535 ||
     !password ||
-    !protocol
+    protocol !== "https"
   ) {
     return undefined
   }
@@ -79,6 +84,8 @@ export class LcuDiscovery extends EventEmitter {
   private discoveryTimer?: NodeJS.Timeout
   private lockfilePath?: string
   private previousLockfile?: string
+  private readRetry?: NodeJS.Timeout
+  private readonly lockfileChanged = () => this.readLockfile()
   private discovering = false
   private stopped = true
 
@@ -90,7 +97,7 @@ export class LcuDiscovery extends EventEmitter {
       this.stopped = false
       this.lockfilePath = configuredLockfile
       this.installDirectory = leagueInstallDirectoryFromLockfilePath(configuredLockfile)
-      watchFile(this.lockfilePath, { interval: 1_000 }, () => this.readLockfile())
+      watchFile(this.lockfilePath, { interval: 1_000 }, this.lockfileChanged)
       this.readLockfile()
       return
     }
@@ -108,7 +115,9 @@ export class LcuDiscovery extends EventEmitter {
   stop() {
     this.stopped = true
     if (this.discoveryTimer) clearInterval(this.discoveryTimer)
-    if (this.lockfilePath) unwatchFile(this.lockfilePath)
+    if (this.readRetry) clearTimeout(this.readRetry)
+    this.readRetry = undefined
+    if (this.lockfilePath) unwatchFile(this.lockfilePath, this.lockfileChanged)
     this.discoveryTimer = undefined
     this.installDirectory = undefined
     this.lockfilePath = undefined
@@ -139,28 +148,39 @@ export class LcuDiscovery extends EventEmitter {
       this.lockfilePath = path.join(installDirectory, "lockfile")
       if (this.discoveryTimer) clearInterval(this.discoveryTimer)
       this.discoveryTimer = undefined
-      watchFile(this.lockfilePath, { interval: 1000 }, () => this.readLockfile())
+      watchFile(this.lockfilePath, { interval: 1000 }, this.lockfileChanged)
       this.readLockfile()
     } finally {
       this.discovering = false
     }
   }
 
-  private readLockfile() {
-    if (!this.lockfilePath || !existsSync(this.lockfilePath)) {
+  private readLockfile(attempt = 0) {
+    if (!this.lockfilePath || this.stopped) return
+    if (this.readRetry) clearTimeout(this.readRetry)
+    this.readRetry = undefined
+    let lockfile = ""
+    let missing = false
+    try {
+      lockfile = readFileSync(this.lockfilePath, "utf8")
+    } catch (error) {
+      missing = (error as NodeJS.ErrnoException).code === "ENOENT"
+    }
+    if (lockfile === this.previousLockfile) return
+    const credentials = parseLcuLockfile(lockfile)
+    if (!credentials) {
+      // Windows can deny the first read of a newly created file. Unlocking it
+      // does not change mtime, so waiting for another watch event can stall.
+      if (!missing && attempt < 4) {
+        this.readRetry = setTimeout(() => this.readLockfile(attempt + 1), 250 * 2 ** attempt)
+        return
+      }
       if (this.previousLockfile) {
         this.previousLockfile = undefined
         this.emit("disconnect")
       }
       return
     }
-
-    const lockfile = readFileSync(this.lockfilePath, "utf8")
-    if (lockfile === this.previousLockfile) return
-
-    const credentials = parseLcuLockfile(lockfile)
-    if (!credentials) return
-
     this.previousLockfile = lockfile
     this.emit("connect", credentials)
   }
@@ -176,6 +196,7 @@ function findLeagueClientInstallDirectory(): Promise<string | undefined> {
         "-Command",
         "Get-CimInstance -ClassName Win32_Process -Filter \"Name = 'LeagueClientUx.exe'\" | Select-Object -ExpandProperty CommandLine",
       ],
+      { windowsHide: true, timeout: DISCOVERY_INTERVAL_MS },
       (error, stdout) => {
         if (error) {
           resolve(undefined)

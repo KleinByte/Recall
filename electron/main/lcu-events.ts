@@ -13,19 +13,34 @@ const INITIAL_RECONNECT_DELAY_MS = 500
 const MAXIMUM_RECONNECT_DELAY_MS = 15_000
 
 function parseSessionEvent(event: ChampSelectSessionEvent) {
-  return event.actions
-    .flat()
-    .find(
+  if (!Number.isSafeInteger(event.localPlayerCellId) || event.localPlayerCellId < 0) return
+  // ARAM trades and bench swaps update the roster even if the pick action
+  // still points to the champion originally rolled.
+  const local = Array.isArray(event.myTeam)
+    ? event.myTeam.find((row) => row?.cellId === event.localPlayerCellId)
+    : undefined
+  if (local && Number.isSafeInteger(local.championId)) {
+    return local.championId > 0 ? local.championId : local.championPickIntent ?? 0
+  }
+  if (!Array.isArray(event.actions)) return
+  return event.actions.flat()
+    .findLast(
       (action) =>
-        action.isAllyAction === true &&
+        action?.isAllyAction === true &&
         action.type === "pick" &&
+        Number.isSafeInteger(action.championId) &&
         action.actorCellId === event.localPlayerCellId,
     )?.championId
 }
 
 function parseEventMessage(message: string) {
-  const [, type, payload] = JSON.parse(message) as [number, LCUEvents, any]
-  return { type, data: payload.data }
+  const [opcode, type, payload] = JSON.parse(message)
+  if (opcode !== 8 || !payload || typeof payload !== "object") return
+  if (payload.eventType === "Delete") {
+    return type === LCUEvents.ChampSelectSession ? { type, data: null } : undefined
+  }
+  if (!payload.data || typeof payload.data !== "object") return
+  return { type, data: payload.data } as LCUEventMessage
 }
 
 /**
@@ -58,8 +73,12 @@ export class LcuEvents extends EventEmitter {
     this.stopped = true
     if (this.timer) clearTimeout(this.timer)
     this.timer = undefined
-    this.socket?.removeAllListeners()
-    this.socket?.terminate()
+    if (this.socket) {
+      this.socket.removeAllListeners()
+      // ws emits an asynchronous error when a connecting socket is terminated.
+      this.socket.on("error", () => undefined)
+      this.socket.terminate()
+    }
     this.socket = undefined
     this.removeAllListeners()
   }
@@ -114,34 +133,39 @@ export class LcuEvents extends EventEmitter {
   }
 
   private handleMessage(raw: string) {
-    let event: LCUEventMessage
+    let event: ReturnType<typeof parseEventMessage>
 
     try {
-      event = parseEventMessage(raw) as LCUEventMessage
+      event = parseEventMessage(raw)
     } catch {
       return
     }
 
+    if (!event) return
     switch (event.type) {
       case LCUEvents.EndOfGameStats:
         this.emit("end-of-game", event.data)
         break
 
       case LCUEvents.ChampSelectSession: {
-        if (!event.data || !Array.isArray(event.data.actions)) break
+        if (!event.data) {
+          this.emit("pick", null)
+          break
+        }
+        if (this.inGame || (!Array.isArray(event.data.actions) && !Array.isArray(event.data.myTeam))) break
         this.emit("champ-select", event.data)
         const championId = parseSessionEvent(event.data)
-        if (championId !== undefined && championId < 0) {
-          this.emit("pick", null)
-        } else if (championId) {
-          this.emit("pick", championId)
+        if (championId !== undefined && Number.isSafeInteger(championId)) {
+          this.emit("pick", championId > 0 ? championId : null)
         }
         break
       }
 
       case LCUEvents.GameSession:
         if (!event.data || typeof event.data.phase !== "string") break
-        this.emit("phase", event.data.phase)
+        // A reconnect can skip every phase between two InProgress games.
+        // Preserve the identity so consumers can recheck against gameflow.
+        this.emit("phase", event.data.phase, event.data)
         if (event.data.phase === "InProgress") {
           if (!this.inGame) {
             this.inGame = true

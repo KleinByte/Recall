@@ -8,21 +8,27 @@ import PostGameBanner from "./components/PostGameBanner.vue"
 import UpdateRecallAnimation from "./components/UpdateRecallAnimation.vue"
 import UpdateReadyBanner from "./components/UpdateReadyBanner.vue"
 import WindowTitleBar from "./components/WindowTitleBar.vue"
+import EmptyState from "./components/ui/EmptyState.vue"
+import PageHeader from "./components/ui/PageHeader.vue"
 import {
   currentAppVersion,
   hasUnseenPatchNotes,
 } from "./data/patch-notes"
 import { api } from "./helpers/api"
 import { useApiEvents } from "./helpers/use-api-events"
+import { setDisplayTimezone } from "./helpers/display-time"
 import { loadDataDragonVersion } from "./helpers/ddragon"
 import {
   detailChampionId,
   goTo,
   page,
+  resetAccountNavigation,
   reviewMatch,
+  type PageId,
 } from "./helpers/navigation"
-import { parseMerakiFile } from "./helpers/utils"
-import type { AramStats, Champion, Summoner } from "./types/lol"
+import { ARAM_REFRESH_MS, fetchAramBalance, isAramBalance, type AramBalance } from "./helpers/aram-balance"
+import type { Champion, Summoner } from "./types/lol"
+import { championNameById } from "./helpers/format"
 import type { MatchRow, PersonalRecord } from "./types/stats"
 import type { LiveSession } from "./types/live"
 import type { RecordNotification } from "./types/notifications"
@@ -41,9 +47,10 @@ const SettingsPage = defineAsyncComponent(() => import("./pages/SettingsPage.vue
 const SkillPage = defineAsyncComponent(() => import("./pages/SkillPage.vue"))
 
 const connected = ref(false)
+const clientVersion = ref<string>()
 const summoner = ref<Summoner | null>(null)
 const allChampions = ref<Champion[] | null>(null)
-const stats = ref<AramStats | null>(null)
+const balance = ref<AramBalance | null>(null)
 const lastGame = ref<MatchRow | null>(null)
 const lastGameRecords = ref<PersonalRecord[]>([])
 const recordNotifications = ref<RecordNotification[]>([])
@@ -53,6 +60,10 @@ const showPatchNotes = ref(false)
 const updateStatus = ref<UpdateStatus>({ kind: "up-to-date" })
 const dismissedUpdateVersion = ref<string | null>(null)
 const startupState = ref<StartupState | null>(null)
+const startupUnavailable = ref(false)
+const reloadWindow = () => window.location.reload()
+const preferenceError = ref("")
+let settingsRevision = 0
 const installingUpdateVersion = new URLSearchParams(window.location.search)
   .get("updating")
 const showcaseMode = import.meta.env.DEV && new URLSearchParams(window.location.search).has("showcase")
@@ -63,46 +74,110 @@ const updateAnimation = ref<{
   version: string
 } | null>(null)
 let hasFocusedLiveGame = false
+let connectionRevision = 0
+let refreshRevision = 0
+const accountPuuid = ref<string>()
+const accountRevision = ref(0)
 const events = useApiEvents()
 
 const isColoredWhenDone = ref(false)
 const showChampionNames = ref(false)
 const sidebarCollapsed = ref(false)
 const sidebarPage = computed(() => page.value === "champion" ? "champions" : page.value)
+const personalPages: Partial<Record<PageId, string>> = {
+  matches: "Matches", review: "Match Review", progress: "Progress", skill: "Skill",
+}
+const hasAccount = computed(() => Boolean(accountPuuid.value || connected.value || showcaseMode))
+const firstConnectionPage = computed(() => {
+  if (hasAccount.value) return
+  if (page.value === "champion" && detailChampionId.value) {
+    return championNameById(allChampions.value, detailChampionId.value)
+  }
+  return personalPages[page.value]
+})
 
-async function fetchAramStats() {
-  const response = await fetch(
-    "https://cdn.merakianalytics.com/riot/lol/resources/latest/en-US/champions.json",
-    { cache: "no-cache" },
-  )
-  const parsed = parseMerakiFile(await response.json())
-  void api.saveAramStats(parsed)
-  stats.value = parsed
+let balanceRequest: Promise<void> | undefined
+function fetchAramStats() {
+  balanceRequest ??= fetchAramBalance().then(async (data) => {
+    await api.saveAramStats(data)
+    balance.value = data
+  }).finally(() => { balanceRequest = undefined })
+  return balanceRequest
 }
 
-async function loadChampions() {
+async function loadChampions(revision: number) {
   try {
-    allChampions.value = await api.getChampions()
+    const champions = await api.getChampions()
+    if (revision === connectionRevision) allChampions.value = champions
   } catch (error) {
     console.warn("Could not load champion data", error)
   }
 }
 
+function updateConnection(status: Awaited<ReturnType<typeof api.getStatus>>) {
+  const revision = ++connectionRevision
+  const owner = status.summoner?.puuid ?? status.ownerPuuid
+  // Ordinary disconnects omit the owner and retain offline history. An
+  // explicit null after a history clear retires all account-specific UI.
+  const ownerChanged = owner !== undefined && (owner ?? undefined) !== accountPuuid.value && revision > 1
+  if (ownerChanged) {
+    accountRevision.value++
+    if (accountPuuid.value) resetAccountNavigation()
+    allChampions.value = null
+    clientVersion.value = undefined
+    lastGame.value = null
+    lastGameRecords.value = []
+    recordNotifications.value = []
+    hasFocusedLiveGame = false
+  }
+  if (owner !== undefined) accountPuuid.value = owner ?? undefined
+  if (ownerChanged || !status.connected || status.connected !== connected.value) {
+    refreshRevision++
+    refreshMessage.value = null
+    refreshing.value = false
+  }
+  connected.value = status.connected
+  summoner.value = status.summoner
+  if (status.connected) {
+    void api.getClientGameVersion().then((version) => {
+      if (revision === connectionRevision) clientVersion.value = version
+    }).catch(() => {
+      if (revision === connectionRevision) clientVersion.value = undefined
+    })
+  } else {
+    clientVersion.value = undefined
+  }
+  void loadChampions(revision)
+}
+
 async function loadSettings() {
-  const storedSettings = await api.getUiSettings()
-  if (storedSettings) {
-    isColoredWhenDone.value = storedSettings.isColoredWhenDone
-    showChampionNames.value = storedSettings.showChampionNames
-    sidebarCollapsed.value = storedSettings.sidebarCollapsed
+  const revision = settingsRevision
+  try {
+    const storedSettings = await api.getUiSettings()
+    if (storedSettings && revision === settingsRevision) {
+      isColoredWhenDone.value = storedSettings.isColoredWhenDone
+      showChampionNames.value = storedSettings.showChampionNames
+      sidebarCollapsed.value = storedSettings.sidebarCollapsed
+    }
+  } catch {
+    if (revision === settingsRevision) preferenceError.value = "Couldn’t load your display preferences."
   }
 }
 
-function persistSettings() {
-  void api.saveUiSettings({
-    isColoredWhenDone: isColoredWhenDone.value,
-    showChampionNames: showChampionNames.value,
-    sidebarCollapsed: sidebarCollapsed.value,
-  })
+async function persistSettings() {
+  const revision = ++settingsRevision
+  preferenceError.value = ""
+  try {
+    await api.saveUiSettings({
+      isColoredWhenDone: isColoredWhenDone.value,
+      showChampionNames: showChampionNames.value,
+      sidebarCollapsed: sidebarCollapsed.value,
+    })
+  } catch {
+    if (revision === settingsRevision) {
+      preferenceError.value = "Display preferences changed for this session only. Recall couldn’t save them."
+    }
+  }
 }
 
 async function runStartupTransition() {
@@ -125,7 +200,9 @@ async function runStartupTransition() {
 
   if (!hasNewPatchNotes) return
   showPatchNotes.value = true
-  void api.saveLastSeenPatchNotesVersion(currentAppVersion)
+  void api.saveLastSeenPatchNotesVersion(currentAppVersion).catch(() => {
+    console.warn("Recall could not remember the last opened patch notes")
+  })
 }
 
 async function installUpdateWithRecall() {
@@ -146,18 +223,23 @@ async function installUpdateWithRecall() {
 async function refreshAll() {
   if (refreshing.value || !connected.value) return
 
+  const revision = ++refreshRevision
   refreshing.value = true
   refreshMessage.value = null
   try {
     const result = await api.refreshAll()
-    refreshMessage.value = result.inserted > 0
+    if (revision !== refreshRevision) return
+    refreshMessage.value = result.historyUnavailable
+      ? "Match history unavailable. Try again when League is ready."
+      : result.inserted > 0
       ? `Refreshed: ${result.inserted} new match${result.inserted === 1 ? "" : "es"}`
       : "Refresh complete"
   } catch (error) {
+    if (revision !== refreshRevision) return
     console.warn("Could not refresh client data", error)
     refreshMessage.value = "Refresh failed — check that League is open"
   } finally {
-    refreshing.value = false
+    if (revision === refreshRevision) refreshing.value = false
   }
 }
 
@@ -181,40 +263,46 @@ onMounted(async () => {
   // The update-guard renderer intentionally has no IPC handlers and must not
   // touch application state while the installer is replacing the old build.
   if (installingUpdateVersion) return
-  startupState.value = await api.getStartupState()
+  try {
+    startupState.value = await api.getStartupState()
+  } catch {
+    startupUnavailable.value = true
+    return
+  }
   events.on("startup:state-changed", (state: StartupState) => {
     startupState.value = state
   })
   if (startupState.value.kind !== "ready") return
   api.notifyReady()
+  let timezoneChanged = false
+  events.on("recall:timezone-changed", ({ timeZone }: { timeZone: string }) => {
+    timezoneChanged = true
+    setDisplayTimezone(timeZone)
+  })
+  void api.getDisplayTimezone().then(({ timeZone }) => {
+    if (!timezoneChanged) setDisplayTimezone(timeZone)
+  }).catch(() => { /* Keep the system fallback if the preference is unavailable. */ })
   void loadDataDragonVersion()
   void runStartupTransition()
 
-  const storedStats = await api.getAramStats<AramStats>()
-  if (storedStats) {
-    stats.value = storedStats
-  } else {
-    void fetchAramStats()
-  }
+  events.on("lcu:status", updateConnection)
+  void api.getStatus().then((status) => {
+    if (!connectionRevision) updateConnection(status)
+  }).catch(() => {
+    if (!connectionRevision) updateConnection({ connected: false, summoner: null })
+  })
+  void loadSettings()
+  void api.getAramStats<AramBalance>().then((stored) => {
+    if (isAramBalance(stored)) {
+      balance.value = stored
+      const age = Date.now() - stored.checkedAt
+      if (age >= 0 && age < ARAM_REFRESH_MS) return
+    }
+    return fetchAramStats()
+  }).catch(() => { /* Keep the live roster usable offline. */ })
 
-  await loadSettings()
-  await loadChampions()
-
-  const status = await api.getStatus()
-  connected.value = status.connected
-  summoner.value = status.summoner
-  if (status.connected) void loadChampions()
-
-  events.on(
-    "lcu:status",
-    (payload: { connected: boolean; summoner: Summoner | null }) => {
-      connected.value = payload.connected
-      summoner.value = payload.summoner
-      if (payload.connected) void loadChampions()
-    },
-  )
-
-  events.on("live:updated", (live: LiveSession) => {
+  let liveEventReceived = false
+  function showLiveGame(live: LiveSession) {
     document.documentElement.dataset.livePhase = live.phase
     if (live.phase === "Idle") {
       hasFocusedLiveGame = false
@@ -222,14 +310,23 @@ onMounted(async () => {
       goTo("live")
       hasFocusedLiveGame = true
     }
+  }
+  events.on("live:updated", (live: LiveSession) => {
+    liveEventReceived = true
+    showLiveGame(live)
   })
+  void api.getLiveSession().then((live) => {
+    if (!liveEventReceived && !showcaseMode) showLiveGame(live)
+  }).catch(() => { /* A later live event will supply the current state. */ })
 
+  let updateEventReceived = false
   events.onUpdateStatus((status) => {
+    updateEventReceived = true
     updateStatus.value = status
   })
   void api.getUpdateStatus().then((status) => {
-    updateStatus.value = status
-  })
+    if (!updateEventReceived) updateStatus.value = status
+  }).catch(() => { /* Keep listening for the background update check. */ })
 
   // Shown wherever the user happens to be, and never steals focus.
   events.on("match:recorded", (match: MatchRow) => {
@@ -287,6 +384,7 @@ onMounted(async () => {
       <AppSidebar
         :page="sidebarPage"
         :connected="connected"
+        :client-version="clientVersion"
         :summoner="summoner"
         :refreshing="refreshing"
         :refresh-message="refreshMessage"
@@ -296,7 +394,11 @@ onMounted(async () => {
         @refresh="refreshAll"
       />
 
-      <main class="content">
+      <main :key="accountRevision" class="content">
+        <div v-if="preferenceError" class="settings-warning" role="alert">
+          {{ preferenceError }}
+          <button class="league-button" @click="preferenceError = ''">Dismiss</button>
+        </div>
         <ChampSelectBanner :champions="allChampions" />
 
         <PostGameBanner
@@ -315,8 +417,15 @@ onMounted(async () => {
           @install="installUpdateWithRecall"
         />
 
+        <section v-if="firstConnectionPage" class="first-connection">
+          <PageHeader :title="firstConnectionPage" eyebrow="Your League history" />
+          <EmptyState
+            title="Connect your League account"
+            description="Open the League client and sign in. Recall will load your recent matches automatically and keep them available offline."
+          />
+        </section>
         <DashboardPage
-          v-if="page === 'dashboard'"
+          v-else-if="page === 'dashboard'"
           :champions="allChampions"
           :connected="connected"
         />
@@ -324,7 +433,8 @@ onMounted(async () => {
         <LiveGamePage
           v-else-if="page === 'live'"
           :champions="allChampions"
-          :aram-stats="stats"
+          :aram-stats="balance?.stats ?? null"
+          :aram-modified-at="balance?.modifiedAt"
         />
 
         <ReviewPage
@@ -361,7 +471,7 @@ onMounted(async () => {
         <ChampionsPage
           v-else-if="page === 'champions'"
           :champions="allChampions"
-          :connected="connected"
+          :has-account="hasAccount"
         />
 
         <ChampionDetailPage
@@ -383,8 +493,8 @@ onMounted(async () => {
             showChampionNames = $event;
             persistSettings()
           "
-          @refetch="loadChampions"
-          @refetch-aram-stats="fetchAramStats"
+          :refresh-aram-stats="fetchAramStats"
+          :aram-modified-at="balance?.modifiedAt"
           @view-patch-notes="showPatchNotes = true"
           @install-update="installUpdateWithRecall"
         />
@@ -407,7 +517,12 @@ onMounted(async () => {
         :version="updateAnimation.version"
       />
     </div>
-    <main v-else class="startup-loading" aria-label="Opening Recall" />
+    <main v-else class="startup-loading" aria-label="Opening Recall">
+      <div v-if="startupUnavailable" role="alert">
+        <p>Recall couldn’t check your local history.</p>
+        <button class="league-button" @click="reloadWindow">Try again</button>
+      </div>
+    </main>
   </div>
 </template>
 
@@ -431,9 +546,28 @@ onMounted(async () => {
 
 .startup-loading {
   flex: 1;
+  display: grid;
+  place-items: center;
+  color: var(--ui-text);
+  text-align: center;
   background:
     radial-gradient(circle at 50% 30%, var(--ui-page-ambient-energy), transparent 30%),
     var(--ui-canvas);
+}
+
+.settings-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-3);
+  padding: var(--ui-space-3);
+  background: var(--ui-surface-panel);
+  color: var(--ui-accent);
+}
+
+.first-connection {
+  display: grid;
+  gap: var(--ui-space-5);
 }
 
 .content {

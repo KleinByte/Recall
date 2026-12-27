@@ -321,7 +321,11 @@ export class MetricObservationsRepository {
     puuid: string,
     algorithmVersion: number,
     recipeId: string,
+    gameIds?: readonly number[],
   ): OwnerMetricObservation[] {
+    if (gameIds?.length === 0) return []
+    // Avoid reading every detailed metric in a career for a single review.
+    const scope = gameIds ? "AND observation.game_id IN (SELECT value FROM json_each(?))" : ""
     return (this.db.prepare(`
       SELECT ${OBSERVATION_SELECT}, match.played_at AS playedAt
       FROM ${OBSERVATION_DETAILS} observation
@@ -334,8 +338,9 @@ export class MetricObservationsRepository {
         ON match.game_id = observation.game_id AND match.puuid = observation.puuid
       WHERE observation.puuid = ? AND observation.algorithm_version = ?
         AND observation.recipe_id = ?
+        ${scope}
       ORDER BY match.played_at, observation.game_id, observation.metric_key
-    `).all(puuid, algorithmVersion, recipeId) as OwnerObservationRow[])
+    `).all(puuid, algorithmVersion, recipeId, ...(gameIds ? [JSON.stringify(gameIds)] : [])) as OwnerObservationRow[])
       .map((row) => ({ ...mapObservation(row), playedAt: row.playedAt }))
   }
 

@@ -59,6 +59,8 @@ describe("typed settings store", () => {
       showChampionNames: false,
       sidebarCollapsed: true,
     })
+    expect(settings.getMain("settings")?.sidebarCollapsed).toBe(true)
+    expect(raw.set).toHaveBeenCalledTimes(1)
   })
 
   it("rejects renderer access before touching storage", () => {

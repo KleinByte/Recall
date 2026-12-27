@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import GradeBadge from "../../components/GradeBadge.vue"
+import { formatDisplayDateTime } from "../../helpers/display-time"
 import {
   championIconUrl,
   championNameById,
@@ -24,32 +25,34 @@ const championName = (id: number) => championNameById(props.champions, id)
 
 <template>
   <ul class="game-list">
-    <li
-      v-for="game in games"
-      :key="game.gameId"
-      class="game"
-      :class="game.win ? 'won' : 'lost'"
-      @click="emit('openMatch', game)"
-    >
-      <GradeBadge :grade="game.grade" :status="game.gradeStatus" />
-      <img
-        :src="championIconUrl(game.championId)"
-        :alt="championName(game.championId)"
-        class="portrait"
-      />
-      <div class="game-body">
-        <div class="game-name">{{ championName(game.championId) }}</div>
-        <div class="muted game-meta">
-          {{ game.queueName ?? modeLabel(game.mode) }} ·
-          {{ formatDuration(game.durationSecs) }}
-        </div>
-      </div>
-      <div class="numeric game-kda">
-        {{ game.kills }}/{{ game.deaths }}/{{ game.assists }}
-      </div>
-      <div class="muted game-date">
-        {{ formatRelativeDate(game.playedAt) }}
-      </div>
+    <li v-for="game in games" :key="game.gameId">
+      <button
+        type="button"
+        class="game"
+        :class="game.win ? 'won' : 'lost'"
+        :aria-label="`Review ${championName(game.championId)} ${game.win ? 'victory' : 'defeat'} in ${game.queueName ?? modeLabel(game.mode)}, ${formatDisplayDateTime(game.playedAt)}`"
+        @click="emit('openMatch', game)"
+      >
+        <GradeBadge :grade="game.grade" :status="game.gradeStatus" />
+        <img
+          :src="championIconUrl(game.championId)"
+          :alt="championName(game.championId)"
+          class="portrait"
+        />
+        <span class="game-body">
+          <span class="game-name">{{ championName(game.championId) }}</span>
+          <span class="muted game-meta">
+            {{ game.queueName ?? modeLabel(game.mode) }} ·
+            {{ formatDuration(game.durationSecs) }}
+          </span>
+        </span>
+        <span class="numeric game-kda">
+          {{ game.kills }}/{{ game.deaths }}/{{ game.assists }}
+        </span>
+        <span class="muted game-date">
+          {{ formatRelativeDate(game.playedAt) }}
+        </span>
+      </button>
     </li>
   </ul>
 </template>
@@ -66,6 +69,10 @@ const championName = (id: number) => championNameById(props.champions, id)
 
 .game {
   position: relative;
+  width: 100%;
+  text-align: left;
+  color: inherit;
+  font: inherit;
   display: grid;
   grid-template-columns: 34px 28px 1fr auto auto;
   align-items: center;
@@ -102,6 +109,8 @@ const championName = (id: number) => championNameById(props.champions, id)
 }
 
 .game:hover .game-name { color: var(--ui-accent); }
+.game:focus-visible { outline: 2px solid var(--ui-focus-ring); outline-offset: 1px; }
+.game-body { display: grid; }
 
 .game-name {
   color: var(--ui-text);

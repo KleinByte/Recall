@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { BrowserWindow, desktopCapturer } from "electron"
 import type { DesktopCapturerSource, NativeImage } from "electron"
 import type { RgbaFrame } from "../../../src/shared/minimap/contracts.js"
+import { boundedRect } from "./image-ops.js"
 import type {
   CaptureBackendHealth,
   CaptureRegionInput,
@@ -909,23 +910,19 @@ export class ElectronDesktopCaptureBackend implements MinimapCaptureBackend {
   private normalizeRegionInput(input: CaptureRegionInput): CaptureRendererFrameRequest {
     const fullSize = this.expectedFrameSize
     if (!fullSize) throw new CaptureBackendError("capture_frame_dimensions_invalid")
-    const sourceRect = {
-      x: Math.round(input.sourceRect.x),
-      y: Math.round(input.sourceRect.y),
-      width: Math.round(input.sourceRect.width),
-      height: Math.round(input.sourceRect.height),
-    }
+    const requested = input.sourceRect
     if (
-      !Object.values(sourceRect).every(Number.isSafeInteger) ||
-      sourceRect.x < 0 ||
-      sourceRect.y < 0 ||
-      sourceRect.width <= 0 ||
-      sourceRect.height <= 0 ||
-      sourceRect.x + sourceRect.width > fullSize.width ||
-      sourceRect.y + sourceRect.height > fullSize.height
+      ![requested.x, requested.y, requested.width, requested.height].every(Number.isFinite) ||
+      requested.x < 0 || requested.y < 0 ||
+      requested.width <= 0 || requested.height <= 0 ||
+      requested.x + requested.width > fullSize.width ||
+      requested.y + requested.height > fullSize.height
     ) {
       throw new CaptureBackendError("capture_region_invalid")
     }
+    // Use the same pixel boundaries as the full-frame OpenCV crop. Rounding
+    // origin and extent separately shifts fractional HUD insets between frames.
+    const sourceRect = boundedRect(requested, fullSize.width, fullSize.height)
     return {
       sourceRect,
       outputWidth: normalizedDimension(

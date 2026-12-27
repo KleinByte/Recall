@@ -20,7 +20,7 @@ const asset = (augmentId: number) => props.assets.augments[augmentId]
     <header>
       <div>
         <p class="eyebrow">Personal Mayhem intel</p>
-        <h2 class="section-title">Best augments on {{ championName }}</h2>
+        <h2 class="section-title">Augment history on {{ championName }}</h2>
       </div>
       <span class="history-chip">Your history</span>
     </header>
@@ -29,19 +29,19 @@ const asset = (augmentId: number) => props.assets.augments[augmentId]
         v-for="(summary, index) in summaries"
         :key="summary.augmentId"
         :augment-id="summary.augmentId"
-        :name="asset(summary.augmentId)?.name || `Augment ${summary.augmentId}`"
-        :icon="asset(summary.augmentId)?.icon || publicAssetUrl('recall-icon.png')"
+        :name="asset(summary.augmentId)?.name || summary.name || `Augment ${summary.augmentId}`"
+        :icon="asset(summary.augmentId)?.icon || summary.iconPath || publicAssetUrl('recall-icon.png')"
         :description="asset(summary.augmentId)?.description"
-        :rarity="asset(summary.augmentId)?.rarity"
+        :rarity="asset(summary.augmentId)?.rarity || summary.rarity"
         :summary="summary"
-        :rank="index + 1"
+        :rank="summary.gradedGames ? index + 1 : undefined"
         :compact="compact"
       />
     </div>
     <p v-else class="empty-copy muted">
       {{ loading ? "Reading your Mayhem history…" : `No recorded augment sample for ${championName} yet.` }}
     </p>
-    <p class="policy-copy">Ranked from your champion-specific grade, KDA, damage, and sample size. Win rate is excluded under Riot's augment policy.</p>
+    <p class="policy-copy">Sorted by your Mayhem Recall score on this champion. Small samples carry less weight until eight graded games. Win rate is excluded.</p>
   </section>
 </template>
 

@@ -264,16 +264,24 @@ export function halfLifeWeight(age: number, halfLife: number): number {
 
 /** Kish effective sample size: (sum w)^2 / sum(w^2). */
 export function effectiveSampleSize(weights: readonly number[]): number {
-  let sum = 0
-  let squared = 0
+  let scale = 0
   for (const weight of weights) {
     if (!Number.isFinite(weight) || weight < 0) {
       throw new RangeError("weights must be non-negative finite numbers")
     }
-    sum += weight
-    squared += weight * weight
+    scale = Math.max(scale, weight)
   }
-  return squared === 0 ? 0 : sum * sum / squared
+  if (!scale) return 0
+  // Kish n is invariant under a common scale. Normalizing keeps even an
+  // old, low-weight subgroup measurable when squaring would underflow.
+  let sum = 0
+  let squared = 0
+  for (const weight of weights) {
+    const relative = weight / scale
+    sum += relative
+    squared += relative * relative
+  }
+  return sum * sum / squared
 }
 
 export function confidenceForEffectiveGames(
@@ -355,6 +363,13 @@ function aggregateScores(
   }
 }
 
+/** The repository records an omitted frozen arm with two explicit nulls.
+ * Older callers may supply a weight but no score, and still need the metric fallback. */
+function omittedGradeArm(observation: RviMatchObservation, key: string): boolean {
+  return observation.familyPercentiles[key] === null &&
+    observation.familyResponsibilityWeights[key] === null
+}
+
 function aggregateFamilyResponsibility(
   values: readonly WeightedObservation[],
   familyKey: string,
@@ -363,6 +378,7 @@ function aggregateFamilyResponsibility(
   const resolve = (observation: RviMatchObservation) => {
     const explicit = observation.familyResponsibilityWeights[familyKey]
     if (explicit !== null && explicit !== undefined) return explicit
+    if (omittedGradeArm(observation, familyKey)) return null
     const metrics = observation.metrics?.filter((metric) =>
       metric.vector === familyKey && metric.tier !== "N/A") ?? []
     return metrics.length ? metrics.reduce((sum, metric) => sum + metric.gradeWeight, 0) : null
@@ -393,6 +409,7 @@ function matchVectorScore(
 ): number | null | undefined {
   const explicit = observation.familyPercentiles[vector]
   if (explicit !== null && explicit !== undefined) return explicit
+  if (omittedGradeArm(observation, vector)) return null
   const rows = observation.metrics ?? []
   const requiredCore = RVI_METRIC_POLICIES.filter((policy) =>
     policy.vector === vector && policy.tier === "CORE")
@@ -547,20 +564,23 @@ export function weightedQuantile(
   if (!Number.isFinite(probability) || probability < 0 || probability > 1) {
     throw new RangeError("probability must be between 0 and 1")
   }
+  let scale = 0
   for (const value of values) {
     if (!Number.isFinite(value.value) || !Number.isFinite(value.weight) || value.weight < 0) {
       throw new RangeError("weighted values must contain finite values and non-negative weights")
     }
+    scale = Math.max(scale, value.weight)
   }
+  if (!scale) return null
   const ordered = values.filter((value) => value.weight > 0)
     .sort((left, right) => left.value - right.value)
-  const totalWeight = ordered.reduce((sum, value) => sum + value.weight, 0)
-  if (totalWeight === 0) return null
+  if (probability === 1) return ordered.at(-1)!.value
+  const totalWeight = ordered.reduce((sum, value) => sum + value.weight / scale, 0)
   const target = probability * totalWeight
   let cumulative = 0
   for (const value of ordered) {
-    cumulative += value.weight
-    if (cumulative + Number.EPSILON >= target) return value.value
+    cumulative += value.weight / scale
+    if (cumulative >= target) return value.value
   }
   return ordered.at(-1)!.value
 }

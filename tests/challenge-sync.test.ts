@@ -115,6 +115,27 @@ describe("ChallengeSync", () => {
     expect(second.changed).toBe(1)
   })
 
+  it("announces roster and completion changes without inventing score history", async () => {
+    const client = new FakeClient([1])
+    const sync = new ChallengeSync(client as never, repo, PUUID)
+    const update = (availableIds: number[], completedIds: number[]) =>
+      client.update(1, { idListType: "CHAMPION", availableIds, completedIds })
+    update([22, 84], [22])
+    await sync.syncNow(1000)
+    update([84, 22, 22], [22, 22])
+    expect((await sync.syncNow(2000)).changed).toBe(0)
+    expect(repo.getById(1, PUUID)?.updatedAt).toBe(1000)
+
+    update([84, 22, 60022], [22])
+    expect((await sync.syncNow(3000)).changed).toBe(1)
+    update([84, 22, 60022], [60022])
+    expect((await sync.syncNow(4000)).changed).toBe(1)
+    expect(repo.getById(1, PUUID)).toMatchObject({
+      availableIds: "[22,84,60022]", completedIds: "[60022]", updatedAt: 4000,
+    })
+    expect(repo.getHistory(1, PUUID)).toHaveLength(1)
+  })
+
   it("keeps the latest values on the challenge itself", async () => {
     const client = new FakeClient([1])
     const sync = new ChallengeSync(client as never, repo, PUUID)
@@ -134,7 +155,22 @@ describe("ChallengeSync", () => {
     expect(stored).not.toContain("friend-puuid")
   })
 
-  it("does not throw when the client is unavailable", async () => {
+  it("shares a pending snapshot and discards the result after switching accounts", async () => {
+    let current = true
+    const client = new FakeClient([1])
+    const request = vi.spyOn(client, "request")
+    const sync = new ChallengeSync(client as never, repo, PUUID, () => current)
+    const pending = [sync.syncNow(), sync.syncNow()]
+    current = false
+    expect(await Promise.all(pending)).toEqual([
+      { total: 0, changed: 0, unavailable: true },
+      { total: 0, changed: 0, unavailable: true },
+    ])
+    expect(request).toHaveBeenCalledOnce()
+    expect(repo.getHistory(1, PUUID)).toHaveLength(0)
+  })
+
+  it("distinguishes an unavailable client from an empty catalog", async () => {
     const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined)
     const failing = {
       request: () => Promise.reject(new Error("ECONNREFUSED")),
@@ -142,7 +178,7 @@ describe("ChallengeSync", () => {
 
     await expect(
       new ChallengeSync(failing as never, repo, PUUID).syncNow(),
-    ).resolves.toEqual({ total: 0, changed: 0 })
+    ).resolves.toEqual({ total: 0, changed: 0, unavailable: true })
     expect(warning).toHaveBeenCalledWith("Challenge sync skipped: ECONNREFUSED")
   })
 })

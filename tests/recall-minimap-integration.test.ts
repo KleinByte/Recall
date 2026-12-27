@@ -84,6 +84,138 @@ function runningCaptureBackend() {
 }
 
 describe("RecallMinimapIntegration session policy", () => {
+  it("does not label the unresolved Live Client roster as all allies", async () => {
+    const { database } = databaseStub()
+    const load = vi.fn().mockResolvedValue([])
+    const integration = new RecallMinimapIntegration({
+      gameClient: { request: vi.fn() },
+      database,
+      puuid: "owner",
+      getEnabled: () => true,
+      getDataDragonVersion: () => undefined,
+      captureBackend: unavailableCaptureBackend(),
+      templateProvider: { load },
+    })
+    const first = { championName: "Zac", isDead: false, isLocal: false, riotId: "Shared#NA1" }
+    const second = { championName: "Ahri", isDead: false, isLocal: false, riotId: "Shared#EUW" }
+    try {
+      await integration.update({ ...normalSession, game: { allies: [first, second], enemies: [] } })
+      expect(load).not.toHaveBeenCalled()
+      await integration.update({
+        ...normalSession,
+        game: { allies: [{ ...first, isLocal: true }], enemies: [second] },
+      })
+      expect(load).toHaveBeenCalledWith([
+        expect.objectContaining({ championName: "Zac", team: "ally", isLocal: true }),
+        expect.objectContaining({ championName: "Ahri", team: "enemy", isLocal: false }),
+      ])
+    } finally {
+      await integration.stop()
+    }
+  })
+
+  it("does not sample even one frame if disabled during window acquisition", async () => {
+    const { database } = databaseStub()
+    const captureBackend = runningCaptureBackend()
+    let enabled = true
+    let acquired!: () => void
+    captureBackend.start.mockImplementationOnce(() => new Promise<void>((resolve) => { acquired = resolve }))
+    const integration = new RecallMinimapIntegration({
+      gameClient: { request: vi.fn() },
+      database,
+      puuid: "owner",
+      getEnabled: () => enabled,
+      getDataDragonVersion: () => undefined,
+      captureBackend,
+    })
+    const loading = integration.update(normalSession)
+    await vi.waitFor(() => expect(captureBackend.start).toHaveBeenCalledOnce())
+    enabled = false
+    const disabling = integration.update(normalSession)
+    acquired()
+    await Promise.all([loading, disabling])
+    expect(captureBackend.captureFrame).not.toHaveBeenCalled()
+    expect(captureBackend.stop).toHaveBeenCalledOnce()
+    expect(integration.getHealth().state).toBe("idle")
+  })
+
+  it("honors a disable while preparing a game and reloads HUD settings on re-enable", async () => {
+    const { database } = databaseStub()
+    const captureBackend = runningCaptureBackend()
+    let enabled = true
+    let finishRead!: () => void
+    const getCalibrationHints = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRead = () => resolve({}) }))
+      .mockResolvedValue({})
+    const integration = new RecallMinimapIntegration({
+      gameClient: { request: vi.fn() },
+      database,
+      puuid: "owner",
+      getEnabled: () => enabled,
+      getDataDragonVersion: () => undefined,
+      captureBackend,
+      getCalibrationHints,
+    })
+    try {
+      const loading = integration.update(normalSession)
+      await vi.waitFor(() => expect(getCalibrationHints).toHaveBeenCalledOnce())
+      enabled = false
+      const disabling = integration.update(normalSession)
+      finishRead()
+      await Promise.all([loading, disabling])
+      expect(captureBackend.start).not.toHaveBeenCalled()
+      enabled = true
+      await integration.update(normalSession)
+      expect(getCalibrationHints).toHaveBeenCalledTimes(2)
+      expect(captureBackend.start).toHaveBeenCalledOnce()
+    } finally {
+      await integration.stop()
+    }
+  })
+
+  it("honors a rapid off/on toggle and clears failed-start backoff", async () => {
+    const { database } = databaseStub()
+    const captureBackend = unavailableCaptureBackend()
+    let enabled = true
+    const integration = new RecallMinimapIntegration({
+      gameClient: { request: vi.fn() },
+      database,
+      puuid: "owner",
+      getEnabled: () => enabled,
+      getDataDragonVersion: () => undefined,
+      captureBackend,
+    })
+    try {
+      await integration.update(normalSession)
+      enabled = false
+      const disabling = integration.update(normalSession)
+      enabled = true
+      await Promise.all([disabling, integration.update(normalSession)])
+      expect(captureBackend.start).toHaveBeenCalledTimes(2)
+    } finally {
+      await integration.stop()
+    }
+  })
+
+  it("waits for a durable game id before capturing or running postgame analysis", async () => {
+    const { database } = databaseStub()
+    const captureBackend = unavailableCaptureBackend()
+    const onPathingReviewUpdated = vi.fn()
+    const integration = new RecallMinimapIntegration({
+      gameClient: { request: vi.fn() },
+      database,
+      puuid: "owner",
+      getEnabled: () => true,
+      getDataDragonVersion: () => undefined,
+      captureBackend,
+      onPathingReviewUpdated,
+    })
+    await integration.update({ ...normalSession, gameId: 0 })
+    await integration.completeMatch()
+    expect(captureBackend.start).not.toHaveBeenCalled()
+    expect(onPathingReviewUpdated).not.toHaveBeenCalled()
+  })
+
   it("admits a CLASSIC Practice session for capture and debug tuning", async () => {
     const { database } = databaseStub()
     const captureBackend = unavailableCaptureBackend()
@@ -135,6 +267,42 @@ describe("RecallMinimapIntegration session policy", () => {
     await integration.update(classifiedNonCaptureSession)
 
     expect(getCalibrationHints).toHaveBeenCalledTimes(2)
+  })
+
+  it("refreshes HUD settings during a match and survives transient game.cfg locks", async () => {
+    const { database } = databaseStub()
+    const getCalibrationHints = vi.fn()
+      .mockResolvedValueOnce({ placement: "right", minimapScale: 1.25 })
+      .mockRejectedValueOnce(new Error("game_cfg_temporarily_locked"))
+      .mockResolvedValueOnce({ placement: "left", minimapScale: 1.5 })
+    const integration = new RecallMinimapIntegration({
+      gameClient: { request: vi.fn() },
+      database,
+      puuid: "owner",
+      getEnabled: () => true,
+      getDataDragonVersion: () => undefined,
+      getCalibrationHints,
+      captureBackend: runningCaptureBackend(),
+    })
+    const { coordinator } = integration as unknown as {
+      coordinator: { calibrationHints: { placement: string; minimapScale: number } }
+    }
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000)
+    try {
+      await integration.update(normalSession)
+      await integration.update(normalSession)
+      expect(getCalibrationHints).toHaveBeenCalledOnce()
+      now.mockReturnValue(31_000)
+      await integration.update(normalSession)
+      expect(coordinator.calibrationHints).toEqual({ placement: "right", minimapScale: 1.25 })
+      now.mockReturnValue(61_000)
+      await integration.update(normalSession)
+      expect(coordinator.calibrationHints).toEqual({ placement: "left", minimapScale: 1.5 })
+      expect(getCalibrationHints).toHaveBeenCalledTimes(3)
+    } finally {
+      now.mockRestore()
+      await integration.stop()
+    }
   })
 
   it("defers CLASSIC capture until game type or a definitive queue is known", async () => {

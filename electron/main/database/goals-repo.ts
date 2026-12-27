@@ -19,6 +19,13 @@ export class GoalsRepository {
   constructor(private readonly db: Database) {}
 
   add(goal: GoalInput, now = Date.now()): number {
+    if ((goal.kind !== "rank" && goal.kind !== "challenge") ||
+        typeof goal.targetKey !== "string" || !goal.targetKey.trim() ||
+        typeof goal.label !== "string" || !goal.label.trim() ||
+        !Number.isFinite(goal.targetValue) || goal.targetValue < 0 ||
+        (goal.kind === "rank" && goal.targetValue === 0)) {
+      throw new Error("Choose a valid goal and target.")
+    }
     const result = this.db
       .prepare(
         `INSERT INTO goals

@@ -84,6 +84,39 @@ function writeManagedManifest(filePath: string, createdAt: number, sha256: strin
 }
 
 describe("database startup recovery", () => {
+  it("rejects empty and unrelated SQLite files before migrating the selection", () => {
+    createVersionOneDatabase(active, 42)
+    const original = readFileSync(active)
+    const selected = path.join(backups, "chosen.db")
+    writeFileSync(selected, "")
+    const restore = () => restoreDatabaseFromSelectedBackup(active, selected, {
+      DatabaseClass: Database as never,
+    })
+    expect(restore).toThrow("Backup is empty")
+    const unrelated = new Database(selected)
+    unrelated.exec("CREATE TABLE unrelated (value TEXT)")
+    unrelated.close()
+    expect(restore).toThrow("Recall match history")
+    expect(readFileSync(active)).toEqual(original)
+    expect(readdirSync(path.dirname(active))).toEqual(["stats.db"])
+  })
+
+  it("rechecks managed checksums after selection and refuses pending source writes", () => {
+    createVersionOneDatabase(active, 42)
+    const original = readFileSync(active)
+    const selected = path.join(backups, "stats-daily-300.db")
+    createVersionOneDatabase(selected, 30)
+    writeManagedManifest(selected, 300, "0".repeat(64))
+    const restore = () => restoreDatabaseFromSelectedBackup(active, selected, {
+      DatabaseClass: Database as never,
+    })
+    expect(restore).toThrow("Backup hash mismatch")
+    writeFileSync(`${selected}-wal`, "pending")
+    expect(restore).toThrow("pending SQLite journal")
+    expect(readFileSync(`${selected}-wal`, "utf8")).toBe("pending")
+    expect(readFileSync(active)).toEqual(original)
+  })
+
   it("migrates a user-selected backup and preserves the newer active generation", () => {
     const newer = new Database(active)
     newer.pragma(`user_version = ${latestSchemaVersion + 1}`)

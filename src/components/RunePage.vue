@@ -67,14 +67,14 @@ watch(() => props.classic, () => { classicView.value = "runes" })
 
 const selections = computed<RuneSelection[]>(() => props.participant.runeSelections?.length
   ? props.participant.runeSelections
-  : props.participant.perks.filter(Boolean).map((runeId, slot) => ({
+  : props.participant.perks.flatMap((runeId, slot) => runeId ? [{
     runeId,
     slot,
     var1: 0,
     var2: 0,
     var3: 0,
     kind: "modern",
-  })))
+  }] : []))
 const selectedIds = computed(() => new Set(selections.value.map((entry) => entry.runeId)))
 const modern = computed(() => !props.classic && (
   props.participant.perkPrimaryStyle > 0
@@ -106,7 +106,8 @@ const selectedMeta = computed(() => selections.value.map((selection) => ({
   metrics: runeMetrics(selection),
 })))
 const classicSelections = computed(() => selections.value.filter((entry) =>
-  entry.kind === "classic" || entry.runeId >= 700_000))
+  (entry.kind === "classic" || entry.runeId >= 700_000) &&
+  runeMetadata.value[entry.runeId]?.hasIcon !== false))
 const classicPlacements = computed(() => placeClassicRunes(classicSelections.value, runeMetadata.value))
 const classicLegend = computed(() => classicSelections.value.map((selection) => ({
   selection,

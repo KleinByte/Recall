@@ -105,6 +105,50 @@ describe("GameLifecycleCoordinator", () => {
     })
   })
 
+  it("gives the next match its own launch timeout after a long lobby wait", () => {
+    const lifecycle = new GameLifecycleCoordinator({ abandonmentMs: 50 })
+    lifecycle.observeSession("InProgress", 14, 1)
+    lifecycle.observePortAvailable(2)
+    lifecycle.observeStrongTerminal("end_of_game_stats", 3, 14)
+    lifecycle.finalized(4)
+    expect(lifecycle.snapshot().lastPortSeenAt).toBeUndefined()
+
+    lifecycle.observeSession("ChampSelect", 15, 100)
+    lifecycle.observeLcuPhase("GameStart", 120)
+    expect(lifecycle.observePortUnavailable(121)).toEqual({ type: "none" })
+    expect(lifecycle.observePortAvailable(130)).toEqual({ type: "none" })
+    expect(lifecycle.snapshot()).toMatchObject({
+      gameId: 15, stage: "tracking", trackingStartedAt: 130, lastPortSeenAt: 130,
+    })
+    expect(lifecycle.observePortUnavailable(131)).toEqual({ type: "none" })
+    expect(lifecycle.tick(180)).toMatchObject({ type: "finalize", gameId: 15, outcome: "aborted" })
+  })
+
+  it("ignores a previous game's Port timestamp in a saved launch journal", () => {
+    const lifecycle = new GameLifecycleCoordinator({ abandonmentMs: 50 })
+    lifecycle.restore({
+      stage: "launching", gameId: 16, lcuConnected: false, portAvailable: false,
+      lastPortSeenAt: 2, startedAt: 120, suspendedAt: 121,
+    })
+
+    expect(lifecycle.observePortUnavailable(140)).toEqual({ type: "none" })
+    expect(lifecycle.snapshot().lastPortSeenAt).toBeUndefined()
+    expect(lifecycle.tick(171)).toMatchObject({ type: "finalize", gameId: 16, outcome: "aborted" })
+  })
+
+  it("does not count time spent in a restored draft as a suspended game", () => {
+    const lifecycle = new GameLifecycleCoordinator({ abandonmentMs: 50 })
+    lifecycle.restore({
+      stage: "champ_select", gameId: 17, lcuConnected: false, portAvailable: false,
+      startedAt: 1, suspendedAt: 2,
+    })
+    lifecycle.observeLcuConnected(3)
+    lifecycle.observeLcuPhase("GameStart", 100)
+    expect(lifecycle.observePortUnavailable(101)).toEqual({ type: "none" })
+    expect(lifecycle.snapshot().suspendedAt).toBe(101)
+    expect(lifecycle.tick(151)).toMatchObject({ type: "finalize", gameId: 17, outcome: "aborted" })
+  })
+
   it("clears a dodged draft without manufacturing a completed game", () => {
     const lifecycle = new GameLifecycleCoordinator()
     lifecycle.observeSession("ChampSelect", 15, 1)

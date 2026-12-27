@@ -2,14 +2,25 @@ import { describe, expect, it } from "vitest"
 import { canonicalChampionId, championIconUrl, championNameById } from "../src/helpers/format"
 import { findingLabel, findingSummary } from "../src/helpers/insight-findings"
 import { itemAsset } from "../src/helpers/items"
+import { positionIconUrl, POSITIONS } from "../src/helpers/roles"
 import { existsSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { summonerSpellIconUrl } from "../src/helpers/ddragon"
-import { runeMetrics } from "../src/helpers/runes"
+import { runeIconUrl, runeMetrics } from "../src/helpers/runes"
 import { playbackWorldObjectiveIconUrl, timelineObjectiveIconUrl } from "../src/helpers/game-assets"
 import runeCatalog from "../src/data/rune-catalog.json"
+import portraits from "../resources/champion-portraits/manifest.json"
+import classic from "../src/data/classic-items.json"
 
 describe("offline renderer assets", () => {
+  it("keeps lane icons visible without a CDN connection", () => {
+    for (const position of [...POSITIONS, undefined]) {
+      const url = positionIconUrl(position)
+      expect(url).toMatch(/^\/game-data\/positions\/[a-z]+\.svg$/)
+      expect(readFileSync(resolve("public", url.slice(1)), "utf8")).not.toContain("href=")
+    }
+  })
+
   it("uses a packaged-relative URL for a known item", () => {
     const item = itemAsset(1001)
 
@@ -19,7 +30,10 @@ describe("offline renderer assets", () => {
   })
 
   it("resolves known champion names without a live-client catalog", () => {
-    expect(championNameById(null, 103)).toBe("Ahri")
+    expect(portraits.patch).toBe(classic.version)
+    for (const champion of portraits.champions) {
+      expect(championNameById(null, champion.id)).toBe(champion.name)
+    }
   })
 
   it("prefers the live-client catalog when it is available", () => {
@@ -45,7 +59,14 @@ describe("offline renderer assets", () => {
 
   it("bundles modern and League Classic rune and spell art", () => {
     expect(runeCatalog.modern).toHaveLength(103)
-    expect(runeCatalog.classic).toHaveLength(50)
+    expect(runeCatalog.classic).toHaveLength(63)
+    for (const rune of [...runeCatalog.modern, ...runeCatalog.classic]) {
+      if (rune.name === "Empty Rune") {
+        expect(runeIconUrl(rune.id)).toBeUndefined()
+        continue
+      }
+      expect(existsSync(resolve(`public/game-data/runes/${rune.id}.png`))).toBe(true)
+    }
     expect(summonerSpellIconUrl(74)).toBe("/game-data/spells/74.png")
     expect(existsSync(resolve("public/game-data/spells/74.png"))).toBe(true)
     expect(existsSync(resolve("public/game-data/runes/775337.png"))).toBe(true)

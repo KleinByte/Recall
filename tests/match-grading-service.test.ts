@@ -1,10 +1,13 @@
 import Database from "better-sqlite3-node"
-import { describe, expect, it } from "vitest"
-import { applyMigrations } from "../electron/main/database/migrations.js"
+import { describe, expect, it, vi } from "vitest"
+import { applyMigrations, executeMigration, migrations } from "../electron/main/database/migrations.js"
 import { MatchesRepository } from "../electron/main/database/matches-repo.js"
 import { ParticipantsRepository } from "../electron/main/database/participants-repo.js"
 import { GradePersistenceRepository } from "../electron/main/database/grade-persistence-repo.js"
 import { MatchSourceRepository } from "../electron/main/database/match-source-repo.js"
+import { ReviewRepository } from "../electron/main/database/review-repo.js"
+import { ReviewService } from "../electron/main/review/review-service.js"
+import { MatchSync } from "../electron/main/match-sync.js"
 import {
   decodeStoredJsonBody,
   gzipJsonTextV1,
@@ -185,8 +188,140 @@ function rawLcuScoreboard(gameId: number) {
 }
 
 describe("MatchGradingService", () => {
-  it("attributes timeline quality and ward completeness to the selected source", () => {
-    const { db } = databaseWithMatches(10)
+  it("reserves the writer before resolving the selected recipe or checking the stored duration", () => {
+    const trace: string[] = []
+    const db = new Database(":memory:", { verbose: (sql) => trace.push(sql.trim()) })
+    applyMigrations(db)
+    const matches = new MatchesRepository(db)
+    matches.insertMany([match(1)])
+    const service = new MatchGradingService(db)
+    for (const operation of [
+      () => service.gradeStoredMatch(1, PUUID),
+      () => service.refreshMetricObservations(1, PUUID),
+      () => matches.reconcileLcuDetailDuration(1, PUUID, 1_200),
+    ]) {
+      trace.length = 0
+      operation()
+      expect(trace[0]).toMatch(/^BEGIN IMMEDIATE/)
+      expect(trace.at(-1)).toMatch(/^COMMIT/)
+    }
+    trace.length = 0
+    expect(service.repairPendingGrades()).toBe(0)
+    expect(trace).toHaveLength(1)
+    expect(trace[0]).toMatch(/^SELECT/)
+    db.close()
+  })
+
+  it("recovers interrupted complete lobbies once for the selected account and recipe", async () => {
+    const { db, matches, participants } = databaseWithMatches(10)
+    const service = new MatchGradingService(db, () => 10_000)
+    expect(matches.missingLobbyGrades(PUUID, [1, 2])).toEqual([])
+    expect(service.ensureFrozenReference(BACKUP)).toMatchObject({ ready: 10 })
+    const frozen = service.referenceStatus()
+    const original = matches.getMatch(10, PUUID)
+    matches.insertMany([
+      match(11), match(12), match(13, { durationQuality: "invalid" }),
+      match(14), match(11, { puuid: "second-owner" }),
+    ])
+    participants.insertMany([
+      ...lobby(11), lobby(12)[0], ...lobby(13), ...lobby(14),
+      ...lobby(11).map((row) => ({ ...row, puuid: "second-owner" })),
+    ])
+    expect(service.gradeStoredMatch(12, PUUID)).toBe("incomplete_lobby")
+    participants.insertMany(lobby(12))
+    expect(service.gradeStoredMatch(13, PUUID)).toBe("invalid_duration")
+    const grade = vi.spyOn(service, "gradeStoredMatch")
+    const request = vi.fn(async (path: string) => {
+      if (path.includes("game-queues")) return []
+      return { games: { games: [10, 11, 12, 13].map((id) => ({
+        gameId: id, gameCreation: match(id).playedAt, gameDuration: 1_200,
+        gameMode: "CLASSIC", gameType: "MATCHED_GAME", mapId: 11, queueId: 430,
+        participants: rawLcuScoreboard(id).participants.slice(0, 1),
+      })) } }
+    })
+    const sync = new MatchSync({ request } as never, matches, PUUID, participants,
+      undefined, undefined, undefined, service)
+    expect(await sync.syncNow()).toMatchObject({ inserted: 0, graded: 2, lobbies: 0 })
+    expect(await sync.syncNow()).toMatchObject({ inserted: 0, graded: 0, lobbies: 0 })
+    expect(grade).toHaveBeenCalledTimes(2)
+    for (const id of [11, 12]) {
+      expect(grade).toHaveBeenCalledWith(id, PUUID)
+      expect(matches.getMatch(id, PUUID)).toMatchObject({ gradeStatus: "ready", gradeRecipeId: frozen.recipeId })
+    }
+    expect(request.mock.calls.some(([path]) => path.includes("/games/"))).toBe(false)
+    expect(matches.getMatch(11, "second-owner")?.gradeStatus).toBeUndefined()
+    expect(matches.getMatch(14, PUUID)?.gradeStatus).toBeUndefined()
+    expect(matches.getMatch(10, PUUID)?.recallScore).toBe(original?.recallScore)
+    expect(service.referenceStatus().calibrationId).toBe(frozen.calibrationId)
+    // An interrupted UPSERT also invalidates a pre-existing ready attempt.
+    participants.insertMany(lobby(10, 11))
+    expect(matches.missingLobbyGrades(PUUID, [10])).toEqual([10])
+    expect(service.gradeStoredMatch(10, PUUID)).toBe("ready")
+    expect(matches.missingLobbyGrades(PUUID, [10])).toEqual([])
+    db.close()
+  })
+
+  it("repairs a reclassified v37 Mayhem attempt once without changing its frozen recipe", () => {
+    const db = new Database(":memory:")
+    for (const migration of migrations.filter(({ version }) => version <= 37)) {
+      executeMigration(db, migration)
+    }
+    db.pragma("user_version = 37")
+    const matches = new MatchesRepository(db)
+    const participants = new ParticipantsRepository(db)
+    const service = new MatchGradingService(db, () => 10_000)
+    for (let id = 1; id <= 11; id++) {
+      const missingMap = id === 1
+      matches.insertMany([match(id, {
+        queueId: 2400, gameMode: "KIWI", mapId: missingMap ? 0 : 12,
+        mode: missingMap ? "other" : "mayhem", modeFamily: missingMap ? "other" : "aram",
+      })])
+      participants.insertMany(lobby(id))
+    }
+    const frozen = service.ensureFrozenReference(BACKUP)
+    expect(frozen).toMatchObject({ ready: 10, nonready: 1 })
+    expect(matches.getMatch(1, PUUID)?.gradeStatus).toBe("unsupported_mode")
+    const attempts = () => db.prepare(
+      "SELECT * FROM match_grade_attempts WHERE game_id <> 1 ORDER BY game_id",
+    ).all()
+    const previous = attempts()
+
+    applyMigrations(db)
+    expect(matches.getMatch(1, PUUID)?.mode).toBe("mayhem")
+    expect(matches.missingLobbyGrades(PUUID, [1, 2])).toEqual([1])
+    expect(service.needsDirectCutover()).toBe(false)
+    expect(service.needsAutomaticReferenceUpdate()).toBe(false)
+    expect(service.repairPendingGrades()).toBe(1)
+    expect(service.repairPendingGrades()).toBe(0)
+    expect(matches.getMatch(1, PUUID)).toMatchObject({
+      gradeRecipeId: frozen.recipeId, gradeStatus: "ready", recallScore: expect.any(Number),
+    })
+    expect(attempts()).toEqual(previous)
+    expect(matches.missingLobbyGrades(PUUID, [1, 2])).toEqual([])
+    expect(db.pragma("foreign_key_check")).toEqual([])
+    db.close()
+  })
+
+  it("returns the repaired grade, scoreboard and latest session together on first Review", () => {
+    const { db, matches, participants } = databaseWithMatches(10)
+    const service = new MatchGradingService(db, () => 10_000)
+    expect(service.ensureFrozenReference(BACKUP)).toMatchObject({ ready: 10 })
+    matches.insertMany([match(11)])
+    participants.insertMany(lobby(11))
+    const reviews = new ReviewService(db, matches, participants, new ReviewRepository(db),
+      { get: () => ({ status: "unavailable" }) } as never, service)
+    expect(matches.getMatch(11, PUUID)?.recallScore).toBeUndefined()
+    const { latest, recentSession } = reviews.overview(PUUID)
+    const score = latest?.grade?.recallScore
+    expect(score).toEqual(expect.any(Number))
+    expect(latest?.match).toMatchObject({ gradeStatus: "ready", recallScore: score })
+    expect(latest?.scoreboard.find((row) => row.isPlayer)?.recallScore).toBe(score)
+    expect(recentSession.matches.find((row) => row.gameId === 11)?.recallScore).toBe(score)
+    db.close()
+  })
+
+  it("recovers the selected timeline's ward evidence after an interrupted RVI write", () => {
+    const { db, matches } = databaseWithMatches(10)
     const service = new MatchGradingService(db, () => 10_000)
     expect(service.ensureFrozenReference(BACKUP)).toMatchObject({ ready: 10 })
     const objective = {
@@ -228,6 +363,12 @@ describe("MatchGradingService", () => {
       timeline: matchV5Timeline,
       capturedAt: 1,
     })
+    expect(service.gradeStoredMatch(1, PUUID)).toBe("ready")
+    sources.markTimelineUnavailable({
+      gameId: 1, puuid: PUUID, source: "league_client", sourceMatchId: "1",
+      mapperVersion: TIMELINE_MAPPER_VERSION, capturedAt: 1, reason: "not_yet_available",
+    })
+    expect(matches.hasPendingGrade(1, PUUID)).toBe(false)
     sources.persistTimelineSource({
       gameId: 1,
       puuid: PUUID,
@@ -243,7 +384,17 @@ describe("MatchGradingService", () => {
       WHERE game_id = 1 AND puuid = ?
     `).run(PUUID)
 
-    expect(service.gradeStoredMatch(1, PUUID)).toBe("ready")
+    expect(matches.hasPendingGrade(1, PUUID)).toBe(true)
+    db.exec(`
+      CREATE TRIGGER interrupt_rvi BEFORE INSERT ON match_metric_observations
+      BEGIN SELECT RAISE(ABORT, 'interrupted RVI'); END;
+    `)
+    expect(() => service.refreshMetricObservations(1, PUUID)).toThrow("interrupted RVI")
+    expect(matches.hasPendingGrade(1, PUUID)).toBe(true)
+    db.exec("DROP TRIGGER interrupt_rvi")
+    expect(service.repairPendingGrades()).toBe(1)
+    expect(service.repairPendingGrades()).toBe(0)
+    expect(matches.getMatch(1, PUUID)?.gradeStatus).toBe("ready")
     expect(db.prepare(`
       SELECT raw_evidence_state AS state, raw_value AS value,
              source_quality AS sourceQuality

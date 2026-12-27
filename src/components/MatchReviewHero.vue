@@ -7,6 +7,7 @@ import HoverCard from "./ui/HoverCard.vue"
 import TelemetryGrid from "./ui/TelemetryGrid.vue"
 import { labelIcon } from "../helpers/label-icons"
 import { lobbyStandings } from "../helpers/match-detail"
+import { arenaPlacement, hasCompleteSides, isArenaMatch, matchQueueLabel } from "../helpers/match-roster"
 import { positionForPlayer, positionIconUrl, positionLabel } from "../helpers/roles"
 import {
   championIconUrl,
@@ -16,7 +17,6 @@ import {
   formatDuration,
   formatRelativeDate,
   formatRecordValue,
-  modeLabel,
 } from "../helpers/format"
 import type { Champion } from "../types/lol"
 import type { MatchReview } from "../types/review"
@@ -29,11 +29,13 @@ const props = defineProps<{
 defineEmits<{ (event: "bookmark"): void }>()
 
 const owner = computed(() => props.review.scoreboard.find((row) => row.isPlayer === 1))
-const standings = computed(() => lobbyStandings(props.review.scoreboard))
+const arena = computed(() => isArenaMatch(props.review.match))
+const standings = computed(() => hasCompleteSides(props.review.match, props.review.scoreboard)
+  ? lobbyStandings(props.review.scoreboard) : undefined)
 const standing = computed(() => owner.value
-  ? standings.value.get(owner.value.participantId)
+  ? standings.value?.get(owner.value.participantId)
   : undefined)
-const role = computed(() => owner.value
+const role = computed(() => !arena.value && owner.value
   ? positionForPlayer(owner.value)
   : undefined)
 const kda = computed(() => props.review.match.deaths === 0
@@ -70,7 +72,11 @@ const matchTelemetry = computed(() => [
     value: (props.review.match.totalMinionsKilled + props.review.match.neutralMinions).toString(),
     hint: `${formatDecimal(props.review.match.csPerMin ?? 0, 1)} per minute`,
   },
-  {
+  arena.value ? {
+    label: "Team place",
+    value: arenaPlacement(owner.value) ? `#${arenaPlacement(owner.value)}` : "—",
+    hint: "Arena placement",
+  } : {
     label: "Lobby place",
     value: standing.value?.place ? `#${standing.value.place}` : "—",
     hint: standing.value
@@ -119,7 +125,7 @@ const confidenceLabel = (label: MatchReview["labels"][number]) => ({
       <div class="identity">
         <div class="eyebrow">
           <span :class="review.match.win ? 'win-text' : 'loss-text'">{{ review.match.win ? "Victory" : "Defeat" }}</span>
-          <span>{{ review.match.queueName ?? modeLabel(review.match.mode) }}</span>
+          <span>{{ matchQueueLabel(review.match) }}</span>
           <span>{{ formatRelativeDate(review.match.playedAt) }}</span>
           <span>Patch {{ patch }}</span>
         </div>

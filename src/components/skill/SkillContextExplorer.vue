@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue"
+import { displayTimezone } from "../../helpers/display-time"
 import DurationGradeScatter from "./DurationGradeScatter.vue"
 import OutcomeTrendChart from "./OutcomeTrendChart.vue"
 import WeekdayGradeBoxplot from "./WeekdayGradeBoxplot.vue"
@@ -64,7 +65,7 @@ function updateOpen(event: Event) {
             <h3>Recall Score by weekday</h3>
             <p>Each box shows the usual spread of your scores on that day. A weekday needs at least 3 graded matches to appear.</p>
           </div>
-          <span>{{ timezoneLabel }}</span>
+          <span>{{ displayTimezone }}</span>
         </header>
         <WeekdayGradeBoxplot :history="history" />
       </section>
@@ -78,7 +79,7 @@ function updateOpen(event: Event) {
             <h3>Recorded outcomes by time of day</h3>
             <p>Bars show how often you played; the line shows how often those games were wins. Check the game count before trusting a small time window.</p>
           </div>
-          <span>{{ timezoneLabel }}</span>
+          <span>System time · {{ timezoneLabel }}</span>
         </header>
         <OutcomeTrendChart
           :rows="outcomes.hours"

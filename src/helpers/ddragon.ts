@@ -2,6 +2,7 @@ import { ref } from "vue"
 import { api } from "./api"
 import { itemAsset } from "./items"
 import spellCatalog from "../data/spell-catalog.json"
+import itemCatalog from "../data/classic-items.json"
 import { publicAssetUrl } from "./assets"
 
 /**
@@ -12,24 +13,33 @@ import { publicAssetUrl } from "./assets"
  * the last known one is kept and a sensible default stands in until the first
  * fetch lands.
  */
-const FALLBACK_VERSION = "16.14.1"
+const FALLBACK_VERSION = itemCatalog.version
 
 const version = ref(FALLBACK_VERSION)
+let versionRequest: Promise<void> | undefined
 
-export async function loadDataDragonVersion() {
-  const cached = await api.getDataDragonVersion()
-  if (cached) version.value = cached
+export async function loadDataDragonVersion(): Promise<string> {
+  versionRequest ??= refreshVersion().finally(() => { versionRequest = undefined })
+  await versionRequest
+  return version.value
+}
+
+async function refreshVersion() {
+  const cached = await Promise.resolve().then(api.getDataDragonVersion).catch(() => undefined)
+  if (cached && /^\d+\.\d+\.\d+$/.test(cached)) version.value = cached
 
   try {
     const response = await fetch(
       "https://ddragon.leagueoflegends.com/api/versions.json",
-      { cache: "no-cache" },
+      { cache: "no-cache", signal: AbortSignal.timeout(5_000) },
     )
-    const versions = (await response.json()) as string[]
+    if (!response.ok) return
+    const versions: unknown = await response.json()
 
-    if (versions[0]) {
+    if (Array.isArray(versions) && typeof versions[0] === "string" &&
+        /^\d+\.\d+\.\d+$/.test(versions[0])) {
       version.value = versions[0]
-      void api.saveDataDragonVersion(versions[0])
+      if (cached !== versions[0]) await api.saveDataDragonVersion(versions[0])
     }
   } catch {
     // Offline, or Riot's CDN is having a day. The cached version still works.

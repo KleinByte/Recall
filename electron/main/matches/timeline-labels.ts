@@ -6,6 +6,8 @@ import type {
 } from "../riot/timeline-mapper.js"
 import type { MatchRow, ParticipantRow } from "./types.js"
 import type { PrioritizablePerformanceLabel } from "./labels.js"
+import { exactOpposingPosition, scoreboardPosition } from "./position.js"
+import { frameDifference, observedFrameValue, phaseFrame } from "./timeline-evidence.js"
 
 interface TimelineLabelContext {
   match: MatchRow
@@ -15,9 +17,8 @@ interface TimelineLabelContext {
 }
 
 type Point = { x: number; y: number }
-type Lane = "TOP" | "MID" | "BOTTOM"
+type Lane = "TOP" | "MIDDLE" | "BOTTOM"
 
-const role = (row: ParticipantRow) => (row.role ?? row.lane ?? "").toUpperCase()
 const participates = (event: CompactTimelineEvent, participantId: number) =>
   event.participantId === participantId ||
   event.assistingParticipantIds?.includes(participantId) === true
@@ -37,7 +38,7 @@ function laneAt(point?: Point): Lane | undefined {
   if ((x <= 3_000 && y >= 4_000) || (y >= 12_000 && x <= 11_000)) return "TOP"
   if ((y <= 3_000 && x >= 4_000) || (x >= 12_000 && y <= 11_000)) return "BOTTOM"
   if (x >= 2_000 && x <= 13_000 && y >= 2_000 && y <= 13_000 && Math.abs(x - y) <= 1_600) {
-    return "MID"
+    return "MIDDLE"
   }
   return undefined
 }
@@ -83,13 +84,6 @@ function participantAt(
   return frame?.participants.find((entry) => entry.participantId === participantId)
 }
 
-function laneOpponent(player: ParticipantRow, participants: ParticipantRow[]) {
-  const myRole = role(player)
-  return participants.find((entry) =>
-    entry.teamId !== player.teamId && role(entry) === myRole,
-  )
-}
-
 /**
  * Timeline-only labels. Exact event labels use event coordinates/timestamps;
  * labels involving participant frames disclose that they use nearest-minute
@@ -105,6 +99,7 @@ export function evaluateTimelineLabels(
   const add = (label: Omit<PrioritizablePerformanceLabel, "source">) =>
     labels.push({ ...label, source: "timeline" })
   const ownerId = player.participantId
+  const position = scoreboardPosition(player)
   const enemyTeamId = player.teamId === 100 ? 200 : 100
   const kills = timeline.events.filter((event) => event.type === "CHAMPION_KILL")
   const myKillContributions = kills.filter((event) => participates(event, ownerId))
@@ -128,7 +123,7 @@ export function evaluateTimelineLabels(
   const invades = myKills.filter((event) => {
     if (event.timestamp >= 10 * 60_000 || !isInTeamJungle(event.position, enemyTeamId)) return false
     const victim = participants.find((entry) => entry.participantId === event.targetId)
-    return victim?.teamId === enemyTeamId && role(victim) === "JUNGLE"
+    return victim?.teamId === enemyTeamId && scoreboardPosition(victim) === "JUNGLE"
   })
   if (invades.length > 0) {
     const first = invades[0]
@@ -204,7 +199,7 @@ export function evaluateTimelineLabels(
   const laneContributions = earlyContributions
     .map((event) => ({ event, lane: laneAt(event.position) }))
     .filter((entry): entry is { event: CompactTimelineEvent; lane: Lane } => Boolean(entry.lane))
-  if (role(player) === "JUNGLE") {
+  if (position === "JUNGLE") {
     if (laneContributions.length >= 5) add({
       id: "gank_machine", name: "Gank Machine", category: "Jungle", polarity: "positive",
       confidence: "strong", priority: 80, group: "ganking",
@@ -229,8 +224,8 @@ export function evaluateTimelineLabels(
       tooltip: `You contributed to ${camped[1]} early kills in ${camped[0].toLowerCase()} lane.`,
       evidence: { lane: camped[0], contributions: camped[1] },
     })
-  } else {
-    const assignedLane = role(player) === "UTILITY" ? "BOTTOM" : role(player) as Lane
+  } else if (position !== "UNKNOWN") {
+    const assignedLane = position === "UTILITY" ? "BOTTOM" : position
     const roams = laneContributions.filter((entry) => entry.lane !== assignedLane)
     if (roams.length >= 3) add({
       id: "roam_reward", name: "Roam Reward", category: "Laning & Economy", polarity: "positive",
@@ -240,30 +235,21 @@ export function evaluateTimelineLabels(
     })
   }
 
-  const opposing = laneOpponent(player, participants)
-  const goldDifferenceAt = (timestamp: number) => {
-    if (!opposing) return undefined
-    const frame = frameNear(timeline.frames, timestamp)
-    const mine = participantAt(frame, ownerId)
-    const theirs = participantAt(frame, opposing.participantId)
-    return mine && theirs ? mine.totalGold - theirs.totalGold : undefined
+  const opposing = exactOpposingPosition(participants, player.teamId, position,
+    (entry) => ({ teamId: entry.teamId, position: scoreboardPosition(entry) }))
+  const differenceAt = (timestamp: number, field: "totalGold" | "level") => {
+    if (!opposing || match.durationSecs * 1_000 < timestamp) return undefined
+    return frameDifference(phaseFrame(timeline.frames, timestamp), ownerId, opposing.participantId, field)
   }
-  const levelDifferenceAt = (timestamp: number) => {
-    if (!opposing) return undefined
-    const frame = frameNear(timeline.frames, timestamp)
-    const mine = participantAt(frame, ownerId)
-    const theirs = participantAt(frame, opposing.participantId)
-    return mine && theirs ? mine.level - theirs.level : undefined
-  }
-  const gold10 = goldDifferenceAt(10 * 60_000)
-  const gold15 = goldDifferenceAt(15 * 60_000)
-  const gold20 = goldDifferenceAt(20 * 60_000)
-  const level10 = levelDifferenceAt(10 * 60_000)
-  const level15 = levelDifferenceAt(15 * 60_000)
-  if (gold15 !== undefined && gold15 >= (role(player) === "JUNGLE" ? 1_000 : 1_200)) add({
-    id: role(player) === "JUNGLE" ? "jungle_gap" : "lane_kingdom",
-    name: role(player) === "JUNGLE" ? "Jungle Gap" : "Lane Kingdom",
-    category: role(player) === "JUNGLE" ? "Jungle" : "Laning & Economy",
+  const gold10 = differenceAt(10 * 60_000, "totalGold")
+  const gold15 = differenceAt(15 * 60_000, "totalGold")
+  const gold20 = differenceAt(20 * 60_000, "totalGold")
+  const level10 = differenceAt(10 * 60_000, "level")
+  const level15 = differenceAt(15 * 60_000, "level")
+  if (gold15 !== undefined && gold15 >= (position === "JUNGLE" ? 1_000 : 1_200)) add({
+    id: position === "JUNGLE" ? "jungle_gap" : "lane_kingdom",
+    name: position === "JUNGLE" ? "Jungle Gap" : "Lane Kingdom",
+    category: position === "JUNGLE" ? "Jungle" : "Laning & Economy",
     polarity: "positive", confidence: "strong", priority: 81, group: "lane_lead",
     tooltip: `At the nearest 15-minute snapshot, you led your role opponent by ${compact(gold15)} gold.`,
     evidence: { goldDiff15: gold15, opponentParticipantId: opposing?.participantId ?? 0 },
@@ -280,11 +266,8 @@ export function evaluateTimelineLabels(
     tooltip: `You recovered from a ${compact(Math.abs(gold10))}-gold role deficit at 10 minutes to pull even by 20.`,
     evidence: { goldDiff10: gold10, goldDiff20: gold20 },
   })
-  const finalFrame = timeline.frames.at(-1)
-  const finalMine = participantAt(finalFrame, ownerId)
-  const finalOpponent = opposing ? participantAt(finalFrame, opposing.participantId) : undefined
-  const finalGoldDifference = finalMine && finalOpponent
-    ? finalMine.totalGold - finalOpponent.totalGold
+  const finalGoldDifference = opposing
+    ? frameDifference(timeline.frames.at(-1), ownerId, opposing.participantId, "totalGold")
     : undefined
   if (gold15 !== undefined && gold15 >= 800 && finalGoldDifference !== undefined && finalGoldDifference < 0) add({
     id: "lead_lost", name: "Lead Lost", category: "Laning & Economy", polarity: "negative",
@@ -298,7 +281,7 @@ export function evaluateTimelineLabels(
     tooltip: `At the nearest 15-minute snapshot, you were ${Math.abs(level15)} levels behind your role opponent.`,
     evidence: { levelDiff15: level15 },
   })
-  if (role(player) === "JUNGLE" && level10 !== undefined && Math.abs(level10) >= 1) add({
+  if (position === "JUNGLE" && level10 !== undefined && Math.abs(level10) >= 1) add({
     id: level10 > 0 ? "level_lead" : "level_down",
     name: level10 > 0 ? "Level Lead" : "Level Down", category: "Jungle",
     polarity: level10 > 0 ? "positive" : "negative", confidence: "strong", priority: 68,
@@ -311,7 +294,9 @@ export function evaluateTimelineLabels(
     const previous = participantAt(timeline.frames[index - 1], ownerId)
     const current = participantAt(timeline.frames[index], ownerId)
     if (!previous || !current || !isInTeamJungle(current.position, enemyTeamId)) continue
-    enemyJungleMonsters += Math.max(0, current.jungleMinionsKilled - previous.jungleMinionsKilled)
+    const before = observedFrameValue(previous, "jungleMinionsKilled")
+    const after = observedFrameValue(current, "jungleMinionsKilled")
+    if (after !== undefined && before !== undefined) enemyJungleMonsters += Math.max(0, after - before)
   }
   if (enemyJungleMonsters >= 12) add({
     id: "counter_jungler", name: "Counter Jungler", category: "Jungle", polarity: "positive",
@@ -319,13 +304,15 @@ export function evaluateTimelineLabels(
     tooltip: `Timeline snapshots attribute at least ${enemyJungleMonsters} jungle CS gains to you while you were in enemy-jungle territory.`,
     evidence: { inferredEnemyJungleCs: enemyJungleMonsters },
   })
-  if (role(player) === "JUNGLE" && opposing) {
+  if (position === "JUNGLE" && opposing) {
     let ownJungleMonstersLost = 0
     for (let index = 1; index < timeline.frames.length; index += 1) {
       const previous = participantAt(timeline.frames[index - 1], opposing.participantId)
       const current = participantAt(timeline.frames[index], opposing.participantId)
       if (!previous || !current || !isInTeamJungle(current.position, player.teamId)) continue
-      ownJungleMonstersLost += Math.max(0, current.jungleMinionsKilled - previous.jungleMinionsKilled)
+      const before = observedFrameValue(previous, "jungleMinionsKilled")
+      const after = observedFrameValue(current, "jungleMinionsKilled")
+      if (after !== undefined && before !== undefined) ownJungleMonstersLost += Math.max(0, after - before)
     }
     if (ownJungleMonstersLost >= 12) add({
       id: "jungle_invaded", name: "Jungle Invaded", category: "Jungle", polarity: "negative",
@@ -442,14 +429,12 @@ export function evaluateTimelineLabels(
     evidence: { sideLaneStructureContributions: sideLaneStructures.length },
   })
 
-  const maxDeficit = Math.max(0, ...timeline.frames.map((frame) => {
-    const difference = frame.blueGold - frame.redGold
-    return player.teamId === 100 ? -difference : difference
-  }))
-  const maxLead = Math.max(0, ...timeline.frames.map((frame) => {
+  const leads = timeline.frames.filter((frame) => frame.teamGoldComplete !== false).map((frame) => {
     const difference = frame.blueGold - frame.redGold
     return player.teamId === 100 ? difference : -difference
-  }))
+  })
+  const maxDeficit = -Math.min(0, ...leads)
+  const maxLead = Math.max(0, ...leads)
   if (player.win === 1 && maxDeficit >= 3_000) add({
     id: "comeback_king", name: "Comeback King", category: "Clutch & Comeback", polarity: "positive",
     confidence: "exact", priority: 88, group: "game_swing",
@@ -463,12 +448,19 @@ export function evaluateTimelineLabels(
     evidence: { maxGoldLead: maxLead },
   })
 
+  const allies = new Set(participants.filter((entry) =>
+    entry.teamId === player.teamId && entry.participantId !== ownerId,
+  ).map((entry) => entry.participantId))
   const isolatedDeaths = myDeaths.filter((event) => {
     if (!event.position) return false
     const frame = frameNear(timeline.frames, event.timestamp)
-    return frame?.participants
-      .filter((entry) => entry.teamId === player.teamId && entry.participantId !== ownerId && entry.position)
-      .every((ally) => distance(event.position!, ally.position!) > 3_500) === true
+    // All four teammates need a position to conclude nobody was nearby.
+    if (!frame || allies.size !== 4) return false
+    for (const id of allies) {
+      const point = participantAt(frame, id)?.position
+      if (!point || distance(event.position, point) <= 3_500) return false
+    }
+    return true
   })
   if (isolatedDeaths.length >= 2) add({
     id: "caught_out", name: "Caught Out", category: "Survivability", polarity: "negative",
@@ -485,7 +477,7 @@ export function evaluateTimelineLabels(
   })
   const richDeaths = myDeaths.map((event) => ({
     event,
-    currentGold: participantAt(frameAtOrBefore(timeline.frames, event.timestamp), ownerId)?.currentGold ?? 0,
+    currentGold: observedFrameValue(participantAt(frameAtOrBefore(timeline.frames, event.timestamp), ownerId), "currentGold") ?? 0,
   })).filter((entry) => entry.currentGold >= 1_500)
   if (richDeaths.length >= 1) {
     const richest = Math.max(...richDeaths.map((entry) => entry.currentGold))

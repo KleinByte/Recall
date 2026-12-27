@@ -255,6 +255,9 @@ describe("MetricObservationsRepository", () => {
     expect(metrics.getOwnerHistory(OTHER_PUUID, 3, RVI_RECIPE_A)).toEqual([
       { ...other, algorithmVersion: 3, playedAt: 200 },
     ])
+    expect(metrics.getOwnerHistory(PUUID, 3, RVI_RECIPE_A, [1])).toHaveLength(1)
+    expect(metrics.getOwnerHistory(PUUID, 3, RVI_RECIPE_A, [2])).toEqual([])
+    expect(metrics.getOwnerHistory(PUUID, 3, RVI_RECIPE_A, [])).toEqual([])
   })
 
   it("rejects mixed recipe writes and requires a purge before selection changes", () => {

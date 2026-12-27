@@ -15,7 +15,7 @@ export interface PlaybackClockOptions {
  * from parent-state publication so one animation cannot invalidate the whole page.
  */
 export function usePlaybackClock(options: PlaybackClockOptions) {
-  const time = ref(options.initialTime ?? 0)
+  const time = ref(bounded(options.initialTime ?? 0))
   const playing = ref(false)
   const renderInterval = 1_000 / Math.max(1, options.renderFps ?? 30)
   const publishInterval = 1_000 / Math.max(1, options.publishFps ?? 10)
@@ -26,7 +26,9 @@ export function usePlaybackClock(options: PlaybackClockOptions) {
   let previousPublishTime = Number.NEGATIVE_INFINITY
 
   function bounded(timestamp: number) {
-    return Math.max(0, Math.min(options.duration(), Number.isFinite(timestamp) ? timestamp : 0))
+    const duration = options.duration()
+    if (!Number.isFinite(duration) || !Number.isFinite(timestamp)) return 0
+    return Math.max(0, Math.min(duration, timestamp))
   }
 
   function publish(timestamp: number) {
@@ -41,8 +43,7 @@ export function usePlaybackClock(options: PlaybackClockOptions) {
   }
 
   function syncTime(timestamp: number) {
-    clockTime = bounded(timestamp)
-    time.value = clockTime
+    setTime(timestamp, false)
   }
 
   function stop() {
@@ -50,6 +51,13 @@ export function usePlaybackClock(options: PlaybackClockOptions) {
     previousAnimationTime = undefined
     if (animationFrame !== undefined) cancelAnimationFrame(animationFrame)
     animationFrame = undefined
+  }
+
+  function pause() {
+    if (!playing.value) return
+    stop()
+    // Commit progress since the last throttled render and parent update.
+    setTime(clockTime)
   }
 
   function animate(now: number) {
@@ -77,7 +85,7 @@ export function usePlaybackClock(options: PlaybackClockOptions) {
   }
 
   function play(restartAt = 0) {
-    if (playing.value || !options.available()) return
+    if (playing.value || !options.available() || !(options.duration() > 0)) return
     if (clockTime >= options.duration()) setTime(restartAt)
     playing.value = true
     previousAnimationTime = undefined
@@ -87,7 +95,7 @@ export function usePlaybackClock(options: PlaybackClockOptions) {
   }
 
   function toggle(restartAt = 0) {
-    if (playing.value) stop()
+    if (playing.value) pause()
     else play(restartAt)
   }
 
@@ -99,9 +107,7 @@ export function usePlaybackClock(options: PlaybackClockOptions) {
   function handleVisibilityChange() {
     if (document.visibilityState !== "hidden" || !playing.value) return
     // Pausing is explicit and avoids surprising catch-up when the app is restored.
-    stop()
-    time.value = clockTime
-    publish(clockTime)
+    pause()
   }
 
   onMounted(() => document.addEventListener("visibilitychange", handleVisibilityChange))
@@ -116,6 +122,7 @@ export function usePlaybackClock(options: PlaybackClockOptions) {
     setTime,
     syncTime,
     stop,
+    pause,
     play,
     toggle,
     skip,

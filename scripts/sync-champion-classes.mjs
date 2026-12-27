@@ -1,5 +1,5 @@
 /**
- * Regenerates electron/main/matches/champion-classes.ts from the latest
+ * Regenerates the offline champion names and class tags from the latest
  * Riot Data Dragon champion data. Run with: pnpm sync:champion-classes
  */
 
@@ -24,6 +24,11 @@ const champions = Object.values(catalog.data)
   }))
   .sort((left, right) => left.id - right.id)
 
+if (champions.length < 150 || champions.some(({ id, name }) =>
+  !Number.isSafeInteger(id) || id <= 0 || !name)) {
+  throw new Error("Data Dragon returned an incomplete champion catalog")
+}
+
 const rows = champions
   .map(({ id, name, tags }) => `  [${id}, [${tags.map((tag) => `"${tag}"`).join(", ")}]], // ${name}`)
   .join("\n")
@@ -46,4 +51,8 @@ ${rows}
 `
 
 await writeFile(target, body, "utf8")
+const names = [...champions]
+  .sort((left, right) => left.name.localeCompare(right.name, "en"))
+  .map(({ id, name }) => `  "${id}": ${JSON.stringify(name)}`)
+await writeFile(resolve(root, "src/data/champions.json"), `{\n${names.join(",\n")}\n}\n`, "utf8")
 console.log(`Wrote ${champions.length} champions from patch ${patch} to ${target}`)

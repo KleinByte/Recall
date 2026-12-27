@@ -74,6 +74,29 @@ function manager(options: ManagerOptions = {}) {
 }
 
 describe("BackupManager", () => {
+  it("keeps both protected backups if requests share a timestamp", async () => {
+    const backups = manager()
+    const [first, second] = await Promise.all([
+      backups.createAsync(db as never, "manual"),
+      backups.createAsync(db as never, "manual"),
+    ])
+    expect(second.fileName).not.toBe(first.fileName)
+    expect(backups.list()).toHaveLength(2)
+  })
+
+  it("preserves active history if a selected backup cannot finish migrating", async () => {
+    const backups = manager()
+    const selected = await backups.createAsync(db as never, "manual")
+    db.prepare("DELETE FROM matches").run()
+    await backups.prepareRestoreAsync(db as never, selected.fileName)
+    db.close()
+    const original = readFileSync(databasePath)
+    expect(() => backups.applyRestoreIntent(latestSchemaVersion, () => {
+      throw new Error("migration failed")
+    })).toThrow("migration failed")
+    expect(readFileSync(databasePath)).toEqual(original)
+  })
+
   it("publishes only verified backups with complete manifests", () => {
     const backup = manager().create(db as never, "manual")
     expect(backup).toMatchObject({
@@ -198,6 +221,13 @@ describe("BackupManager", () => {
     const staleTemp = path.join(backupDir, "stats-daily-1.db.tmp-99")
     const orphanSidecar = path.join(backupDir, "stats-daily-2.db-wal")
     const unknownDatabase = path.join(backupDir, "stats-legacy-3.db")
+    const unrelated = ["work.tmp-99", "other.db-wal", "private.manifest.json", "notes.db"]
+    for (const fileName of unrelated) {
+      const filePath = path.join(backupDir, fileName)
+      writeFileSync(filePath, "unmanaged")
+      utimesSync(filePath, oldTime, oldTime)
+      expect(() => backups.delete(fileName)).toThrow("Invalid backup path")
+    }
     writeFileSync(staleTemp, "temporary")
     writeFileSync(orphanSidecar, "sidecar")
     writeFileSync(unknownDatabase, "unknown but retained")
@@ -227,5 +257,6 @@ describe("BackupManager", () => {
     expect(existsSync(olderRecovery)).toBe(false)
     expect(existsSync(newestRecovery)).toBe(true)
     expect(existsSync(unknownDatabase)).toBe(true)
+    for (const fileName of unrelated) expect(existsSync(path.join(backupDir, fileName))).toBe(true)
   })
 })

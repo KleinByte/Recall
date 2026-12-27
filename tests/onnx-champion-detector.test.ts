@@ -70,6 +70,25 @@ describe("ONNX champion detector", () => {
     expect(decoded[0]).toMatchObject({ championKey: "monkeyking", championName: "Wukong" })
   })
 
+  it("rejects malformed tensor shapes, impossible scores, and off-map centers", () => {
+    const input = {
+      data: new Float32Array([128, 128, 20, 20, 0.95]),
+      dimensions: [1, 5, 1],
+      labels: ["Garen"],
+      activeRoster: new Map([["garen", "Garen"]]),
+      inputSize: 256,
+    }
+    expect(() => decodeYoloOutput({ ...input, dimensions: [2, 5, 1] }))
+      .toThrow("minimap_model_output_invalid")
+    for (const values of [
+      [-2, 128, 20, 20, 0.95],
+      [128, 256, 20, 20, 0.95],
+      [128, 128, 20, 20, Number.POSITIVE_INFINITY],
+    ]) {
+      expect(decodeYoloOutput({ ...input, data: new Float32Array(values) })).toEqual([])
+    }
+  })
+
   it("retains low-confidence roster proposals for portrait corroboration", () => {
     const values = new Float32Array([128, 128, 20, 20, 0.13])
     const input = {

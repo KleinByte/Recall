@@ -43,6 +43,15 @@ describe("analytics primitives", () => {
     expect(sessionize(games).map((game) => game.sessionGame)).toEqual([1, 1])
   })
 
+  it("does not infer a rest interval on either side of an invalid duration", () => {
+    const games = [
+      { gameId: 1, startedAt: 0, durationSecs: 10 },
+      { gameId: 2, startedAt: 20_000, durationSecs: -5 },
+      { gameId: 3, startedAt: 30_000, durationSecs: 10 },
+    ]
+    expect(sessionize(games).map((game) => game.restMinutes)).toEqual([undefined, undefined, undefined])
+  })
+
   it("returns the same bootstrap interval for the same seed", () => {
     const first = bootstrapDifference([.8, .9], [.2, .3], "player:aram:dpm")
     const second = bootstrapDifference([.8, .9], [.2, .3], "player:aram:dpm")

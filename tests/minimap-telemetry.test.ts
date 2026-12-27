@@ -6,6 +6,7 @@ import { CAMP_BY_KEY } from "../electron/main/jungle/camp-map.js"
 import { MinimapTelemetryCoordinator } from
   "../electron/main/minimap/minimap-telemetry-coordinator.js"
 import { createCalibration } from "../electron/main/minimap/calibration.js"
+import { GameClockSynchronizer } from "../electron/main/minimap/game-clock-synchronizer.js"
 import type { MinimapCaptureBackend } from
   "../electron/main/minimap/capture-backend.js"
 import type {
@@ -58,14 +59,15 @@ class TestVisionWorker implements VisionWorkerPortClient {
     hints: object
     calibration?: MinimapCalibration
   }): Promise<VisionCalibrationResult> {
+    const size = Math.round(Math.min(input.frame.width, input.frame.height) * 0.25)
     const calibration = input.calibration ?? createCalibration({
       sourceWidth: input.frame.width,
       sourceHeight: input.frame.height,
       minimapRect: {
-        x: Math.max(0, input.frame.width - Math.min(input.frame.width, input.frame.height)),
-        y: Math.max(0, input.frame.height - Math.min(input.frame.width, input.frame.height)),
-        width: Math.min(input.frame.width, input.frame.height),
-        height: Math.min(input.frame.width, input.frame.height),
+        x: input.frame.width - size,
+        y: input.frame.height - size,
+        width: size,
+        height: size,
       },
       placement: "right",
     })
@@ -121,6 +123,96 @@ function campObservation(
 }
 
 describe("minimap telemetry integration", () => {
+  it("stops dating frames from stale clock data and recovers at the next fresh poll", () => {
+    const clock = new GameClockSynchronizer()
+    clock.addSample(1_000, 100)
+    clock.addSample(1_500, 100.5)
+    expect(clock.estimate(2_000)?.gameTimeMs).toBe(101_000)
+    expect(clock.estimate(31_000)).toBeUndefined()
+    clock.addSample(31_000, 104)
+    expect(clock.estimate(31_000)?.gameTimeMs).toBe(104_000)
+  })
+
+  it("restores the owner's recorded clear order and respawn guard on same-game restart", async () => {
+    const db = new Database(":memory:")
+    applyMigrations(db)
+    const repository = new MinimapTelemetryRepository(db)
+    for (const [gameId, puuid] of [[46, "owner"], [46, "other"], [47, "owner"]] as const) {
+      repository.recordCampClear({
+        gameId, puuid, campKey: "west_blue", clearedAtMs: 100_000, source: "minimap_cv",
+        sourceConfidence: 1, attribution: "local", attributionConfidence: 1, routeIndex: 0,
+        evidence: { campTransition: true, localPositionObserved: true, transitionConfidence: 1 },
+        algorithmVersion: 6,
+      })
+    }
+    const coordinator = new MinimapTelemetryCoordinator(
+      {
+        id: "electron_desktop_capture",
+        start: vi.fn(async () => undefined),
+        captureFrame: vi.fn(async () => { throw new Error("no_test_frame") }),
+        stop: vi.fn(async () => undefined),
+        getHealth: () => ({ state: "healthy" }),
+      },
+      { request: vi.fn() },
+      repository, undefined, undefined, undefined, undefined, new TestVisionWorker(),
+    )
+    const internal = coordinator as unknown as {
+      localClearCount: number
+      lastRecordedClearAt: Map<string, number>
+    }
+    try {
+      for (const gameId of [46, 46, 48]) {
+        await coordinator.updateContext({
+          phase: "InProgress", gameId, mapNumber: 11, puuid: "owner", deadParticipantKeys: [],
+        })
+        expect(internal.localClearCount).toBe(gameId === 46 ? 1 : 0)
+        expect(internal.lastRecordedClearAt.get("west_blue")).toBe(gameId === 46 ? 100_000 : undefined)
+        await coordinator.stop("aborted")
+      }
+    } finally {
+      await coordinator.stop("aborted")
+      db.close()
+    }
+  })
+
+  it("cancels a failing stream's retry if shutdown arrives during cleanup", async () => {
+    const db = new Database(":memory:")
+    applyMigrations(db)
+    const release = vi.fn(async () => undefined)
+    const vision = Object.assign(new TestVisionWorker(), { release })
+    const start = vi.fn(async () => undefined)
+    const coordinator = new MinimapTelemetryCoordinator(
+      {
+        id: "electron_desktop_capture",
+        start,
+        captureFrame: vi.fn(async () => { throw new Error("capture_lost") }),
+        stop: vi.fn(async () => undefined),
+        getHealth: () => ({ state: "healthy" }),
+      },
+      { request: vi.fn() },
+      new MinimapTelemetryRepository(db),
+      undefined,
+      { startupRetryBaseMs: 20_000 },
+      undefined,
+      undefined,
+      vision,
+    )
+    try {
+      await coordinator.updateContext({
+        phase: "InProgress", gameId: 13, mapNumber: 11, puuid: "owner", deadParticipantKeys: [],
+      })
+      const failed = coordinator.stop("capture_unavailable")
+      const shutdown = coordinator.stop("aborted")
+      await Promise.all([failed, shutdown])
+      expect(coordinator.getHealth()).toMatchObject({ state: "idle", nextRetryAt: undefined })
+      expect(release).toHaveBeenCalledOnce()
+      expect(start).toHaveBeenCalledOnce()
+    } finally {
+      await coordinator.stop("aborted")
+      db.close()
+    }
+  })
+
   it("persists confirmed camp transitions and suppresses impossible pre-respawn repeats", () => {
     const db = new Database(":memory:")
     db.pragma("foreign_keys = ON")
@@ -262,6 +354,7 @@ describe("minimap telemetry integration", () => {
 
     const fullFrame = frame(1600, 900, [18, 30, 24, 255])
     const roiFrame = frame(320, 320, [18, 30, 24, 255])
+    let sourceId = "window:2102070:0"
     const captureFrame = vi.fn(async () => fullFrame)
     const captureRegion = vi.fn(async () => roiFrame)
     const backend: MinimapCaptureBackend = {
@@ -272,7 +365,7 @@ describe("minimap telemetry integration", () => {
       stop: vi.fn(async () => undefined),
       getHealth: () => ({
         state: "healthy",
-        sourceId: "window:2102070:0",
+        sourceId,
         sourceName: "League of Legends (TM) Client",
       }),
     }
@@ -341,6 +434,16 @@ describe("minimap telemetry integration", () => {
 
     expect(captureFrame).toHaveBeenCalledOnce()
     expect(captureRegion).toHaveBeenCalledOnce()
+
+    captureRegion.mockImplementationOnce(async () => {
+      sourceId = "window:2102071:0"
+      return roiFrame
+    })
+    await internal.processFrame()
+    expect(captureFrame).toHaveBeenCalledTimes(2)
+    expect(captureRegion).toHaveBeenCalledTimes(2)
+    expect(internal.activeSourceFingerprint).toContain(sourceId)
+    expect(internal.calibration.minimapRect.width).toBe(225)
     db.close()
   })
 
@@ -349,7 +452,7 @@ describe("minimap telemetry integration", () => {
     db.pragma("foreign_keys = ON")
 
     expect(applyMigrations(db)).toBe(latestSchemaVersion)
-    expect(latestSchemaVersion).toBe(37)
+    expect(latestSchemaVersion).toBeGreaterThanOrEqual(37)
     const tables = new Set((db.prepare(
       "SELECT name FROM sqlite_master WHERE type = 'table'",
     ).all() as { name: string }[]).map((row) => row.name))

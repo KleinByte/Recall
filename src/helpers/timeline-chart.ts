@@ -10,13 +10,21 @@ export interface TimelineChartDomain {
   maximumGold: number
 }
 
+export function hasTeamGold(frame: TimelineFrame): boolean {
+  return frame.teamGoldComplete !== false &&
+    Number.isFinite(frame.blueGold) && frame.blueGold >= 0 &&
+    Number.isFinite(frame.redGold) && frame.redGold >= 0
+}
+
 export function timelineChartDomain(
   frames: TimelineFrame[],
   events: TimelineEvent[],
 ): TimelineChartDomain {
+  // Position-only frames still extend the playback clock.
+  const goldFrames = frames.filter(hasTeamGold)
   const observedDifference = Math.max(
     1_000,
-    ...frames.map((frame) => Math.abs(frame.blueGold - frame.redGold)),
+    ...goldFrames.map((frame) => Math.abs(frame.blueGold - frame.redGold)),
   )
   return {
     maximumTimestamp: Math.max(
@@ -27,7 +35,7 @@ export function timelineChartDomain(
     maximumDifference: Math.ceil(observedDifference / 1_000) * 1_000,
     maximumGold: Math.max(
       1_000,
-      ...frames.flatMap((frame) => [frame.blueGold, frame.redGold]),
+      ...goldFrames.flatMap((frame) => [frame.blueGold, frame.redGold]),
     ) * 1.04,
   }
 }
@@ -38,6 +46,11 @@ export function timelineChartX(
 ): number {
   const progress = Math.max(0, Math.min(1, timestamp / domain.maximumTimestamp))
   return X_INSET + progress * (100 - X_INSET * 2)
+}
+
+export function timelineChartTimestamp(xPercent: number, domain: TimelineChartDomain) {
+  const progress = (xPercent - X_INSET) / (100 - X_INSET * 2)
+  return Math.round(Math.max(0, Math.min(1, progress)) * domain.maximumTimestamp)
 }
 
 export function timelineChartY(

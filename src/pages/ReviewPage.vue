@@ -2,13 +2,13 @@
 import { computed, nextTick, onMounted, ref, watch } from "vue"
 import { api } from "../helpers/api"
 import { useApiEvents } from "../helpers/use-api-events"
+import { formatDisplayDateTime } from "../helpers/display-time"
 import { useReviewPageData } from "../features/review/use-review-page-data"
 import { useReviewTimeline } from "../features/review/use-review-timeline"
 import {
   championIconUrl,
   championNameById,
   formatDuration,
-  modeLabel,
 } from "../helpers/format"
 import {
   loadGameAssets,
@@ -25,8 +25,10 @@ import {
   reliableMinimapSegments,
 } from "../helpers/unified-playback"
 import { lobbyStandings } from "../helpers/match-detail"
+import { hasCompleteSides, isArenaMatch, matchQueueLabel } from "../helpers/match-roster"
 import { positionForPlayer } from "../helpers/roles"
 import GradeBadge from "../components/GradeBadge.vue"
+import Pagination from "../components/Pagination.vue"
 import AugmentInsightCard from "../components/AugmentInsightCard.vue"
 import MatchReviewHero from "../components/MatchReviewHero.vue"
 import MatchStatsTable from "../components/MatchStatsTable.vue"
@@ -52,9 +54,12 @@ import type { Champion } from "../types/lol"
 import type {
   BaselineMetric,
   ReviewHighlight,
+  TimelineEvent,
+  TimelineFrame,
 } from "../types/review"
 import type { CampClearEvent } from "../shared/minimap/contracts"
 import type { MinimapPathingReview } from "../shared/minimap/review"
+import { reviewChange } from "../shared/performance-vocabulary"
 
 defineProps<{ champions: Champion[] | null }>()
 const events = useApiEvents()
@@ -77,12 +82,20 @@ let resetTimelinePresentation = () => {}
 const {
   review,
   careerRvi,
-  sessions,
+  sessionPage,
+  loadSessions,
+  boundaryBusy,
+  boundaryError,
   tags,
-  bookmarks,
+  bookmarkPage,
+  loadBookmarks,
   busy,
   error,
   newTag,
+  editingTags,
+  tagBusy,
+  tagMessage,
+  deleteTag,
   augmentSummary,
   augmentSummaryLoading,
   gameRviPresentation,
@@ -110,10 +123,20 @@ const {
 const owner = computed(() =>
   review.value?.scoreboard.find((participant) => participant.isPlayer === 1),
 )
+const arena = computed(() => !!review.value && isArenaMatch(review.value.match))
+const completeSides = computed(() =>
+  !!review.value && hasCompleteSides(review.value.match, review.value.scoreboard),
+)
+const supportsTimelineMap = computed(() => {
+  const current = review.value
+  if (!current || arena.value || current.scoreboard.length > 10) return false
+  const { mapId, modeFamily, mode } = current.match
+  return mapId ? [11, 12, 453].includes(mapId) : modeFamily !== "other" || mode === "urf"
+})
 const ownerWasJungling = computed(() => {
   const player = owner.value
   const match = review.value?.match
-  if (!player || !match) return false
+  if (!player || !match || !supportsTimelineMap.value) return false
   return player.spell1Id === 11 || player.spell2Id === 11 ||
     positionForPlayer(player) === "JUNGLE" || positionForPlayer(match) === "JUNGLE"
 })
@@ -124,7 +147,10 @@ const sharedTimelineMaximumTimestamp = computed(() => Math.max(
 const timelineSummary = computed(() => review.value?.timeline.status === "ready"
   ? review.value.timeline.summary
   : undefined)
-const hasMinimapPlaybackEvidence = computed(() => Boolean(
+// Keep route and death indexes alive while a minimap-only clock updates.
+const emptyFrames: TimelineFrame[] = []
+const emptyEvents: TimelineEvent[] = []
+const hasMinimapPlaybackEvidence = computed(() => supportsTimelineMap.value && Boolean(
   reliableMinimapSegments(minimapReview.value).length || minimapReview.value?.campClears.length,
 ))
 const {
@@ -174,6 +200,15 @@ const {
   playbackMaximumTimestamp: sharedTimelineMaximumTimestamp,
 })
 resetTimelinePresentation = resetTimelineView
+const showGoldChart = computed(() => Boolean(
+  timelineSummary.value && completeSides.value && timelineDifferencePoints.value,
+))
+
+const visibleEventCount = ref(160)
+watch([timelineFilter, () => review.value?.match.gameId], () => { visibleEventCount.value = 160 })
+watch([matchTab, hasMinimapPlaybackEvidence, timelineSummary], ([area, hasPaths, summary]) => {
+  if (area === "timeline" && hasPaths && !summary) timelineMapView.value = "playback"
+})
 
 async function loadMinimapReview(gameId: number) {
   const sequence = ++minimapReviewSequence
@@ -257,7 +292,7 @@ function timelineJungleMarkerTitle(clear: CampClearEvent) {
 
 const matchLobbyStanding = computed(() => {
   const current = review.value
-  if (!current) return undefined
+  if (!current || !completeSides.value) return undefined
   if (current.match.lobbyPlace && current.match.lobbySize) {
     return { place: current.match.lobbyPlace, of: current.match.lobbySize }
   }
@@ -268,13 +303,30 @@ const matchTabs = computed<{ id: MatchTab; label: string }[]>(() => [
   { id: "overview", label: "Overview" },
   { id: "stats", label: "Stats" },
   { id: "timeline", label: "Timeline" },
-  { id: "probability", label: "Win Probability" },
+  ...(completeSides.value ? [{ id: "probability" as const, label: "Win Probability" }] : []),
 ])
+watch(completeSides, (complete) => {
+  if (!complete && matchTab.value === "probability") matchTab.value = "timeline"
+})
 const pageTabs = [
   { value: "review", label: "Current match" },
   { value: "sessions", label: "Sessions" },
   { value: "bookmarks", label: "Bookmarks" },
 ]
+const history = computed(() => {
+  if (tab.value === "sessions") return { data: sessionPage, load: loadSessions }
+  if (tab.value === "bookmarks") return { data: bookmarkPage, load: loadBookmarks }
+  return undefined
+})
+
+// Sessions are newest first. Games within a session are oldest first.
+function canJoinPrevious(sessionIndex: number) {
+  const { rows, page, pageSize, total } = sessionPage
+  if (rows[sessionIndex].playTimeSecs <= 0) return false
+  const older = rows[sessionIndex + 1]
+  return older ? older.playTimeSecs > 0 : page * pageSize < total && sessionPage.nextSessionPlayable !== false
+}
+
 const insightTabs = [
   { value: "rvi", label: "RVI" },
   { value: "performance", label: "Breakdown" },
@@ -290,8 +342,8 @@ const matchBans = computed(() => (review.value?.teams ?? []).flatMap((team) => {
   }
 }))
 
-function augmentName(augmentId: number) {
-  return assets.value.augments[augmentId]?.name ?? `Augment ${augmentId}`
+function augmentName(augmentId: number, saved?: string) {
+  return assets.value.augments[augmentId]?.name || saved || `Augment ${augmentId}`
 }
 
 function augmentIcon(augmentId: number, fallback?: string) {
@@ -299,49 +351,70 @@ function augmentIcon(augmentId: number, fallback?: string) {
 }
 
 function date(value: number) {
-  return new Date(value).toLocaleString()
+  return formatDisplayDateTime(value)
 }
 
 function percent(value: number) {
   return `${Math.round(value * 100)}%`
 }
 
-const gradePercentile = computed(() => Math.round((review.value?.grade?.compositePercentile ?? 0) * 100))
+const gradeDisplay = computed(() => {
+  const grade = review.value?.grade
+  return grade ? formatComparison(grade.recallScore ?? grade.compositePercentile * 100) : undefined
+})
 
-const baselineDirectional = (metric: BaselineMetric) =>
-  metric.difference * (metric.preferredDirection === "higher" ? 1 : -1)
+const gradeExplanation = computed(() => {
+  const match = review.value?.match
+  switch (match?.gradeStatus) {
+    case "unsupported_mode": return "Recall doesn’t grade this game mode."
+    case "short_game": return "Games under five minutes are excluded from grading."
+    case "terminated": return "This game ended early and was excluded from grading."
+    case "invalid_duration": return "League didn’t report a consistent game duration."
+    case "incomplete_lobby": return "Recall needs a complete scoreboard to grade this game."
+    case "position_unresolved": return "Recall couldn’t confirm the lane assignments for this game."
+    case "ineligible_for_progression": return "League marked this game as ineligible for progression."
+    case "missing_core_metric":
+    case "missing_source_fact": return "The saved scoreboard is missing information needed for a grade."
+    default: return match?.modeFamily === "other" ? "Recall doesn’t grade this game mode."
+      : "There isn’t enough saved evidence for a grade breakdown yet."
+  }
+})
 
-const baselineRelative = (metric: BaselineMetric) =>
-  baselineDirectional(metric) / Math.max(.01, Math.abs(metric.baseline))
+const comparisonScope = {
+  champion_mode: "the same champion and mode",
+  role_mode: "the same position and mode",
+  mode: "the same mode",
+}
 
 const baselineBarStyle = (metric: BaselineMetric) => {
-  const relative = Math.max(-.5, Math.min(.5, baselineRelative(metric)))
-  const width = Math.max(2, Math.abs(relative) * 100)
+  // Two robust deviations fill a half-bar. Exact ties stay centered.
+  const width = Math.min(50, Math.abs(metric.effect) * 25)
   return {
-    left: relative >= 0 ? "50%" : `${50 - width}%`,
+    left: metric.effect >= 0 ? "50%" : `${50 - width}%`,
     width: `${width}%`,
   }
 }
 
-const signedDifference = (metric: BaselineMetric) => {
-  const directional = baselineDirectional(metric)
-  return `${directional > 0 ? "+" : directional < 0 ? "−" : ""}${Math.abs(metric.difference).toFixed(1)}`
+const changeClass = { improved: "positive", declined: "negative", close: "muted" }
+
+const signedDelta = (delta: number, digits = 1) => {
+  const amount = Math.abs(delta).toFixed(digits)
+  return Number(amount) === 0 ? "0" : `${delta > 0 ? "+" : "−"}${amount}`
 }
+const signedDifference = (metric: BaselineMetric) =>
+  signedDelta(metric.difference, metric.key === "vision" || Math.abs(metric.difference) < .1 ? 2 : 1)
 
 const baselineSummary = computed(() => {
   const metrics = review.value?.baseline?.metrics ?? []
   return metrics.reduce((summary, metric) => {
-    const relative = baselineRelative(metric)
-    if (relative > .03) summary.improved += 1
-    else if (relative < -.03) summary.declined += 1
-    else summary.steady += 1
+    summary[reviewChange(metric.effect)] += 1
     return summary
-  }, { improved: 0, declined: 0, steady: 0 })
+  }, { improved: 0, declined: 0, close: 0 })
 })
 
 const formatComparison = (value: number) => Math.abs(value) >= 1_000
   ? Math.round(value).toLocaleString()
-  : value.toFixed(Math.abs(value) >= 100 ? 0 : 1)
+  : value.toFixed(Math.abs(value) >= 100 ? 0 : Math.abs(value) < 1 ? 2 : 1)
 
 const highlightComponent = (highlight: ReviewHighlight) =>
   review.value?.grade?.components.find((component) => component.key === highlight.metricKey)
@@ -358,16 +431,16 @@ const highlightIcon = (highlight: ReviewHighlight) => {
 
 const highlightValue = (highlight: ReviewHighlight) => {
   const component = highlightComponent(highlight)
-  if (component) return `${Math.round(component.percentile * 100)}th`
+  if (component) return percent(component.percentile)
   const metric = highlightBaseline(highlight)
   return metric ? signedDifference(metric) : "—"
 }
 
 const highlightContext = (highlight: ReviewHighlight) => {
   const component = highlightComponent(highlight)
-  if (component) return `${component.label} · similar-game percentile`
+  if (component) return `${component.label} · component score`
   const metric = highlightBaseline(highlight)
-  return metric ? `${metric.label} · versus your prior average` : highlight.title
+  return metric ? `${metric.label} · versus your prior median` : highlight.title
 }
 
 const highlightMessage = (highlight: ReviewHighlight) => {
@@ -390,24 +463,28 @@ onMounted(() => {
     assets.value = catalog
     const entries = Object.entries(catalog.augments).flatMap(([id, augment]) => {
       const augmentId = normalizeAugmentId(id)
-      return augmentId !== undefined
+      return augmentId !== undefined && augment.name !== `Augment ${augmentId}`
         ? [{ augmentId, name: augment.name, iconPath: augment.icon, rarity: augment.rarity }]
         : []
     })
     if (entries.length) {
       void api.cacheAugmentCatalog({
         dataVersion: catalog.version,
+        source: catalog.augmentSource,
         entries,
       }).catch((error) => console.warn("Could not cache augment catalog", error))
     }
   })
+  events.on("stats:updated", (change?: { inserted?: number; source?: string }) => {
+    // New League matches can change session boundaries while an older review is open.
+    // Riot imports already send an unscoped review refresh.
+    if ((change?.inserted ?? 0) > 0 && change?.source !== "riot-api" && review.value) void loadSessions()
+  })
   events.on("review:updated", (updatedGameId?: number) => {
-    refreshCurrentWhenIdle()
     const currentGameId = review.value?.match.gameId
-    if (currentGameId !== undefined &&
-        (updatedGameId === undefined || updatedGameId === currentGameId)) {
-      void loadMinimapReview(currentGameId)
-    }
+    if (updatedGameId !== undefined && currentGameId !== undefined && updatedGameId !== currentGameId) return
+    refreshCurrentWhenIdle()
+    if (currentGameId !== undefined) void loadMinimapReview(currentGameId)
   })
   events.on("timeline:updated", (gameId: number) => {
     void refreshTimeline(gameId)
@@ -430,6 +507,19 @@ onMounted(() => {
         <Tabs v-model="tab" :options="pageTabs" label="Review areas" variant="compact" class="review-area-tabs" />
       </template>
     </PageHeader>
+
+    <template v-if="history">
+      <Pagination v-if="history.data.total > 25"
+        :page="history.data.page" :page-size="history.data.pageSize" :total="history.data.total"
+        @update:page="history.load" @update:page-size="history.load(1, $event)" />
+      <div v-if="history.data.error" class="inline" role="alert">
+        <span>{{ history.data.error }}</span>
+        <Button size="compact" @click="history.load()">Retry</Button>
+      </div>
+      <p v-else-if="history.data.loading && !history.data.rows.length" class="muted" role="status">
+        Loading {{ tab }}…
+      </p>
+    </template>
 
     <EmptyState
       v-if="error"
@@ -476,7 +566,7 @@ onMounted(() => {
           <span v-if="review.match.gradeStatus === 'calibrating'">
             Recall recorded this game, but its mode still needs a frozen comparison baseline.
           </span>
-          <span v-else>The selected Recall recipe has no inspectable metric observations for this game.</span>
+          <span v-else>{{ review.grade ? 'No RVI details are available for this game.' : gradeExplanation }}</span>
           <Button size="compact" @click="insightTab = 'performance'">Open breakdown</Button>
         </div>
       </section>
@@ -485,7 +575,7 @@ onMounted(() => {
         <section class="card grade-card">
           <div class="section-heading compact-heading">
             <div><span class="eyebrow">Performance model</span><h2 class="section-title">Why this grade</h2></div>
-            <span v-if="review.grade" class="algorithm-label">Compared by archetype and position</span>
+            <span v-if="review.grade" class="algorithm-label">Compared with similar games</span>
           </div>
           <p v-if="review.match.gradeStatus === 'calibrating'" class="muted">
             Grade is still building while Recall creates this mode's comparison baseline.
@@ -494,7 +584,7 @@ onMounted(() => {
           <div v-else-if="review.grade" class="grade-story">
             <div class="grade-score">
               <span>Recall Score</span>
-              <strong>{{ gradePercentile }}</strong>
+              <strong>{{ gradeDisplay }}</strong>
               <small>out of 100</small>
             </div>
             <div class="components">
@@ -503,7 +593,7 @@ onMounted(() => {
                   <strong>{{ component.label }}</strong>
                   <span>{{ Math.round(component.weight * 100) }}% influence</span>
                 </div>
-                <div class="track" :title="`${component.label}: ${percent(component.percentile)} similar-game percentile`">
+                <div class="track" :title="`${component.label} · ${percent(component.percentile)} component score`">
                   <span class="fill" :style="{ width: percent(component.percentile) }" />
                   <i class="median" aria-hidden="true" />
                 </div>
@@ -511,6 +601,7 @@ onMounted(() => {
               </div>
             </div>
           </div>
+          <p v-else class="muted">{{ gradeExplanation }}</p>
           <div v-if="review.highlights.length" class="highlights">
             <article v-for="highlight in review.highlights" :key="highlight.kind" class="highlight" :class="highlight.kind">
               <span class="highlight-icon"><FontAwesomeIcon :icon="highlightIcon(highlight)" aria-hidden="true" /></span>
@@ -534,35 +625,33 @@ onMounted(() => {
           <template v-if="review.baseline">
             <div class="baseline-summary" aria-label="Comparison summary">
               <span class="positive"><strong>{{ baselineSummary.improved }}</strong> improved</span>
-              <span><strong>{{ baselineSummary.steady }}</strong> close</span>
+              <span><strong>{{ baselineSummary.close }}</strong> close</span>
               <span class="negative"><strong>{{ baselineSummary.declined }}</strong> declined</span>
             </div>
             <div class="baseline">
               <article v-for="metric in review.baseline.metrics" :key="metric.key" class="baseline-row">
                 <header>
                   <strong>{{ metric.label }}</strong>
-                  <span :class="{
-                    positive: baselineDirectional(metric) > 0,
-                    negative: baselineDirectional(metric) < 0,
-                  }">
-                    {{ baselineDirectional(metric) > 0 ? '▲' : baselineDirectional(metric) < 0 ? '▼' : '•' }}
+                  <span :class="changeClass[reviewChange(metric.effect)]"
+                    :title="reviewChange(metric.effect)">
+                    {{ reviewChange(metric.effect) === 'close' ? '•' : metric.difference > 0 ? '▲' : '▼' }}
                     {{ signedDifference(metric) }}
                   </span>
                 </header>
                 <div class="baseline-axis" aria-hidden="true">
                   <i class="zero" />
-                  <span :class="baselineDirectional(metric) >= 0 ? 'positive' : 'negative'"
+                  <span :class="changeClass[reviewChange(metric.effect)]"
                     :style="baselineBarStyle(metric)" />
                 </div>
                 <footer>
                   <span><small>This match</small><strong>{{ formatComparison(metric.current) }}</strong></span>
-                  <span><small>Prior average</small><strong>{{ formatComparison(metric.baseline) }}</strong></span>
+                  <span><small>Prior median{{ metric.evidenceGames < review.baseline.games ? ` (${metric.evidenceGames})` : '' }}</small><strong>{{ formatComparison(metric.baseline) }}</strong></span>
                 </footer>
               </article>
             </div>
-            <p class="baseline-scope muted">Compared with {{ review.baseline.scope.replaceAll('_', ' ') }} matches before this game.</p>
+            <p class="baseline-scope muted">Compared with earlier games in {{ comparisonScope[review.baseline.scope] }}. Small changes count as close based on your usual variation.</p>
           </template>
-          <p v-else class="muted">No earlier matching games are available yet.</p>
+          <p v-else class="muted">Comparisons require this game and at least five earlier games in the same mode, each lasting five minutes or more with a reliable duration.</p>
         </section>
 
         <RviPerformanceProfile
@@ -600,7 +689,7 @@ onMounted(() => {
 
         <section v-if="owner?.augments?.length" class="owner-augment-context">
           <header>
-            <div><span class="eyebrow">Mayhem loadout</span><h3>Your augments</h3></div>
+            <div><span class="eyebrow">{{ matchQueueLabel(review.match) }} loadout</span><h3>Your augments</h3></div>
             <span class="muted">{{ augmentSummaryLoading ? "Loading personal history…" : "Personal performance on each choice" }}</span>
           </header>
           <div class="augment-grid">
@@ -608,7 +697,7 @@ onMounted(() => {
               v-for="augment in owner.augments"
               :key="augment.slot"
               :augment-id="augment.augmentId"
-              :name="augmentName(augment.augmentId)"
+              :name="augmentName(augment.augmentId, augment.name)"
               :icon="augmentIcon(augment.augmentId, augment.iconPath)"
               :description="assets.augments[augment.augmentId]?.description"
               :rarity="assets.augments[augment.augmentId]?.rarity || augment.rarity"
@@ -622,28 +711,39 @@ onMounted(() => {
 
       <section v-if="matchTab === 'stats'" class="match-tab-panel" role="tabpanel">
         <div class="section-heading scoreboard-heading">
-          <div><span class="eyebrow">Complete comparison</span><h2 class="section-title">Match stats</h2></div>
+          <div><span class="eyebrow">Recorded players</span><h2 class="section-title">Match stats</h2></div>
           <span class="muted">Row leaders are emphasized · your column is gold</span>
         </div>
-        <MatchStatsTable :participants="review.scoreboard" :champions="champions" />
+        <MatchStatsTable v-if="review.scoreboard.length" :match="review.match" :participants="review.scoreboard" :champions="champions" />
+        <p v-else class="muted">No scoreboard was recorded for this game.</p>
       </section>
 
       <div v-if="matchTab === 'overview'" class="review-grid annotation-grid">
         <section class="card">
           <h2 class="section-title">Notes and tags</h2>
-          <textarea v-model="review.annotation.note" maxlength="4000"
+          <textarea v-model="review.annotation.note" maxlength="4000" aria-label="Match notes"
             placeholder="What happened? What should you repeat or change?"
             @input="queueNoteSave" />
           <div class="tag-list">
-            <button v-for="tag in tags" :key="tag.id" class="tag"
-              :class="{ selected: review.annotation.tags.some(entry => entry.id === tag.id) }"
-              @click="toggleTag(tag)">{{ tag.name }}</button>
+            <button v-for="tag in tags" :key="tag.id" class="tag" type="button"
+              :disabled="tagBusy"
+              :class="{ deleting: editingTags }"
+              :aria-pressed="editingTags ? undefined : review.annotation.tags.some(entry => entry.id === tag.id)"
+              :aria-label="editingTags ? `Delete tag ${tag.name}` : tag.name"
+              @click="editingTags ? deleteTag(tag) : toggleTag(tag)">
+              {{ tag.name }}<span v-if="editingTags" aria-hidden="true"> ×</span>
+            </button>
           </div>
           <div class="inline">
-            <input v-model="newTag" class="league-input" maxlength="24" placeholder="New tag"
+            <input v-model="newTag" class="league-input" maxlength="24" placeholder="New tag" aria-label="New tag"
               @keyup.enter="createTag" />
-            <button class="league-button" @click="createTag">Add tag</button>
+            <button class="league-button" :disabled="tagBusy || !newTag.trim()" @click="createTag">Add tag</button>
+            <button v-if="tags.length" class="league-button" :disabled="tagBusy" :aria-pressed="editingTags"
+              @click="editingTags = !editingTags; tagMessage = ''">
+              {{ editingTags ? "Done" : "Manage tags" }}
+            </button>
           </div>
+          <p v-if="tagMessage" class="muted small" role="status">{{ tagMessage }}</p>
         </section>
 
       </div>
@@ -664,18 +764,25 @@ onMounted(() => {
             </button>
           </div>
           <div class="timeline-chronology">
-          <div class="timeline-visuals" :class="{ 'playback-only': !timelineSummary }">
-            <div v-if="timelineSummary" class="gold-chart-column">
+          <p v-if="!supportsTimelineMap" class="timeline-source-note">
+            Map playback is unavailable for this mode. Recorded events appear below.
+          </p>
+          <div v-else class="timeline-visuals" :class="{ 'playback-only': !showGoldChart }">
+            <div v-if="showGoldChart" class="gold-chart-column">
               <header class="timeline-card-heading">
                 <div><span class="eyebrow">Economy</span><h3>Team gold advantage</h3></div>
                 <span class="muted">Blue + / Red −</span>
               </header>
-              <div class="gold-chart-wrap" tabindex="0" aria-label="Interactive team gold advantage chart. Click or drag to select playback time; use left and right arrow keys to inspect each minute."
+              <div class="gold-chart-wrap" tabindex="0" role="slider" aria-label="Team gold advantage. Use the arrow keys to inspect each minute."
+                aria-valuemin="0" :aria-valuemax="timelineDomain.maximumTimestamp"
+                :aria-valuenow="Math.round(timelineCursorTimestamp)" :aria-valuetext="eventTime(timelineCursorTimestamp)"
                 @pointerdown="beginTimelineScrub"
                 @pointermove="updateTimelineScrub"
                 @pointerup="endTimelineScrub"
                 @pointercancel="timelineScrubbing = false"
-                @keydown.left.prevent="moveTimelineCursor(-1)" @keydown.right.prevent="moveTimelineCursor(1)">
+                @keydown.home.prevent="selectTimelineTimestamp(0)"
+                @keydown.end.prevent="selectTimelineTimestamp(timelineDomain.maximumTimestamp)"
+                @keydown.left.down.prevent="moveTimelineCursor(-1)" @keydown.right.up.prevent="moveTimelineCursor(1)">
                 <svg class="gold-chart" viewBox="0 0 100 100" preserveAspectRatio="none"
                   aria-label="Blue versus Red team gold advantage across the match">
                   <defs>
@@ -772,10 +879,11 @@ onMounted(() => {
                 <MatchPlaybackMap
                   v-else
                   compact
+                  :show-scrubber="!showGoldChart"
                   :match="review.match"
                   :participants="review.scoreboard"
-                  :frames="timelineSummary?.frames ?? []"
-                  :events="timelineSummary?.events ?? []"
+                  :frames="timelineSummary?.frames ?? emptyFrames"
+                  :events="timelineSummary?.events ?? emptyEvents"
                   :life-intervals="timelineSummary?.participantLifeIntervals"
                   :minimap-review="minimapReview"
                   :minimap-loading="minimapReviewLoading"
@@ -813,7 +921,7 @@ onMounted(() => {
             </template>
           </p>
           <div class="events">
-            <article v-for="event in filteredTimelineEvents.slice(0, 160)"
+            <article v-for="event in filteredTimelineEvents.slice(0, visibleEventCount)"
               :key="event.eventId" class="event-row" :class="event.category">
               <time>{{ event.approximate ? "≈" : "" }}{{ eventTime(event.timestamp) }}</time>
               <template v-if="event.category === 'kill'">
@@ -852,10 +960,13 @@ onMounted(() => {
               <template v-else>
                 <img v-if="timelineMarkerIcon(event)" :src="timelineMarkerIcon(event)" alt="" />
                 <span v-else class="event-glyph">{{ event.category === 'objective' ? '◆' : event.category === 'level' ? '↑' : '◉' }}</span>
-                <div><strong>{{ participant(event.participantId)?.summonerName || (event.teamId ? `Team ${event.teamId}` : "Match") }}</strong>
+                <div><strong>{{ participant(event.participantId)?.summonerName || (event.teamId && !arena ? `Team ${event.teamId}` : "Match") }}</strong>
                   <span>{{ timelineEventDescription(event) }}</span></div>
               </template>
             </article>
+            <Button v-if="filteredTimelineEvents.length > visibleEventCount" size="compact" @click="visibleEventCount += 160">
+              Show more events
+            </Button>
           </div>
           <div v-if="timelineSummary.events.some(event =>
             event.participantId === owner?.participantId && event.type.startsWith('ITEM_')
@@ -868,7 +979,7 @@ onMounted(() => {
               <figcaption>{{ eventTime(event.timestamp) }}</figcaption>
             </figure>
           </div>
-          <div v-if="timelineSummary.turningPoints.length" class="turning-points">
+          <div v-if="showGoldChart && timelineSummary.turningPoints.length" class="turning-points">
             <strong>Measured turning points</strong>
             <span v-for="point in timelineSummary.turningPoints" :key="point.timestamp">
               {{ Math.round(point.timestamp / 60000) }} min · {{ Math.abs(point.swing).toLocaleString() }} gold swing
@@ -911,44 +1022,58 @@ onMounted(() => {
       </section>
     </template>
 
-    <section v-else-if="tab === 'sessions'" class="session-list">
-      <article v-for="session in sessions" :key="session.id" class="card">
+    <section v-else-if="tab === 'sessions'" class="session-list" :aria-busy="sessionPage.loading || boundaryBusy">
+      <p v-if="boundaryError" role="alert">{{ boundaryError }}</p>
+      <p v-if="!sessionPage.rows.length && !sessionPage.loading && !sessionPage.error" class="muted">
+        No recorded sessions yet.
+      </p>
+      <article v-for="(session, sessionIndex) in sessionPage.rows" :key="session.id" class="card">
         <div class="session-head"><div><strong>{{ date(session.startAt) }}</strong>
           <span class="muted">{{ session.games }} counted games · {{ formatDuration(session.playTimeSecs) }}</span></div>
           <strong>{{ session.wins }}–{{ session.losses }} · {{ Math.round(session.winRate * 100) }}%</strong></div>
         <p v-if="session.trend" class="muted">
-          Performance {{ session.trend }}<template v-if="session.trendDelta"> ({{ session.trendDelta > 0 ? '+' : '' }}{{ session.trendDelta.toFixed(2) }})</template>
+          <template v-if="session.trendUnit === 'normal_score'">Performance {{ session.trend }}</template>
+          <template v-else>Recall Score {{ session.trend }}<template v-if="session.trendDelta !== undefined"> ({{ signedDelta(session.trendDelta) }})</template></template>
         </p>
         <div class="session-games">
           <div v-for="(match, index) in session.matches" :key="match.gameId" class="match-control">
-            <button class="match-chip" @click="tab = 'review'; reviewMatch(match.gameId)">
+            <button class="match-chip" @click="tab = 'review'; reviewMatch(match.gameId)"
+              :aria-label="`Review ${championNameById(champions, match.championId)} · ${date(match.playedAt)}`">
               <img :src="championIconUrl(match.championId)" alt="" />
               <GradeBadge :grade="match.grade" :status="match.gradeStatus" />
             </button>
-            <details v-if="index > 0 || session !== sessions.at(-1)" class="boundary">
-              <summary aria-label="Session boundary options">⋯</summary>
-              <button @click="setBoundary(match.gameId, 'split')">Split here</button>
-              <button @click="setBoundary(match.gameId, 'join')">Join previous</button>
-              <button @click="setBoundary(match.gameId, null)">Automatic</button>
+            <details v-if="index > 0 || canJoinPrevious(sessionIndex)" class="boundary">
+              <summary :aria-label="`Session boundary options for ${date(match.playedAt)}`">⋯</summary>
+              <button v-if="index > 0" :disabled="boundaryBusy || sessionPage.loading"
+                @click="setBoundary(match.gameId, 'split')">Split here</button>
+              <button v-else :disabled="boundaryBusy || sessionPage.loading"
+                @click="setBoundary(match.gameId, 'join')">Join previous</button>
+              <button :disabled="boundaryBusy || sessionPage.loading"
+                @click="setBoundary(match.gameId, null)">Automatic</button>
             </details>
           </div>
         </div>
       </article>
     </section>
 
-    <section v-else-if="tab === 'bookmarks'" class="card">
+    <section v-else-if="tab === 'bookmarks'" class="card" :aria-busy="bookmarkPage.loading">
       <h2 class="section-title">Bookmarks</h2>
       <p class="muted">Use the star on any review. Bookmarked games automatically queue their timeline.</p>
-      <button v-for="match in bookmarks" :key="match.gameId" class="bookmark-row"
+      <button v-for="match in bookmarkPage.rows" :key="match.gameId" class="bookmark-row"
         @click="tab = 'review'; reviewMatch(match.gameId)">
         <img :src="championIconUrl(match.championId)" alt="" />
-        <span>{{ championNameById(champions, match.championId) }} · {{ modeLabel(match.mode) }} · {{ date(match.playedAt) }}</span>
+        <span>{{ championNameById(champions, match.championId) }} · {{ matchQueueLabel(match) }} · {{ date(match.playedAt) }}</span>
         <GradeBadge :grade="match.grade" :status="match.gradeStatus" />
       </button>
-      <p v-if="bookmarks.length === 0" class="muted">No bookmarked matches yet.</p>
+      <p v-if="!bookmarkPage.rows.length && !bookmarkPage.loading && !bookmarkPage.error" class="muted">
+        No bookmarked matches yet.
+      </p>
     </section>
 
     <div v-else-if="!busy" class="card muted">Play or import a match to begin reviewing.</div>
+    <Pagination v-if="history && history.data.total > 25 && history.data.rows.length > 10"
+      :page="history.data.page" :page-size="history.data.pageSize" :total="history.data.total"
+      @update:page="history.load" @update:page-size="history.load(1, $event)" />
   </div>
 </template>
 
@@ -1012,8 +1137,11 @@ h2 { margin: 0; }
 .positive { color: var(--win); }.negative, .error { color: var(--loss); }
 .owner-augment-context { display: grid; gap: 9px; padding-top: var(--space-3); }.owner-augment-context > header { display: flex; align-items: end; justify-content: space-between; gap: var(--space-3); }.owner-augment-context h3 { margin: 2px 0 0; color: var(--text-primary); font: 14px var(--font-heading); }.owner-augment-context > header > span { font-size: 12px; }.augment-grid { display: grid; grid-template-columns: repeat(4, minmax(210px, 1fr)); gap: 8px; }.policy-note { margin: 0; color: var(--text-muted); font-size: 11px; }
 textarea { width: 100%; box-sizing: border-box; min-height: 110px; resize: vertical; background: var(--surface-0); color: var(--text-primary); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); padding: var(--space-3); font: 12px var(--font-body); }
-.tag-list, .inline, .session-games { display: flex; gap: var(--space-2); flex-wrap: wrap; margin-top: var(--space-2); }.tag { border: 1px solid var(--border-subtle); background: var(--surface-2); color: var(--text-secondary); border-radius: 99px; padding: 4px 9px; }.tag.selected { color: var(--gold-bright); border-color: var(--gold); }
-.inline input { flex: 1; }
+.tag-list, .inline, .session-games { display: flex; gap: var(--space-2); flex-wrap: wrap; margin-top: var(--space-2); }
+.tag { border: 1px solid var(--border-subtle); background: var(--surface-2); color: var(--text-secondary); border-radius: 99px; padding: 4px 9px; }
+.tag[aria-pressed="true"] { color: var(--gold-bright); border-color: var(--gold); }
+.tag.deleting { color: var(--ui-negative); border-color: currentColor; }
+.inline input { flex: 1; min-width: 120px; }
 .timeline-chronology { min-width: 0; }
 .timeline-playback-fallback { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-3); padding: 9px 10px; border: 1px solid color-mix(in srgb, #69d8c5 24%, var(--border-subtle)); border-radius: var(--radius-sm); background: color-mix(in srgb, #69d8c5 5%, var(--surface-1)); }
 .timeline-playback-fallback p { margin: 2px 0 0; color: var(--text-muted); font-size: 12px; }

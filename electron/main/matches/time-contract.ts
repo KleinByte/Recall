@@ -191,114 +191,13 @@ export function reconcileLcuDurations(
     : { playedAt: start, serverEndAt: null, durationSeconds: duration, durationQuality: "source_reported" }
 }
 
-export function isValidIanaTimezone(value: unknown): value is string {
-  if (typeof value !== "string" || !value) return false
-  try {
-    return Boolean(new Intl.DateTimeFormat("en-US", { timeZone: value })
-      .resolvedOptions().timeZone)
-  } catch {
-    return false
-  }
-}
-
-export function resolveDisplayTimezone(
-  stored?: unknown,
-  systemTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone,
-): string {
-  if (isValidIanaTimezone(stored)) return stored
-  return isValidIanaTimezone(systemTimezone) ? systemTimezone : "UTC"
-}
-
-interface LocalParts {
-  year: number
-  month: number
-  day: number
-  hour: number
-  minute: number
-  second: number
-  millisecond: number
-}
-
-function localParts(epochMs: number, timeZone: string): LocalParts {
-  if (!isValidIanaTimezone(timeZone)) throw new Error("invalid_iana_timezone")
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(epochMs)
-  const get = (type: Intl.DateTimeFormatPartTypes) =>
-    Number(parts.find((part) => part.type === type)?.value)
-  return {
-    year: get("year"), month: get("month"), day: get("day"),
-    hour: get("hour"), minute: get("minute"), second: get("second"),
-    millisecond: ((epochMs % 1000) + 1000) % 1000,
-  }
-}
-
-function naiveEpoch(parts: LocalParts) {
-  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour,
-    parts.minute, parts.second, parts.millisecond)
-}
-
-function sameLocal(left: LocalParts, right: LocalParts) {
-  return naiveEpoch(left) === naiveEpoch(right)
-}
-
-/** Intl-only implementation of Temporal's compatible local-time resolution. */
-function localToEpochCompatible(target: LocalParts, timeZone: string): number {
-  const naive = naiveEpoch(target)
-  const offsets = new Set<number>()
-  for (let delta = -36 * 60; delta <= 36 * 60; delta += 30) {
-    const sample = naive + delta * 60_000
-    const shown = localParts(sample, timeZone)
-    offsets.add(naiveEpoch(shown) - sample)
-  }
-  const candidates = [...offsets].map((offset) => naive - offset)
-  const exact = candidates.filter((candidate) => sameLocal(localParts(candidate, timeZone), target))
-  if (exact.length) return Math.min(...exact)
-
-  const compatible = candidates.map((candidate) => ({
-    candidate,
-    wallDelta: naiveEpoch(localParts(candidate, timeZone)) - naive,
-  })).filter(({ wallDelta }) => wallDelta >= 0)
-    .sort((left, right) => left.wallDelta - right.wallDelta || left.candidate - right.candidate)[0]
-  if (!compatible) throw new Error("timezone_round_trip_failed")
-  return compatible.candidate
-}
-
-export function calendarDayKey(epochMs: number, timeZone: string): string {
-  const value = localParts(epochMs, timeZone)
-  return `${value.year.toString().padStart(4, "0")}-${value.month.toString().padStart(2, "0")}-${value.day.toString().padStart(2, "0")}`
-}
-
-export function subtractCalendarDays(epochMs: number, days: number, timeZone: string): number {
-  if (!Number.isSafeInteger(epochMs) || !Number.isSafeInteger(days) || days < 0) {
-    throw new Error("invalid_calendar_boundary")
-  }
-  const source = localParts(epochMs, timeZone)
-  const shifted = new Date(Date.UTC(
-    source.year, source.month - 1, source.day - days,
-    source.hour, source.minute, source.second, source.millisecond,
-  ))
-  return localToEpochCompatible({
-    year: shifted.getUTCFullYear(),
-    month: shifted.getUTCMonth() + 1,
-    day: shifted.getUTCDate(),
-    hour: shifted.getUTCHours(),
-    minute: shifted.getUTCMinutes(),
-    second: shifted.getUTCSeconds(),
-    millisecond: shifted.getUTCMilliseconds(),
-  }, timeZone)
-}
-
-export function calendarWindowBoundary(
-  asOfMs: number,
-  days: 90 | 365,
-  timeZone: string,
-) {
-  return { fromMs: subtractCalendarDays(asOfMs, days, timeZone), throughMs: asOfMs, timeZone }
-}
+export {
+  calendarDayKey,
+  calendarWindowBoundary,
+  isValidIanaTimezone,
+  resolveDisplayTimezone,
+  subtractCalendarDays,
+} from "../../../src/helpers/time-contract-core.js"
 
 export function durationBucket(mode: DurationBucketMode, seconds: number) {
   return durationBucketFor(mode, seconds)

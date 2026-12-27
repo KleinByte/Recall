@@ -3,6 +3,8 @@ import { computed, onMounted, ref } from "vue"
 import TempoGauge from "./components/TempoGauge.vue"
 import { api } from "./helpers/api"
 import { useApiEvents } from "./helpers/use-api-events"
+import { useOverlayStatus } from "./helpers/use-overlay-status"
+import { isLiveArena, liveEstimateMode } from "./shared/league-queues"
 import type { TempoOverlayStatus } from "./types/app"
 import type { LiveSession } from "./types/live"
 
@@ -14,34 +16,37 @@ const empty: LiveSession = {
   updatedAt: 0,
 }
 const live = ref<LiveSession>(empty)
-const status = ref<TempoOverlayStatus>({
+const overlay = useOverlayStatus<TempoOverlayStatus>({
   visible: false,
   locked: false,
   shortcutRegistered: false,
 })
+const { status } = overlay
 const events = useApiEvents()
-const tempo = computed(() => live.value.game?.analysis?.tempo)
+const arena = computed(() => isLiveArena(live.value.game, live.value))
+const unsupported = computed(() => liveEstimateMode(live.value.game, live.value) === "unsupported")
+const tempo = computed(() => unsupported.value ? undefined : live.value.game?.analysis?.tempo)
 const directionLabel = computed(() => ({
   up: "Rising",
   steady: "Steady",
   down: "Falling",
 })[tempo.value?.direction ?? "steady"])
 
-async function lockOverlay() {
-  status.value = await api.lockTempoOverlay()
+function lockOverlay() {
+  return overlay.request(api.lockTempoOverlay)
 }
 
-onMounted(async () => {
-  const [session, overlayStatus] = await Promise.all([
-    api.getLiveSession(),
-    api.getTempoOverlayStatus(),
-  ])
-  live.value = session
-  status.value = overlayStatus
-  events.on("live:updated", (next: LiveSession) => { live.value = next })
-  events.on("tempo-overlay:status", (next: TempoOverlayStatus) => {
-    status.value = next
+onMounted(() => {
+  let receivedLive = false
+  events.on("live:updated", (next: LiveSession) => {
+    receivedLive = true
+    live.value = next
   })
+  events.on("tempo-overlay:status", overlay.receive)
+  void overlay.request(api.getTempoOverlayStatus)
+  void api.getLiveSession().then((session) => {
+    if (!receivedLive) live.value = session
+  }).catch(() => { /* The next live event will populate the gauge. */ })
 })
 </script>
 
@@ -70,9 +75,18 @@ onMounted(async () => {
       :direction="tempo.direction"
       :surge-tier="tempo.surgeTier"
     />
+    <section v-else-if="arena" class="waiting" aria-live="polite">
+      <strong>Tempo unavailable in Arena</strong>
+      <span>Tempo compares two teams. Arena uses multiple squads.</span>
+    </section>
+    <section v-else-if="unsupported" class="waiting" aria-live="polite">
+      <strong>Tempo unavailable</strong>
+      <span>This mode uses different gold or combat rules.</span>
+    </section>
     <section v-else class="waiting" aria-live="polite">
       <strong>Waiting for live Tempo</strong>
-      <span>Start a game and the dial will update automatically.</span>
+      <span v-if="live.phase === 'InProgress'">Tempo needs live scores for both teams.</span>
+      <span v-else>Start a game and the dial will update automatically.</span>
     </section>
 
     <footer v-if="!status.locked">

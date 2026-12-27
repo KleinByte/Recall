@@ -31,6 +31,7 @@ export interface LiveGamePlayer {
   isDead: boolean
   respawnTimer: number
   isLocal: boolean
+  missingScores?: ("kills" | "deaths" | "assists" | "creepScore")[]
   scores: {
     kills: number
     deaths: number
@@ -101,7 +102,7 @@ export interface LiveGameSnapshot {
   activePlayer?: {
     riotId?: string
     championName?: string
-    currentGold: number
+    currentGold?: number
     level: number
     abilityHaste: number
     runes?: LiveGameRunePage
@@ -119,6 +120,7 @@ export interface LiveSession {
   gameId?: number
   queueId?: number
   queueName?: string
+  isRanked?: boolean
   mode?: TrackedMode
   gameMode?: string
   mapId?: number

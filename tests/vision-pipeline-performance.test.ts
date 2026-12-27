@@ -31,6 +31,35 @@ describe("vision pipeline performance contracts", () => {
     pipeline.setRoster("session", 7, [])
     pipeline.setCampTemplates([])
     try {
+      const frame = solidFrame(64)
+      for (let y = 0; y < frame.height; y += 1) {
+        for (let x = 0; x < frame.width; x += 1) {
+          if ((Math.floor(x / 8) + Math.floor(y / 8)) % 2 === 0) {
+            frame.data.set([20, 185, 250, 255], (y * frame.width + x) * 4)
+          }
+        }
+      }
+      const result = pipeline.processFrame({
+        sessionId: "session",
+        gameId: 7,
+        gameTimeMs: 200_000,
+        frame,
+        includeCamps: true,
+        includeVisualValidation: true,
+      })
+      expect(result.visual?.valid).toBe(true)
+      expect(result.campObservations.length).toBeGreaterThan(0)
+      expect(uploads).toBe(1)
+    } finally {
+      pipeline.close()
+      cv.matFromArray = original
+    }
+  })
+
+  it("does not feed rejected frames into adaptive detectors", async () => {
+    const pipeline = new VisionPipeline(await loadOpenCv(), 64)
+    pipeline.setRoster("session", 7, [])
+    try {
       const result = pipeline.processFrame({
         sessionId: "session",
         gameId: 7,
@@ -39,11 +68,11 @@ describe("vision pipeline performance contracts", () => {
         includeCamps: true,
         includeVisualValidation: true,
       })
-      expect(result.visual).toBeDefined()
-      expect(uploads).toBe(1)
+      expect(result.visual?.valid).toBe(false)
+      expect(result.campObservations).toEqual([])
+      expect(result.championObservations).toEqual([])
     } finally {
       pipeline.close()
-      cv.matFromArray = original
     }
   })
 

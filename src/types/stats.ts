@@ -110,6 +110,8 @@ export interface ChallengeRow {
   parentId: number | null
   iconPath: string | null
   completedIds: string
+  availableIds?: string | null
+  isReverseDirection?: number
   updatedAt: number
 }
 
@@ -714,6 +716,7 @@ export interface RiotHistoryBackfillState {
 export interface SyncResult {
   fetched: number
   inserted: number
+  historyUnavailable?: boolean
 }
 
 export interface Interval {
@@ -738,6 +741,7 @@ export interface InsightFinding {
   unit: "grade" | "probability" | "percentile" | "rate"
   scoreScale?: "recall_score_0_100"
   interval?: Interval
+  conditionTest?: { pValue: number; adjustedPValue: number; passes: boolean }
   rateInterval?: Interval
   scope: string
   caveat?: string

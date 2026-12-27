@@ -18,7 +18,6 @@ import {
   campClearName,
   clampMinimapPlaybackConfidence,
   minimapCampMarkersAt,
-  minimapFirstEvidenceTimestamp,
   minimapPlaybackDuration,
   reliableMinimapSegments,
   unifiedPlaybackPositionsAt,
@@ -42,6 +41,7 @@ const props = defineProps<{
   lifeIntervals?: ParticipantLifeInterval[]
   timestamp: number
   compact?: boolean
+  showScrubber?: boolean
   minimapReview?: MinimapPathingReview
   minimapLoading?: boolean
   minimapError?: string
@@ -73,7 +73,9 @@ const minimapBindings = computed(() => minimapEnabledForMap.value
   : [],
 )
 const reliableCvSegments = computed(() => minimapEnabledForMap.value
-  ? reliableMinimapSegments(props.minimapReview, minimumCvConfidence.value)
+  ? reliableMinimapSegments(props.minimapReview, minimumCvConfidence.value).filter((segment) =>
+    minimapBindings.value.some((binding) => binding.participantKey === segment.participantKey),
+  )
   : [],
 )
 const mappedCvParticipantIds = computed(() => {
@@ -90,21 +92,21 @@ const campClears = computed(() => minimapEnabledForMap.value
 )
 const duration = computed(() => Math.max(
   0,
-  props.match.durationSecs * 1_000,
+  (props.match.durationSecs ?? 0) * 1_000,
   ...props.frames.map((frame) => frame.timestamp),
   ...props.events.map((event) => event.timestamp),
   minimapEnabledForMap.value ? minimapPlaybackDuration(props.minimapReview) : 0,
 ))
 const firstTimelinePositionTimestamp = computed(() => Math.min(
   ...props.frames.flatMap((frame) => frame.participants.some((participant) =>
+    props.participants.some((player) => player.participantId === participant.participantId) &&
     isUsableMapPosition(participant.position, mapId.value),
   ) ? [frame.timestamp] : []),
 ))
 const firstPositionTimestamp = computed(() => Math.min(
   firstTimelinePositionTimestamp.value,
-  minimapEnabledForMap.value
-    ? minimapFirstEvidenceTimestamp(props.minimapReview, minimumCvConfidence.value)
-    : Number.POSITIVE_INFINITY,
+  ...reliableCvSegments.value.map((segment) => segment.startTimeMs),
+  campClears.value[0]?.clearedAtMs ?? Number.POSITIVE_INFINITY,
 ))
 const coverage = computed(() => playbackCoverage(
   props.frames,
@@ -217,7 +219,8 @@ const trailSegments = computed(() => {
 })
 const currentEvents = computed(() => props.events.flatMap((event) => {
   if (
-    Math.abs(event.timestamp - playbackTime.value) > 2_500 ||
+    event.timestamp > playbackTime.value ||
+    playbackTime.value - event.timestamp > 2_500 ||
     playbackMapEventLayer(event, mapId.value) !== "transient" ||
     !isUsableMapPosition(event.position, mapId.value)
   ) return []
@@ -400,6 +403,7 @@ function setTimestamp(timestamp: number) {
 }
 
 function seek(event: Event) {
+  stop()
   setTimestamp(Number((event.currentTarget as HTMLInputElement).value))
 }
 
@@ -409,7 +413,7 @@ function stop() {
 
 function togglePlayback() {
   if (playing.value) {
-    stop()
+    playback.pause()
     return
   }
   if (!available.value) return
@@ -421,15 +425,14 @@ function togglePlayback() {
 }
 
 function skip(delta: number) {
-  stop()
-  setTimestamp(playbackTime.value + delta)
+  if (available.value) playback.skip(delta)
 }
 
 function handleKeyboard(event: KeyboardEvent) {
   if (event.target instanceof HTMLInputElement ||
-      event.target instanceof HTMLButtonElement ||
       event.target instanceof HTMLSelectElement) return
-  if (event.code === "Space") {
+  if (event.code === "Space" && !(event.target instanceof HTMLButtonElement) &&
+      !(event.target instanceof HTMLElement && event.target.closest("summary"))) {
     event.preventDefault()
     togglePlayback()
   } else if (event.key === "ArrowLeft") {
@@ -440,12 +443,15 @@ function handleKeyboard(event: KeyboardEvent) {
     skip(15_000)
   } else if (event.key === "Escape" && focusedParticipantId.value !== undefined) {
     event.preventDefault()
+    event.stopPropagation()
     clearFocus()
   }
 }
 
 watch(() => props.match.gameId, () => {
   stop()
+  lastEmittedTimestamp = undefined
+  playback.syncTime(props.timestamp)
   cancelStackCollapse()
   focusedParticipantId.value = undefined
   expandedParticipantId.value = undefined
@@ -456,7 +462,15 @@ watch(() => props.timestamp, (timestamp) => {
     lastEmittedTimestamp = undefined
     return
   }
+  lastEmittedTimestamp = undefined
+  stop()
   playback.syncTime(timestamp)
+})
+watch(duration, (maximum) => {
+  if (playbackTime.value > maximum || props.timestamp > maximum) {
+    stop()
+    setTimestamp(maximum)
+  }
 })
 watch(available, (value) => {
   if (!value) stop()
@@ -473,7 +487,7 @@ onBeforeUnmount(() => {
     :class="{ compact }"
     :aria-label="`${mapName} evidence-aware champion movement playback`"
     tabindex="0"
-    @keydown="handleKeyboard"
+    @keydown="!expandedMap && handleKeyboard($event)"
   >
     <header class="playback-heading">
       <div>
@@ -500,7 +514,8 @@ onBeforeUnmount(() => {
       labelled-by="match-map-popout-title"
       @close="expandedMap = false"
     >
-    <div class="playback-layout" :class="{ expanded: expandedMap }">
+    <div class="playback-layout" :class="{ expanded: expandedMap }"
+      :tabindex="expandedMap ? 0 : undefined" @keydown="expandedMap && handleKeyboard($event)">
       <div class="playback-map" :style="mapStyle" @pointerleave="scheduleStackCollapse" @click="handleMapClick">
         <svg class="trail-layer" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
           <line
@@ -665,9 +680,10 @@ onBeforeUnmount(() => {
           <strong>Playback unavailable</strong>
           <span>This match has neither positioned Riot frames nor usable minimap CV tracks.</span>
         </div>
-        <div v-else-if="visibleTokens.length === 0" class="map-empty">
+        <div v-else-if="visibleTokens.length === 0 && !campEvidenceAvailable" class="map-empty">
           <strong>No position at {{ formatTime(playbackTime) }}</strong>
-          <span>Seek to the first observed position or CV segment.</span>
+          <span v-if="playbackTime < firstPositionTimestamp">Press play to start at {{ formatTime(firstPositionTimestamp) }}.</span>
+          <span v-else>Choose another time to see recorded positions.</span>
         </div>
       </div>
 
@@ -697,7 +713,7 @@ onBeforeUnmount(() => {
           </label>
         </div>
 
-        <div v-if="expandedMap" class="scrubber-shell">
+        <div v-if="expandedMap || showScrubber || !frames.length" class="scrubber-shell">
           <input
             class="scrubber"
             type="range"
@@ -707,6 +723,7 @@ onBeforeUnmount(() => {
             :value="playbackTime"
             :disabled="!available"
             aria-label="Playback time"
+            :aria-valuetext="formatTime(playbackTime)"
             @input="seek"
           />
         </div>
@@ -740,11 +757,9 @@ onBeforeUnmount(() => {
         <details class="accuracy-note">
           <summary>About playback evidence</summary>
           <p>
-            Click a champion token or roster portrait to show only that champion’s recent route; click it again, the empty map, or
-            press Escape to clear it. Riot snapshots anchor one continuous route. Reliable CV sightings bend that route, while incoherent
-            detector jumps are discarded and missing intervals are estimated between the surrounding evidence. Even a brief accepted
-            sighting improves the route before it returns smoothly to estimation. Camp clears and respawns use the same playback clock
-            as the gold chart and match events.
+            Select a champion on the map or roster to see their recent path. Select them again or press Escape to clear it.
+            Recall estimates movement between Riot snapshots and reliable minimap sightings.
+            Camp clears and respawns follow the same clock as the gold chart and match events.
           </p>
         </details>
       </aside>

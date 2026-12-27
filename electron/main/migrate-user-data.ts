@@ -64,6 +64,10 @@ export function migrateLegacyUserData(
 
   const currentDatabasePath = path.join(currentDir, "stats.db")
   const currentDatabaseStamp = stamp(currentDatabasePath)
+  if (!currentDatabaseStamp?.size &&
+      ["-wal", "-shm", "-journal"].some((suffix) => existsSync(currentDatabasePath + suffix))) {
+    throw new Error("A previous database journal needs recovery before importing history")
+  }
   if (currentDatabaseStamp?.size === 0) {
     // Failed first-run setup can leave an empty placeholder. It contains no
     // SQLite pages and must not block adoption of a valid previous database.
@@ -93,8 +97,11 @@ export function migrateLegacyUserData(
   // database and its WAL one file at a time while the old process is writing
   // can produce a mismatched pair. Stage the whole import, then confirm the
   // source did not change during the copy before making anything visible.
+  // Watch initially absent sidecars too. A writer can create the WAL for
+  // the first time while the main database is being copied.
+  const watched = databaseFiles.length ? LEGACY_FILES : files
   const sourceStamps = new Map(
-    files.map((file) => [file, stamp(path.join(legacyDir, file))]),
+    watched.map((file) => [file, stamp(path.join(legacyDir, file))]),
   )
   const staging = path.join(currentDir, `.legacy-import-${process.pid}-${Date.now()}`)
   const placed: string[] = []
@@ -105,19 +112,16 @@ export function migrateLegacyUserData(
       copyFileSync(path.join(legacyDir, file), path.join(staging, file))
     }
 
-    const changed = files.some(
+    const changed = watched.some(
       (file) => !sameStamp(sourceStamps.get(file), stamp(path.join(legacyDir, file))),
     )
     if (changed) {
-      console.warn(
-        "Previous Recall data changed while it was being imported; it will be retried on the next launch.",
-      )
-      return { migrated }
+      throw new Error("Previous Recall data changed while it was being imported")
     }
 
     for (const file of files) {
       const target = path.join(currentDir, file)
-      if (existsSync(target)) continue
+      if (existsSync(target)) throw new Error("Import destination changed during migration")
       renameSync(path.join(staging, file), target)
       placed.push(target)
       migrated.push(file)
@@ -127,6 +131,9 @@ export function migrateLegacyUserData(
     // set so the next startup retries the entire SQLite generation together.
     for (const target of placed) rmSync(target, { force: true })
     migrated.length = 0
+    // Opening a blank stats.db after this failure would make every subsequent
+    // launch skip the real history. Let startup enter its recovery path.
+    if (databaseFiles.length) throw error
     console.warn(
       `Could not carry over data from the previous install: ${(error as Error).message}`,
     )

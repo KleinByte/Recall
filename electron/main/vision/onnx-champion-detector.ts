@@ -132,8 +132,9 @@ export function decodeYoloOutput(input: {
   inputSize: number
   minimumConfidence?: number
 }) {
-  const [, channels, anchors] = input.dimensions
-  if (channels !== input.labels.length + 4 || anchors <= 0 ||
+  const [batch, channels, anchors] = input.dimensions
+  if (input.dimensions.length !== 3 || batch !== 1 ||
+      channels !== input.labels.length + 4 || !Number.isSafeInteger(anchors) || anchors <= 0 ||
       input.data.length !== channels * anchors) {
     throw new Error(`minimap_model_output_invalid:${input.dimensions.join("x")}`)
   }
@@ -154,12 +155,13 @@ export function decodeYoloOutput(input: {
       }
     }
     const best = activeClasses.get(bestClassIndex)
-    if (!best || confidence < (input.minimumConfidence ?? DEFAULT_CONFIDENCE)) continue
+    if (!best || confidence > 1 || confidence < (input.minimumConfidence ?? DEFAULT_CONFIDENCE)) continue
     const centerX = Number(input.data[anchor])
     const centerY = Number(input.data[anchors + anchor])
     const width = Number(input.data[anchors * 2 + anchor])
     const height = Number(input.data[anchors * 3 + anchor])
     if (![centerX, centerY, width, height].every(Number.isFinite) ||
+        centerX < 0 || centerY < 0 || centerX >= input.inputSize || centerY >= input.inputSize ||
         width < 3 || height < 3 || width > input.inputSize * 0.25 ||
         height > input.inputSize * 0.25) continue
     candidates.push({

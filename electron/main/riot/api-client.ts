@@ -60,6 +60,8 @@ function failureMessage(status: number, scope: string) {
         "Riot rejected this API key or API route (403). Development keys " +
         "expire every 24 hours; regenerate the key and try again."
       )
+    case 429:
+      return "Riot is still rate-limiting requests (429). Resume the history import later."
     default:
       return `Riot API request failed (${status}).`
   }
@@ -105,8 +107,10 @@ export class RiotApiClient {
   async get<T>(path: string, scope: string, signal?: AbortSignal): Promise<T> {
     assertAllowedRiotHistoryPath(path)
     let transientAttempts = 0
+    let throttledAttempts = 0
 
     while (true) {
+      signal?.throwIfAborted()
       let response: Response
       try {
         const request = () => this.fetcher(
@@ -128,6 +132,7 @@ export class RiotApiClient {
           )
           : await (async () => {
             await this.limiter.acquire(scope, signal)
+            signal?.throwIfAborted()
             return request()
           })()
       } catch (error) {
@@ -141,11 +146,24 @@ export class RiotApiClient {
       if (this.scheduler) this.scheduler.observe(scope, response.headers)
       else this.limiter.observe(scope, response.headers)
 
-      if (response.ok) return (await response.json()) as T
+      signal?.throwIfAborted()
+      if (response.ok) {
+        try {
+          const body = await response.json()
+          signal?.throwIfAborted()
+          return body as T
+        } catch (error) {
+          if (signal?.aborted || transientAttempts >= 4) throw error
+          await this.sleep(1_000 * 2 ** transientAttempts, signal)
+          transientAttempts += 1
+          continue
+        }
+      }
 
-      if (response.status === 429) {
-        const retryAfter = Number(response.headers.get("retry-after"))
-        const delay = Number.isFinite(retryAfter)
+      if (response.status === 429 && throttledAttempts < 4) {
+        throttledAttempts += 1
+        const retryAfter = Number(response.headers.get("retry-after")?.trim() || NaN)
+        const delay = Number.isFinite(retryAfter) && retryAfter >= 0
           ? Math.max(1, retryAfter) * 1_000
           : 120_000
         await this.sleep(delay + 50, signal)

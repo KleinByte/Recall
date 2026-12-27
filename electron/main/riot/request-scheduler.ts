@@ -9,6 +9,7 @@ interface Pending<T> {
   task: () => Promise<T>
   resolve: (value: T) => void
   reject: (reason: unknown) => void
+  dequeue?: () => void
 }
 
 /**
@@ -29,7 +30,17 @@ export class RiotRequestScheduler {
     signal?: AbortSignal,
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
+      signal?.throwIfAborted()
       const pending: Pending<T> = { priority, scope, task, signal, resolve, reject }
+      if (signal) {
+        const abort = () => {
+          const index = this.queue.indexOf(pending as Pending<unknown>)
+          if (index >= 0) this.queue.splice(index, 1)
+          reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+        }
+        signal.addEventListener("abort", abort, { once: true })
+        pending.dequeue = () => signal.removeEventListener("abort", abort)
+      }
       const firstBackground = this.queue.findIndex(
         (entry) => entry.priority === "background",
       )
@@ -56,12 +67,14 @@ export class RiotRequestScheduler {
     try {
       while (this.queue.length) {
         const pending = this.queue.shift()!
+        pending.dequeue?.()
         if (pending.signal?.aborted) {
           pending.reject(pending.signal.reason ?? new DOMException("Aborted", "AbortError"))
           continue
         }
         try {
           await this.limiter.acquire(pending.scope, pending.signal)
+          pending.signal?.throwIfAborted()
           pending.resolve(await pending.task())
         } catch (error) {
           pending.reject(error)

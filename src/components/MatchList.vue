@@ -8,6 +8,9 @@ import { openMatch } from "../helpers/navigation"
 import { labelIcon } from "../helpers/label-icons"
 import { itemIconUrl, summonerSpellIconUrl } from "../helpers/ddragon"
 import { itemAsset } from "../helpers/items"
+import {
+  arenaPlacement, hasCompleteSides, isArenaMatch, matchQueueLabel, participationRatio, rosterGroups,
+} from "../helpers/match-roster"
 import { positionForPlayer, positionIconUrl, positionLabel } from "../helpers/roles"
 import {
   championIconUrl,
@@ -16,7 +19,6 @@ import {
   formatDecimal,
   formatDuration,
   formatRelativeDate,
-  modeLabel,
 } from "../helpers/format"
 
 const props = defineProps<{
@@ -52,18 +54,9 @@ const participantPosition = (match: MatchRow, row: ParticipantRow) =>
 const creepScore = (match: MatchRow) =>
   match.totalMinionsKilled + match.neutralMinions
 
-const side = (match: MatchRow, teamId: number) =>
-  (match.participants ?? []).filter((row) => row.teamId === teamId)
-
-const teamKills = (match: MatchRow, teamId?: number) =>
-  teamId
-    ? side(match, teamId).reduce((sum, row) => sum + row.kills, 0)
-    : 0
-
 const killParticipation = (match: MatchRow) => {
-  const owner = player(match)
-  const kills = teamKills(match, owner?.teamId)
-  return kills > 0 ? (match.kills + match.assists) / kills : 0
+  const ratio = participationRatio(match, match.participants ?? [], player(match))
+  return ratio === undefined ? "— KP" : `${formatDecimal(ratio * 100, 1)}% KP`
 }
 
 const patchLabel = (version: string) => {
@@ -92,7 +85,7 @@ const itemName = (itemId: number) => itemAsset(itemId).name
             <span class="outcome" :class="match.win ? 'win-text' : 'loss-text'">
               {{ match.win ? "Victory" : "Defeat" }}
             </span>
-            <strong>{{ match.queueName ?? modeLabel(match.mode) }}</strong>
+            <strong>{{ matchQueueLabel(match) }}</strong>
             <span class="muted">{{ formatRelativeDate(match.playedAt) }}</span>
             <span class="dot">·</span>
             <span class="muted">{{ formatDuration(match.durationSecs) }}</span>
@@ -150,7 +143,7 @@ const itemName = (itemId: number) => itemAsset(itemId).name
             </span>
 
             <span class="stat-block contribution">
-              <strong class="numeric">{{ formatDecimal(killParticipation(match) * 100, 1) }}% KP</strong>
+              <strong class="numeric">{{ killParticipation(match) }}</strong>
               <span class="muted numeric">{{ formatCompact(match.damageToChampions) }} damage</span>
             </span>
           </section>
@@ -161,16 +154,18 @@ const itemName = (itemId: number) => itemAsset(itemId).name
                 v-if="itemIconUrl(item)"
                 :src="itemIconUrl(item)"
                 :title="itemName(item)"
-                alt=""
+                :alt="itemName(item)"
               />
               <span v-else class="item-empty" />
             </template>
           </section>
 
           <section v-if="match.participants?.length" class="rosters" aria-label="Match roster">
-            <div v-for="teamId in [100, 200]" :key="teamId" class="team-roster">
+            <div v-for="group in rosterGroups(match, match.participants)" :key="group.label"
+              class="team-roster" :class="{ neutral: !group.side }" :aria-label="group.label">
+              <strong v-if="!group.side" class="roster-label">{{ group.label }}</strong>
               <span
-                v-for="row in side(match, teamId)"
+                v-for="row in group.rows"
                 :key="row.participantId"
                 class="roster-player"
                 :class="{ me: row.isPlayer === 1, roleless: !participantPosition(match, row) }"
@@ -190,7 +185,11 @@ const itemName = (itemId: number) => itemAsset(itemId).name
         </div>
 
         <footer class="card-foot">
-          <span v-if="match.lobbyPlace" class="place-chip" :class="{ mvp: match.lobbyPlace === 1 }">
+          <span v-if="isArenaMatch(match) && arenaPlacement(player(match))" class="place-chip">
+            Team place #{{ arenaPlacement(player(match)) }}
+          </span>
+          <span v-else-if="match.lobbyPlace && hasCompleteSides(match, match.participants ?? [])"
+            class="place-chip" :class="{ mvp: match.lobbyPlace === 1 }">
             {{ match.lobbyPlace === 1 ? "MVP" : `Lobby #${match.lobbyPlace}` }}
           </span>
           <span
@@ -274,7 +273,9 @@ const itemName = (itemId: number) => itemAsset(itemId).name
 .item-empty { opacity: .42; }
 
 .rosters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; min-width: 0; }
-.team-roster { display: grid; grid-template-rows: repeat(5, 17px); gap: 0; width: min(100%, 245px); min-width: 0; }
+.team-roster { display: grid; grid-auto-rows: 17px; gap: 0; width: min(100%, 245px); min-width: 0; }
+.team-roster.neutral:only-child { grid-column: 1 / -1; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.roster-label { grid-column: 1 / -1; color: var(--ui-text-muted); font: var(--ui-text-micro) var(--font-heading); }
 .team-roster:first-child { justify-self: end; }
 .team-roster:last-child { justify-self: start; }
 .roster-player { display: grid; grid-template-columns: 17px 11px minmax(120px, 1fr); align-items: center; gap: 5px; min-width: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.15; }

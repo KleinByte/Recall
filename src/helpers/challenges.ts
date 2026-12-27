@@ -1,4 +1,5 @@
 import type { ChallengeRow } from "../types/stats"
+import { challengeChampionLists, challengeGoalProgress } from "../shared/challenge-eligibility"
 
 export type ChallengeSortKey =
   | "closest"
@@ -150,6 +151,7 @@ export function challengeMatchesGroup(
 export function challengeTierProgress(challenge: ChallengeRow): number {
   const next = challenge.nextThreshold
   if (next === null) return 1
+  if (challenge.isReverseDirection === 1) return challengeGoalProgress(challenge, next)
 
   const current = challenge.currentThreshold ?? 0
   const span = next - current
@@ -167,8 +169,7 @@ export function challengeTierProgress(challenge: ChallengeRow): number {
 export function isChallengeCompleted(challenge: ChallengeRow): boolean {
   const target = challenge.nextThreshold
   return challenge.nextLevel === null || target === null ||
-    (Number.isFinite(challenge.currentValue) && Number.isFinite(target) &&
-      challenge.currentValue >= target)
+    challengeGoalProgress(challenge, target) === 1
 }
 
 /** One canonical completion selector shared by every challenge surface. */
@@ -180,9 +181,24 @@ export function selectIncompleteChallenges(
 
 /** Amount still required for the reported target, clamped after completion. */
 export function challengeRemaining(challenge: ChallengeRow): number | null {
-  return challenge.nextThreshold === null
-    ? null
-    : Math.max(0, challenge.nextThreshold - challenge.currentValue)
+  const target = challenge.nextThreshold
+  if (target === null) return null
+  if (challenge.isReverseDirection === 1) {
+    if (challenge.currentValue <= 0 && target > 0) return null
+    return Math.max(0, challenge.currentValue - target)
+  }
+  return Math.max(0, target - challenge.currentValue)
+}
+
+export function challengeChampionCountLabel(challenge: ChallengeRow): string {
+  const { available, completed } = challengeChampionLists(challenge)
+  if (!completed) return "Unknown"
+  // Historical completions can be outside the current pool. Never imply a
+  // denominator when League supplied no pool or the sets are incomparable.
+  if (!available?.size || [...completed].some((id) => !available.has(id))) {
+    return String(completed.size)
+  }
+  return `${completed.size} / ${available.size}`
 }
 
 /**

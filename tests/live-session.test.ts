@@ -14,6 +14,45 @@ const client = (responses: Record<string, unknown>) => ({
 })
 
 describe("readLiveSession", () => {
+  it.each([
+    [{ gameMode: "KIWI" }, "mayhem"],
+    [{ gameMode: "KIWI_JADE" }, "mayhem"],
+    [{ gameMode: "ARAM" }, "aram"],
+    [{ queueId: 450 }, "aram"],
+    [{ queueId: 2410, mapId: 12 }, "mayhem"],
+    [{ queueId: 3270 }, "mayhem"],
+    [{ queueId: 3280 }, "mayhem"],
+    [{ queueId: 4400 }, "mayhem"],
+    [{ queueId: 3500, gameMode: "KIWI" }, undefined],
+    [{ gameMode: "KIWI", mapId: 120 }, undefined],
+    [{ queueId: 1900 }, "urf"],
+    [{ queueId: 3150, mapId: 11 }, "urf"],
+    [{ queueId: 1710 }, undefined],
+  ] as const)("uses unambiguous draft mode signals with partial metadata %j", async (gameData, mode) => {
+    const live = await readLiveSession(client({
+      "/lol-gameflow/v1/session": { gameData },
+      "/lol-champ-select/v1/session": { myTeam: [], theirTeam: [], benchChampions: [51] },
+    }) as never, "ChampSelect")
+    expect(live.mode).toBe(mode)
+    expect(live.benchChampionIds).toEqual([51])
+  })
+
+  it("keeps polling placeholder metadata without losing known IDs or custom games", async () => {
+    const live = await readLiveSession(client({
+      "/lol-gameflow/v1/session": { gameData: {
+        gameId: 0, mapId: 0, queue: { id: 0 }, teamOne: [null, { championId: -1 }],
+      } },
+    }) as never, "InProgress")
+    expect(live.gameId).toBeUndefined()
+    expect(live.mapId).toBeUndefined()
+    expect(live.allies.map((row) => row.championId)).toEqual([0])
+    const known = { ...live, gameId: 77, mapId: 11 }
+    expect(needsInProgressMetadataRefresh(known)).toBe(true)
+    expect(needsInProgressMetadataRefresh({ ...known, gameType: "CUSTOM_GAME" })).toBe(false)
+    expect(mergeInProgressSessionMetadata({ ...known, queueId: 420 }, live))
+      .toMatchObject({ gameId: 77, mapId: 11, queueId: 420 })
+  })
+
   it("publishes critical in-game metadata without waiting for optional names", async () => {
     let identityReads = 0
     const fastClient = {
@@ -298,7 +337,28 @@ describe("readLiveSession", () => {
     expect(live.gameType).toBe("PRACTICETOOL")
   })
 
-  it("does not resolve identities hidden by ranked champion select", async () => {
+  it("accepts bench records and ignores invalid or duplicate choices", async () => {
+    const live = await readLiveSession(client({
+      "/lol-gameflow/v1/session": { gameData: { queue: { id: 2400, mapId: 12, gameMode: "KIWI" } } },
+      "/lol-champ-select/v1/session": {
+        benchChampions: [{ championId: 805 }, 22, { championId: 22 }, -1, 0, null, {}],
+      },
+    }) as never, "ChampSelect")
+    expect(live.benchChampionIds).toEqual([805, 22])
+  })
+
+  it("does not select a roster member when the local puuid is unavailable", async () => {
+    const live = await readLiveSession(client({
+      "/lol-gameflow/v1/session": {
+        gameData: { teamOne: [{ championId: 22 }], teamTwo: [{ championId: 9 }] },
+      },
+    }) as never, "InProgress")
+    expect(live.localPlayerCellId).toBeUndefined()
+    expect(live.allies[0].championId).toBe(22)
+  })
+
+  it.each([{ id: 420 }, { id: 440 }, { id: 4310 }, { id: 5555, isRanked: true }])(
+    "does not resolve identities hidden by ranked champion select ($id)", async (queue) => {
     const calls: string[] = []
     const rankedClient = {
       request: async <T>(path: string) => {
@@ -308,7 +368,7 @@ describe("readLiveSession", () => {
             gameData: {
               gameMode: "CLASSIC",
               mapId: 11,
-              queue: { id: 420 },
+              queue,
             },
           },
           "/lol-champ-select/v1/session": {

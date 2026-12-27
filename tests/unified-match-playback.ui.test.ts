@@ -100,6 +100,31 @@ const minimapReview: MinimapPathingReview = {
 }
 
 describe("unified match timeline playback", () => {
+  it("keeps minimap-only matches seekable and stops when the timeline selects a time", async () => {
+    const wrapper = mount(MatchPlaybackMap, {
+      props: {
+        match,
+        participants: [owner],
+        frames: [],
+        events: [],
+        minimapReview,
+        timestamp: 60_000,
+      },
+    })
+    await wrapper.get(".scrubber").setValue("59000")
+    expect(wrapper.emitted("update:timestamp")?.at(-1)).toEqual([59_000])
+    await wrapper.get(".play-button").trigger("click")
+    expect(wrapper.get(".play-button").attributes("aria-label")).toBe("Pause playback")
+    await wrapper.setProps({ timestamp: 45_000 })
+    expect(wrapper.get(".play-button").attributes("aria-label")).toBe("Play playback")
+    expect(wrapper.get(".map-clock").text()).toBe("0:45")
+    await wrapper.get('[aria-label="Forward 15 seconds"]').trigger("click")
+    expect(wrapper.get(".map-clock").text()).toBe("1:00")
+    await wrapper.setProps({ match: { ...match, gameId: 43 } })
+    expect(wrapper.get(".map-clock").text()).toBe("0:45")
+    wrapper.unmount()
+  })
+
   it("renders CV evidence and jungle clears on the primary shared clock", async () => {
     const wrapper = mount(MatchPlaybackMap, {
       props: {
@@ -171,6 +196,10 @@ describe("unified match timeline playback", () => {
     expect(document.body.querySelectorAll('[role="dialog"] .scrubber')).toHaveLength(1)
     expect(document.body.querySelector('[role="dialog"] .event-tick')).toBeNull()
     expect(document.body.querySelector('[role="dialog"] .camp-clear-tick')).toBeNull()
+    const expanded = document.body.querySelector('[role="dialog"] .playback-layout')!
+    expanded.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }))
+    await nextTick()
+    expect(wrapper.emitted("update:timestamp")?.at(-1)).toEqual([105_000])
     ;(document.body.querySelector('[aria-label="Close expanded map"]') as HTMLButtonElement).click()
     await nextTick()
     expect(document.body.querySelector('[role="dialog"]')).toBeNull()
@@ -226,6 +255,10 @@ describe("unified match timeline playback", () => {
     })
 
     expect(wrapper.find(".champion-token").exists()).toBe(false)
+    await wrapper.setProps({ timestamp: 19_500 })
+    expect(wrapper.find(".playback-event").exists()).toBe(false)
+    await wrapper.setProps({ timestamp: 20_000 })
+    expect(wrapper.find(".playback-event").exists()).toBe(true)
     await wrapper.setProps({ timestamp: 90_000 })
     expect(wrapper.find(".champion-token").exists()).toBe(true)
     wrapper.unmount()

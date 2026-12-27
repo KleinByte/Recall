@@ -3,6 +3,8 @@ import type {
   LiveGamePlayer,
   LiveGameSnapshot,
 } from "./game-client.js"
+import type { LiveSession } from "./live-session.js"
+import { hasLiveTeams, liveEstimateMode } from "../../src/shared/league-queues.js"
 
 export type LiveEstimateQuality = "building" | "fair" | "strong"
 export type TempoDirection = "up" | "steady" | "down"
@@ -43,7 +45,6 @@ interface LiveAnalysisState {
   updatedAt: number
   goldDifference: number
   killDifference: number
-  objectiveDifference: number
   alliedDeaths: number
   enemyDeaths: number
   localDeaths: number
@@ -117,10 +118,11 @@ function eventTeam(
   allies: ReadonlySet<string>,
   enemies: ReadonlySet<string>,
 ) {
-  const aliases = identityAliases(event.killerName)
-  if (aliases.some((alias) => allies.has(alias))) return "ally"
-  if (aliases.some((alias) => enemies.has(alias))) return "enemy"
-  return undefined
+  // Both rosters contain tagged IDs and bare aliases. A tagged event must
+  // match its full ID, and an ambiguous bare name carries no team evidence.
+  const key = identityAliases(event.killerName)[0]
+  if (!key || allies.has(key) === enemies.has(key)) return undefined
+  return allies.has(key) ? "ally" : "enemy"
 }
 
 function objectiveWeight(name: string) {
@@ -155,10 +157,12 @@ function objectiveScores(snapshot: LiveGameSnapshot) {
 
 interface TempoEventSwing {
   impact: number
+  objectiveSwing: number
   factors: string[]
   floor?: number
   ceiling?: number
   surgeTier?: TempoSurgeTier
+  enemyMultikill?: boolean
 }
 
 function latestEventId(snapshot: LiveGameSnapshot) {
@@ -214,7 +218,7 @@ function objectiveName(eventName: string) {
  * intentionally stronger than a modest gold deficit because they create the
  * map windows players actually experience as tempo swings.
  */
-function tempoEventSwing(snapshot: LiveGameSnapshot, afterEventId: number): TempoEventSwing {
+function tempoEventSwing(snapshot: LiveGameSnapshot, previous: LiveAnalysisState): TempoEventSwing {
   const aliases = (player: LiveGamePlayer) => [
     ...identityAliases(player.riotId),
     ...identityAliases(player.championName),
@@ -223,13 +227,19 @@ function tempoEventSwing(snapshot: LiveGameSnapshot, afterEventId: number): Temp
   const enemies = new Set(snapshot.enemies.flatMap(aliases))
   const ordered = [...snapshot.events].sort((left, right) =>
     left.time - right.time || left.id - right.id)
-  const fresh = ordered.filter((event) => event.id > afterEventId)
-  if (fresh.length === 0) return { impact: 0, factors: [] }
+  // A recovered feed can introduce old events for the first time. They count
+  // toward standing objectives and streaks, never as a new fight this window.
+  const isFresh = (event: LiveGameEvent) =>
+    event.id > previous.lastEventId && event.time >= previous.gameTime
+  const fresh = ordered.filter(isFresh)
+  if (fresh.length === 0) return { impact: 0, objectiveSwing: 0, factors: [] }
 
   let impact = 0
+  let objectiveSwing = 0
   let floor: number | undefined
   let ceiling: number | undefined
   let strongestTier: TempoSurgeTier | undefined
+  let multikillTeam: "ally" | "enemy" | undefined
   const factors: string[] = []
   const addFloor = (value: number) => { floor = Math.max(floor ?? 0, value) }
   const addCeiling = (value: number) => { ceiling = Math.min(ceiling ?? 100, value) }
@@ -239,10 +249,12 @@ function tempoEventSwing(snapshot: LiveGameSnapshot, afterEventId: number): Temp
     if (weight > 0) {
       const team = eventTeam(event, allies, enemies)
       if (team === "ally") {
+        objectiveSwing += weight
         impact += weight * 10
         addFloor(60 + weight * 7)
         factors.push(`Secured ${objectiveName(event.name)} tempo`)
       } else if (team === "enemy") {
+        objectiveSwing -= weight
         impact -= weight * 10
         addCeiling(40 - weight * 7)
         factors.push("Conceded the latest objective window")
@@ -254,17 +266,15 @@ function tempoEventSwing(snapshot: LiveGameSnapshot, afterEventId: number): Temp
       const tier = surgeTier(count)
       const team = eventTeam(event, allies, enemies)
       if (!tier || !team) continue
-      const name = surgeName(tier) ?? "Multikill"
+      // A counter-kill breaks the previous team's streak even when both
+      // announcements arrived together in one two-second poll.
+      if (team !== multikillTeam || count > surgeCount(strongestTier)) strongestTier = tier
+      multikillTeam = team
       if (team === "ally") {
         impact += 42 + (count - 2) * 5
-        strongestTier = !strongestTier || count > surgeCount(strongestTier)
-          ? tier
-          : strongestTier
-        factors.unshift(`Allied ${name.toLocaleLowerCase()} seized maximum tempo`)
       } else {
         impact -= 42 + (count - 2) * 5
         addCeiling(12)
-        factors.unshift(`Enemy ${name.toLocaleLowerCase()} broke team tempo`)
       }
     }
   }
@@ -278,7 +288,7 @@ function tempoEventSwing(snapshot: LiveGameSnapshot, afterEventId: number): Temp
     if (victim) streaks.set(victim, 0)
     const nextStreak = killer ? (streaks.get(killer) ?? 0) + 1 : 0
     if (killer) streaks.set(killer, nextStreak)
-    if (event.id <= afterEventId) continue
+    if (!isFresh(event)) continue
     const team = eventTeam(event, allies, enemies)
     const sign = team === "ally" ? 1 : team === "enemy" ? -1 : 0
     if (sign === 0) continue
@@ -325,12 +335,20 @@ function tempoEventSwing(snapshot: LiveGameSnapshot, afterEventId: number): Temp
     }
   }
 
+  if (multikillTeam) {
+    const name = (surgeName(strongestTier) ?? "Multikill").toLocaleLowerCase()
+    factors.unshift(multikillTeam === "ally"
+      ? `Allied ${name} seized maximum tempo`
+      : `Enemy ${name} broke team tempo`)
+  }
   return {
     impact: clamp(impact, -65, 65),
+    objectiveSwing,
     factors: [...new Set(factors)].slice(0, 3),
     floor,
     ceiling,
-    surgeTier: strongestTier,
+    surgeTier: multikillTeam === "ally" ? strongestTier : undefined,
+    enemyMultikill: multikillTeam === "enemy",
   }
 }
 
@@ -343,13 +361,17 @@ function estimateQuality(snapshot: LiveGameSnapshot): LiveEstimateQuality {
   return "building"
 }
 
-function signals(snapshot: LiveGameSnapshot): LiveSignals | undefined {
-  if (
-    snapshot.allies.length === 0 ||
-    snapshot.enemies.length === 0 ||
-    snapshot.allies.length !== snapshot.enemies.length
-  ) return undefined
-  const aram = snapshot.mapNumber === 12 || snapshot.gameMode?.toUpperCase().includes("ARAM") === true
+type LiveQueue = Pick<LiveSession, "mode" | "gameMode" | "mapId" | "queueId" | "queueName">
+
+function signals(snapshot: LiveGameSnapshot, session?: LiveQueue): LiveSignals | undefined {
+  if (!snapshot.available || !hasLiveTeams(snapshot, session) ||
+      snapshot.allies.length !== snapshot.enemies.length ||
+      [...snapshot.allies, ...snapshot.enemies].some((player) => player.missingScores?.length)) {
+    return undefined
+  }
+  const mode = liveEstimateMode(snapshot, session)
+  if (!mode || mode === "unsupported") return undefined
+  const aram = mode === "aram"
   const allyGold = teamGold(snapshot.allies, snapshot.gameTime, aram)
   const enemyGold = teamGold(snapshot.enemies, snapshot.gameTime, aram)
   const objectives = objectiveScores(snapshot)
@@ -406,7 +428,7 @@ export function liveWinConfidence(
   const percent = clamp(Math.round((.5 + (raw - .5) * maturity) * 100), 8, 92)
   const factors = [
     Math.abs(current.resources.difference) >= 400
-      ? `${signedGold(current.resources.difference)} estimated resource edge`
+      ? `${signedGold(current.resources.difference)} estimated resource ${current.resources.difference > 0 ? "lead" : "deficit"}`
       : "Resources remain close",
     killDifference !== 0
       ? `${Math.abs(killDifference)}-kill ${killDifference > 0 ? "advantage" : "deficit"}`
@@ -415,7 +437,7 @@ export function liveWinConfidence(
       ? `${objectiveDifference > 0 ? "Ahead" : "Behind"} in major objectives`
       : undefined,
     aliveDifference !== 0
-      ? `${Math.abs(aliveDifference)}-player live map advantage`
+      ? `${Math.abs(aliveDifference)}-player live map ${aliveDifference > 0 ? "advantage" : "deficit"}`
       : undefined,
   ].filter((entry): entry is string => Boolean(entry))
   return { percent, label: winLabel(percent), factors: factors.slice(0, 3) }
@@ -471,16 +493,22 @@ function standingTempoFactors(current: LiveSignals) {
 /** Maintains a smoothed, per-game execution score across the two-second feed. */
 export class LiveTempoTracker {
   private previous?: LiveAnalysisState
+  private readonly events = new Map<number, LiveGameEvent>()
 
   reset() {
     this.previous = undefined
+    this.events.clear()
   }
 
-  update(snapshot: LiveGameSnapshot): LiveGameAnalysis | undefined {
-    const current = signals(snapshot)
+  update(feed: LiveGameSnapshot, session?: LiveQueue): LiveGameAnalysis | undefined {
+    if (this.previous && feed.gameTime < this.previous.gameTime) this.reset()
+    // Event history is cumulative but optional during reconnects. Merge by ID
+    // so a truncated list cannot undo a Baron or restart a killing spree.
+    for (const event of feed.events) this.events.set(event.id, event)
+    const snapshot = { ...feed, events: [...this.events.values()] }
+    const current = signals(snapshot, session)
     if (!current) return undefined
     const killDifference = current.allyKills - current.enemyKills
-    const objectiveDifference = current.allyObjectives - current.enemyObjectives
     const winConfidence = liveWinConfidence(snapshot, current)
     const stateScore = tempoStateScore(snapshot, current)
     let tempo = Math.round(stateScore)
@@ -491,13 +519,13 @@ export class LiveTempoTracker {
     let surgeUntil: number | undefined
     const currentLastEventId = latestEventId(snapshot)
 
-    if (this.previous && snapshot.gameTime >= this.previous.gameTime) {
-      const eventSwing = tempoEventSwing(snapshot, this.previous.lastEventId)
+    if (this.previous) {
+      const eventSwing = tempoEventSwing(snapshot, this.previous)
       const elapsed = clamp(snapshot.gameTime - this.previous.gameTime, 1, 30)
       leadDelta = current.resources.difference - this.previous.goldDifference
       const leadRate = clamp(leadDelta / elapsed * 60, -1_800, 1_800)
       const killSwing = killDifference - this.previous.killDifference
-      const objectiveSwing = objectiveDifference - this.previous.objectiveDifference
+      const objectiveSwing = eventSwing.objectiveSwing
       const alliedDeaths = current.allyDeaths - this.previous.alliedDeaths
       const enemyDeaths = current.enemyDeaths - this.previous.enemyDeaths
       // An even trade is tempo-neutral: killSwing already captures who won the
@@ -527,7 +555,7 @@ export class LiveTempoTracker {
       // Rising tempo is recognized quickly. Falling tempo bleeds off slowly so
       // one bad exchange reads as a dip, not a collapse — unless a throw or a
       // heavy counter-swing marks a genuine crisis worth dropping fast for.
-      const crisis = throwPenalty > 0 || eventSwing.impact <= -20
+      const crisis = throwPenalty > 0 || eventSwing.impact <= -20 || eventSwing.enemyMultikill
       const alpha = instantaneous >= this.previous.tempo
         ? clamp(elapsed / 8, .3, .6)
         : crisis
@@ -542,7 +570,7 @@ export class LiveTempoTracker {
         surgeUntil = snapshot.gameTime + surgeDuration(eventSwing.surgeTier)
         tempo = 100
       } else if (
-        eventSwing.impact > -25 &&
+        !eventSwing.enemyMultikill && eventSwing.impact > -25 &&
         this.previous.surgeTier &&
         (this.previous.surgeUntil ?? 0) > snapshot.gameTime
       ) {
@@ -550,7 +578,7 @@ export class LiveTempoTracker {
         activeSurgeTier = this.previous.surgeTier
         surgeUntil = this.previous.surgeUntil
         tempo = 100
-      } else if (this.previous.surgeTier && this.previous.tempo >= 90) {
+      } else if (!crisis && this.previous.surgeTier && this.previous.tempo >= 90) {
         // Glide out of a surge instead of cliff-dropping off the redline.
         tempo = Math.max(tempo, Math.round(this.previous.tempo - elapsed * 2.5))
       }
@@ -591,7 +619,6 @@ export class LiveTempoTracker {
       updatedAt: snapshot.updatedAt,
       goldDifference: current.resources.difference,
       killDifference,
-      objectiveDifference,
       alliedDeaths: current.allyDeaths,
       enemyDeaths: current.enemyDeaths,
       localDeaths: current.localDeaths,

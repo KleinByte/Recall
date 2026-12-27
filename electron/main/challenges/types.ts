@@ -50,6 +50,7 @@ export interface LcuChallenge {
   iconPath?: string
   completedIds: number[]
   availableIds: number[]
+  isReverseDirection?: boolean
   friendsAtLevels?: { level: string; friends: string[] }[]
 }
 
@@ -76,6 +77,8 @@ export interface ChallengeRow {
   parentId: number | null
   iconPath: string | null
   completedIds: string
+  availableIds: string | null
+  isReverseDirection: number
   updatedAt: number
 }
 

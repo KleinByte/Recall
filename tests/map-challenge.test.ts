@@ -60,8 +60,32 @@ describe("mapChallengeRow", () => {
     const row = mapChallengeRow(challenge(), PUUID)
 
     expect(JSON.parse(row.completedIds)).toEqual([1, 2, 3])
+    expect(row.availableIds).toBe("[]")
     expect(JSON.parse(row.gameModes)).toEqual(["ARAM"])
     expect(JSON.parse(row.thresholds).PLATINUM.value).toBe(50)
+  })
+
+  it("resolves Ladder Climber's inverted thresholds by tier", () => {
+    const row = mapChallengeRow(challenge({
+      name: "Ladder Climber",
+      idListType: "NONE",
+      isReverseDirection: true,
+      currentLevel: "PLATINUM",
+      nextLevel: "DIAMOND",
+      currentValue: 5,
+      currentThreshold: 3,
+      nextThreshold: 5,
+      thresholds: {
+        PLATINUM: { value: 5, rewards: [] },
+        DIAMOND: { value: 3, rewards: [] },
+      },
+    }), PUUID)
+    expect(row).toMatchObject({ currentThreshold: 5, nextThreshold: 3, isReverseDirection: 1 })
+  })
+
+  it("keeps an unreadable roster distinct from an explicitly empty list", () => {
+    expect(mapChallengeRow(challenge({ availableIds: [22, 0] }), PUUID).availableIds).toBeNull()
+    expect(mapChallengeRow(challenge({ availableIds: undefined }), PUUID).availableIds).toBeNull()
   })
 
   it("marks a challenge retired when it has a retire timestamp", () => {

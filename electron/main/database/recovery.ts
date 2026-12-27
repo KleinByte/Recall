@@ -1,12 +1,17 @@
 import Database from "better-sqlite3"
 import {
   copyFileSync,
-  existsSync,
   renameSync,
-  rmSync,
 } from "node:fs"
 import {
+  assertStandaloneBackup,
+  RECALL_HISTORY_QUERY,
+  removeGeneration,
+  replaceFailedGeneration,
+} from "./sqlite-generation.js"
+import {
   catalogRecoveryBackups,
+  verifyBackupCopy,
   type RecoveryBackupRejection,
 } from "./backup-manager.js"
 import {
@@ -19,8 +24,6 @@ import {
 import { latestSchemaVersion } from "./migrations.js"
 
 export { isDatabaseCorruptionError } from "./connection.js"
-
-const SQLITE_COMPANION_SUFFIXES = ["", "-wal", "-shm"] as const
 
 export interface DatabaseRecoveryAttempt {
   sourcePath: string
@@ -100,91 +103,32 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function removeGeneration(filePath: string) {
-  for (const suffix of SQLITE_COMPANION_SUFFIXES) {
-    rmSync(`${filePath}${suffix}`, { force: true })
-  }
-}
-
-function uniqueQuarantinePath(databasePath: string, now: number) {
-  const first = `${databasePath}.recovery-original-${now}`
-  if (!SQLITE_COMPANION_SUFFIXES.some((suffix) => existsSync(`${first}${suffix}`))) {
-    return first
-  }
-  let sequence = 1
-  while (SQLITE_COMPANION_SUFFIXES.some(
-    (suffix) => existsSync(`${first}-${sequence}${suffix}`),
-  )) sequence += 1
-  return `${first}-${sequence}`
-}
-
-function restoreMovedGeneration(
-  moved: Array<{ source: string; destination: string }>,
-  renameFile: (source: string, destination: string) => void,
-) {
-  const failures: unknown[] = []
-  for (const entry of [...moved].reverse()) {
-    try {
-      if (existsSync(entry.destination) && !existsSync(entry.source)) {
-        renameFile(entry.destination, entry.source)
-      }
-    } catch (error) {
-      failures.push(error)
-    }
-  }
-  if (failures.length > 0) {
-    throw new AggregateError(failures, "Could not restore the original database generation")
-  }
-}
-
-function replaceFailedGeneration(
-  databasePath: string,
-  stagingPath: string,
-  now: number,
-  renameFile: (source: string, destination: string) => void,
-): { quarantinedPath: string; rollback(): void } {
-  const quarantinedPath = uniqueQuarantinePath(databasePath, now)
-  const moved: Array<{ source: string; destination: string }> = []
-  try {
-    for (const suffix of SQLITE_COMPANION_SUFFIXES) {
-      const source = `${databasePath}${suffix}`
-      if (!existsSync(source)) continue
-      const destination = `${quarantinedPath}${suffix}`
-      renameFile(source, destination)
-      moved.push({ source, destination })
-    }
-    renameFile(stagingPath, databasePath)
-  } catch (error) {
-    try {
-      restoreMovedGeneration(moved, renameFile)
-    } catch (rollbackError) {
-      throw new AggregateError(
-        [error, rollbackError],
-        "Database recovery promotion and rollback both failed",
-      )
-    }
-    throw error
-  }
-
-  let rolledBack = false
-  return {
-    quarantinedPath,
-    rollback() {
-      if (rolledBack) return
-      rolledBack = true
-      removeGeneration(databasePath)
-      restoreMovedGeneration(moved, renameFile)
-    },
-  }
-}
-
 function readSchemaVersion(filePath: string, DatabaseClass: typeof Database) {
   const db = new DatabaseClass(filePath, { fileMustExist: true })
   try {
-    return Number(db.pragma("user_version", { simple: true }))
+    const version = Number(db.pragma("user_version", { simple: true }))
+    if (version <= latestSchemaVersion && !db.prepare(RECALL_HISTORY_QUERY).get()) {
+      throw new Error("Backup does not contain a Recall match history")
+    }
+    return version
   } finally {
     db.close()
   }
+}
+
+/** Rehearse on a disposable copy before replacing any active history. */
+export function prepareRecoveryCandidate(filePath: string, options: OpenDatabaseOptions = {}) {
+  const DatabaseClass = options.DatabaseClass ?? Database
+  const sourceSchemaVersion = readSchemaVersion(filePath, DatabaseClass)
+  const staged = openDatabase(filePath, {
+    DatabaseClass,
+    now: options.now,
+    backupBeforeMigration: false,
+    journalMode: "DELETE",
+  })
+  staged.close()
+  verifyMigratedCandidate(filePath, DatabaseClass)
+  return sourceSchemaVersion
 }
 
 function verifyMigratedCandidate(filePath: string, DatabaseClass: typeof Database) {
@@ -259,16 +203,10 @@ function recoverDatabase(
     removeGeneration(stagingPath)
     let sourceSchemaVersion = candidate.schemaVersion
     try {
+      assertStandaloneBackup(candidate.filePath)
       copyFileSync(candidate.filePath, stagingPath)
-      sourceSchemaVersion = readSchemaVersion(stagingPath, DatabaseClass)
-      const staged = openDatabase(stagingPath, {
-        DatabaseClass,
-        now,
-        backupBeforeMigration: false,
-        journalMode: "DELETE",
-      })
-      staged.close()
-      verifyMigratedCandidate(stagingPath, DatabaseClass)
+      verifyBackupCopy(candidate.filePath, stagingPath)
+      sourceSchemaVersion = prepareRecoveryCandidate(stagingPath, { DatabaseClass, now })
 
       const recoveredAt = now()
       let replacement: { quarantinedPath: string; rollback(): void }
@@ -356,16 +294,10 @@ export function restoreDatabaseFromSelectedBackup(
   let sourceSchemaVersion = 0
   let replacement: { quarantinedPath: string; rollback(): void } | undefined
   try {
+    assertStandaloneBackup(sourcePath)
     copyFileSync(sourcePath, stagingPath)
-    sourceSchemaVersion = readSchemaVersion(stagingPath, DatabaseClass)
-    const staged = openDatabase(stagingPath, {
-      DatabaseClass,
-      now,
-      backupBeforeMigration: false,
-      journalMode: "DELETE",
-    })
-    staged.close()
-    verifyMigratedCandidate(stagingPath, DatabaseClass)
+    verifyBackupCopy(sourcePath, stagingPath)
+    sourceSchemaVersion = prepareRecoveryCandidate(stagingPath, { DatabaseClass, now })
 
     try {
       replacement = replaceFailedGeneration(

@@ -1,6 +1,6 @@
 import Database from "better-sqlite3-node"
 import { beforeEach, describe, expect, it } from "vitest"
-import { applyMigrations } from "../electron/main/database/migrations.js"
+import { applyMigrations, executeMigration, migrations } from "../electron/main/database/migrations.js"
 import { ChallengesRepository } from "../electron/main/database/challenges-repo.js"
 import { mapChallengeRow } from "../electron/main/challenges/map-challenge.js"
 import type { LcuChallenge } from "../electron/main/challenges/types.js"
@@ -40,6 +40,35 @@ const row = (overrides: Partial<LcuChallenge> = {}) =>
   mapChallengeRow(raw(overrides), PUUID)
 
 describe("ChallengesRepository", () => {
+  it("preserves pre-v38 completions and history without guessing eligibility", () => {
+    const db = new Database(":memory:")
+    for (const migration of migrations.filter(({ version }) => version <= 37)) {
+      executeMigration(db, migration)
+    }
+    db.pragma("user_version = 37")
+    db.prepare(`
+      INSERT INTO challenges (
+        challenge_id, puuid, name, description, category, id_list_type, game_modes,
+        current_level, current_value, thresholds, completed_ids, updated_at
+      ) VALUES (1, ?, 'Challenge', 'd', 'TEAMWORK', 'CHAMPION', '[]',
+                'GOLD', 10, '{}', '[22]', 100)
+    `).run(PUUID)
+    db.prepare("INSERT INTO challenge_history VALUES (1, ?, 100, 10, 'GOLD')").run(PUUID)
+    applyMigrations(db)
+    const upgraded = new ChallengesRepository(db)
+    expect(upgraded.getById(1, PUUID)).toMatchObject({
+      availableIds: null, completedIds: "[22]", isReverseDirection: 0, updatedAt: 100,
+    })
+    upgraded.saveSnapshot([row({
+      idListType: "CHAMPION", completedIds: [22], availableIds: [], isReverseDirection: true,
+    })], [])
+    expect(upgraded.getById(1, PUUID)).toMatchObject({
+      availableIds: "[]", completedIds: "[22]", isReverseDirection: 1,
+    })
+    expect(upgraded.getHistory(1, PUUID)).toHaveLength(1)
+    db.close()
+  })
+
   it("stores challenges", () => {
     repo.saveSnapshot([row({ id: 1 }), row({ id: 2 })], [])
 

@@ -213,10 +213,24 @@ export class MatchSourceRepository {
   }
 
   persistTimelineSource(input: PersistTimelineSourceInput): void {
-    new TimelineRepository(this.db).persistReady({
-      ...input,
-      sourcePayloadSha256: input.sourcePayload?.sha256,
-    })
+    const raw = input.sourcePayload
+    if (raw && (raw.ownerPuuid !== input.puuid || raw.source !== input.source ||
+        raw.sourceMatchId !== input.sourceMatchId || raw.kind !== "timeline")) {
+      throw new Error("timeline_source_payload_link_invalid")
+    }
+    // The link check reads before inserting. In WAL mode a grading worker
+    // committing between those statements invalidates a deferred snapshot.
+    // Reserve this short write first and commit both sides of the link together.
+    this.db.transaction(() => {
+      new TimelineRepository(this.db).persistReady({
+        ...input,
+        sourcePayloadSha256: raw?.sha256,
+      })
+      if (raw) this.setMappingResult(raw, "mapped", Date.now(), {
+        gameId: input.gameId,
+        mapperVersion: input.mapperVersion,
+      })
+    }).immediate()
   }
 
   markTimelineUnavailable(input: {

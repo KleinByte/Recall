@@ -355,12 +355,31 @@ describe("Recall Vector Index performance-profile adapter", () => {
     expect(profile.score).toBe(0)
     expect(profile.games).toBe(2)
     expect(profile.measuredGames).toBe(1)
+    expect(profile.recentGames).toBe(1)
     expect(profile.coverage).toBe(.5)
     expect(profile.headline.coverage.gameRatio).toBe(.5)
     expect(profile.dimensions).toHaveLength(8)
     expect(profile.dimensions.slice(0, -1).every((dimension) =>
       dimension.score === 0 && dimension.games === 1)).toBe(true)
     expect(profile.dimensions.at(-1)?.score).toBeNull()
+  })
+
+  it("selects the latest twenty measured games for recent form, including observed zero", () => {
+    const rows = Array.from({ length: 25 }, (_, index) => observation(index + 1, {
+      recallScore: index < 5 ? 95 : index === 5 ? 0 : 80,
+      familyPercentiles: familyScores(index < 5 ? 95 : index === 5 ? 0 : 80),
+    }))
+    const missing = Array.from({ length: 21 }, (_, index) => observation(26 + index, {
+      recallScore: null, familyPercentiles: familyScores(null),
+    }))
+    const career = buildPerformanceProfile({ rviObservations: [...rows, ...missing] })!
+    expect(career.games).toBe(46)
+    expect(career.measuredGames).toBe(25)
+    expect(career.recentGames).toBe(20)
+    expect(career.dimensions.find(({ key }) => key === "combat")?.recentScore).toBe(76)
+    expect(career.recentHeadline).toEqual(buildPerformanceProfile({
+      rviObservations: rows.slice(-20),
+    })?.recentHeadline)
   })
 
   it("uses explicit half-life weighting without changing the underlying formula", () => {

@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, ref } from "vue"
 import { api } from "./helpers/api"
 import { useApiEvents } from "./helpers/use-api-events"
+import { useOverlayStatus } from "./helpers/use-overlay-status"
 import { SUMMONERS_RIFT_CAMPS } from "./shared/minimap/camp-map"
 import type { MinimapVisionDebugSnapshot, MinimapVisionDebugStatus } from "./types/app"
 
@@ -17,7 +18,8 @@ const empty: MinimapVisionDebugSnapshot = {
 }
 const snapshot = ref(empty)
 const previewCanvas = ref<HTMLCanvasElement>()
-const status = ref<MinimapVisionDebugStatus>({ visible: false, locked: false })
+const overlay = useOverlayStatus<MinimapVisionDebugStatus>({ visible: false, locked: false })
+const { status } = overlay
 const events = useApiEvents()
 type DebugMarker =
   | (MinimapVisionDebugSnapshot["proposals"][number] & { kind: "proposal" })
@@ -66,8 +68,8 @@ const markerTitle = (marker: DebugMarker) => {
   return `${marker.team} ${marker.proposalSource ?? "proposal"} · ${marker.diameterPx?.toFixed(1) ?? "?"}px${ring}${candidate}`
 }
 
-async function lockOverlay() {
-  status.value = await api.lockMinimapVisionDebugOverlay()
+function lockOverlay() {
+  return overlay.request(api.lockMinimapVisionDebugOverlay)
 }
 
 async function updateSnapshot(next: MinimapVisionDebugSnapshot) {
@@ -85,11 +87,10 @@ async function updateSnapshot(next: MinimapVisionDebugSnapshot) {
   context.putImageData(new ImageData(pixels, next.imageWidth, next.imageHeight), 0, 0)
 }
 
-onMounted(async () => {
-  const [overlayStatus] = await Promise.all([api.getMinimapVisionDebugStatus()])
-  status.value = overlayStatus
+onMounted(() => {
   events.on("minimap-vision-debug:update", (next: MinimapVisionDebugSnapshot) => { void updateSnapshot(next) })
-  events.on("minimap-vision-debug:status", (next: MinimapVisionDebugStatus) => { status.value = next })
+  events.on("minimap-vision-debug:status", overlay.receive)
+  void overlay.request(api.getMinimapVisionDebugStatus)
 })
 </script>
 

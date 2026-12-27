@@ -1,4 +1,7 @@
 import type { Database, Statement } from "better-sqlite3"
+import { TimelineRepository } from "./timeline-repo.js"
+import { ARENA_QUEUE_IDS, type AugmentMode } from "../../../src/shared/league-queues.js"
+import { MAX_ANALYTIC_MATCH_DURATION_SECS } from "../../../src/helpers/time-contract-core.js"
 import type {
   ModeFamily,
   ParticipantRow,
@@ -49,6 +52,10 @@ export interface LobbyComparison {
 export interface OwnerAugmentSummary {
   augmentId: number
   games: number
+  gradedGames: number
+  name?: string
+  rarity?: string
+  iconPath?: string
   firstPlayedAt: number
   lastPlayedAt: number
   /** Legacy/internal compatibility normal score. */
@@ -188,6 +195,24 @@ export const LOBBY_DETAIL_VERSION = PARTICIPANT_DETAIL_VERSION
 export const CAPTURE_MANIFEST_VERSION = 2
 export const PARTICIPANT_CAPTURE_VERSION = CAPTURE_MANIFEST_VERSION
 
+// A current mapper can receive only part of a scoreboard. Keep incomplete
+// 5v5 games eligible for a retry and out of lobby rankings until both teams
+// are present. The primary key guarantees unique participant IDs per game.
+const HAS_EXPECTED_ROSTER = `(
+  COALESCE(m.mode_family, 'other') NOT IN ('sr', 'aram', 'classic')
+  OR EXISTS (
+    SELECT COUNT(*) FROM (
+      SELECT p.team_id, COUNT(*) AS members,
+             MIN(p.participant_id) AS first_id, SUM(p.is_player) AS owners
+      FROM match_participants p
+      WHERE p.puuid = me.puuid AND p.game_id = me.game_id
+      GROUP BY p.team_id
+    )
+    HAVING COUNT(*) = 2 AND MIN(members) = 5 AND MAX(members) = 5
+       AND MIN(first_id) > 0 AND MIN(team_id) > 0 AND SUM(owners) = 1
+  )
+)`
+
 /**
  * Replaces rather than ignores, so a lobby captured under an earlier, narrower
  * schema is filled in properly the next time the game is read.
@@ -230,6 +255,15 @@ function participantInsertSql(columns: readonly ParticipantColumn[]): string {
   const assignments = columns
     .filter((column) => !PARTICIPANT_KEY_COLUMNS.has(column))
     .map((column) => {
+      if (column === "extended_metrics_json") {
+        // LCU often omits fields available in Match-V5. Refresh supplied
+        // values (including zero and false) without discarding the others.
+        return `${column} = json_patch(
+          CASE WHEN json_valid(match_participants.${column})
+            THEN match_participants.${column} ELSE '{}' END,
+          excluded.${column}
+        )`
+      }
       if (column === "rune_selections_json") {
         const shardCount = (value: string) => `(
           (${value} LIKE '%"slot":6%') +
@@ -404,7 +438,11 @@ function toValues(
     row.resolvedPosition ?? null,
     row.positionResolverVersion ?? null,
     LOBBY_DETAIL_VERSION,
-    JSON.stringify(row.extendedMetrics ?? {}),
+    // JSON Merge Patch interprets null as deletion. Exclude missing and
+    // invalid values before serialization can turn them into null.
+    JSON.stringify(Object.fromEntries(Object.entries(row.extendedMetrics ?? {}).filter(
+      ([, value]) => typeof value === "boolean" || typeof value === "string" || Number.isFinite(value),
+    ))),
     JSON.stringify(row.runeSelections ?? []),
     gradeCoreComplete,
     row.gradeCoreSource ?? "legacy_unknown",
@@ -558,11 +596,16 @@ function toParticipantRow(row: Record<string, never>): ParticipantRow {
 }
 
 export class ParticipantsRepository {
+  private readonly timelines?: TimelineRepository
   private readonly insertStatement: Statement
   private readonly insertTeamStatement: Statement
   private readonly participantColumns: ParticipantColumn[]
 
   constructor(private readonly db: Database) {
+    // The repository is also used while importing pre-v32 backups.
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = 'selected_match_timelines'").get()) {
+      this.timelines = new TimelineRepository(db)
+    }
     const availableColumns = new Set(
       (db.prepare("PRAGMA table_info(match_participants)").all() as { name: string }[])
         .map((column) => column.name),
@@ -573,26 +616,10 @@ export class ParticipantsRepository {
   }
 
   hasCurrentLobby(gameId: number, puuid: string): boolean {
-    const row = this.db
-      .prepare(
-        `SELECT COUNT(*) AS participants,
-                MIN(detail_version) AS oldestVersion,
-                (SELECT COUNT(*) FROM match_teams
-                 WHERE game_id = ? AND puuid = ?) AS teams
-         FROM match_participants
-         WHERE game_id = ? AND puuid = ?`,
-      )
-      .get(gameId, puuid, gameId, puuid) as {
-      participants: number
-      oldestVersion: number | null
-      teams: number
-    }
-
-    return (
-      row.participants > 0 &&
-      row.teams > 0 &&
-      (row.oldestVersion ?? 0) >= LOBBY_DETAIL_VERSION
-    )
+    if (this.getGamesMissingLobby(puuid, [gameId], 1).length) return false
+    return !!this.db.prepare(
+      "SELECT 1 FROM match_teams WHERE game_id = ? AND puuid = ? LIMIT 1",
+    ).get(gameId, puuid)
   }
 
   insertMany(rows: ParticipantRow[]): number {
@@ -600,11 +627,18 @@ export class ParticipantsRepository {
 
     const insertAll = this.db.transaction((batch: ParticipantRow[]) => {
       let inserted = 0
+      const games = new Map<string, ParticipantRow>()
       for (const row of batch) {
         inserted += this.insertStatement.run(
           toValues(row, this.participantColumns),
         ).changes
         this.saveAugments(row)
+        games.set(`${row.gameId}:${row.puuid}`, row)
+      }
+      // Stored timelines may precede a complete scoreboard. Reconcile before
+      // MatchSync or Match-V5 regrades the newly merged evidence.
+      for (const { gameId, puuid } of games.values()) {
+        this.timelines?.repairRoster(gameId, puuid)
       }
       return inserted
     })
@@ -622,11 +656,19 @@ export class ParticipantsRepository {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(game_id, puuid, participant_id, slot) DO UPDATE SET
          augment_id = excluded.augment_id,
-         selected_at_ms = COALESCE(excluded.selected_at_ms, participant_augments.selected_at_ms),
+         selected_at_ms = CASE WHEN excluded.augment_id = participant_augments.augment_id
+           THEN COALESCE(excluded.selected_at_ms, participant_augments.selected_at_ms)
+           ELSE excluded.selected_at_ms END,
          source = excluded.source,
-         name_snapshot = COALESCE(excluded.name_snapshot, participant_augments.name_snapshot),
-         rarity_snapshot = COALESCE(excluded.rarity_snapshot, participant_augments.rarity_snapshot),
-         icon_path_snapshot = COALESCE(excluded.icon_path_snapshot, participant_augments.icon_path_snapshot),
+         name_snapshot = CASE WHEN excluded.augment_id = participant_augments.augment_id
+           THEN COALESCE(excluded.name_snapshot, participant_augments.name_snapshot)
+           ELSE excluded.name_snapshot END,
+         rarity_snapshot = CASE WHEN excluded.augment_id = participant_augments.augment_id
+           THEN COALESCE(excluded.rarity_snapshot, participant_augments.rarity_snapshot)
+           ELSE excluded.rarity_snapshot END,
+         icon_path_snapshot = CASE WHEN excluded.augment_id = participant_augments.augment_id
+           THEN COALESCE(excluded.icon_path_snapshot, participant_augments.icon_path_snapshot)
+           ELSE excluded.icon_path_snapshot END,
          capture_version = excluded.capture_version,
          captured_at = excluded.captured_at`,
     )
@@ -780,10 +822,15 @@ export class ParticipantsRepository {
     puuid: string,
     augmentId?: number,
     championId?: number,
+    mode?: AugmentMode,
   ): OwnerAugmentSummary[] {
     const filters = [
       augmentId === undefined ? undefined : "a.augment_id = ?",
       championId === undefined ? undefined : "p.champion_id = ?",
+      mode === "mayhem" ? "m.mode = 'mayhem'" : undefined,
+      mode === "arena"
+        ? `(m.queue_id IN (${ARENA_QUEUE_IDS.join(", ")}) OR m.game_mode = 'CHERRY' OR m.queue_name = 'Arena')`
+        : undefined,
     ].filter((entry): entry is string => entry !== undefined)
     const filter = filters.length ? `AND ${filters.join(" AND ")}` : ""
     const params = [
@@ -791,38 +838,47 @@ export class ParticipantsRepository {
       ...(augmentId === undefined ? [] : [augmentId]),
       ...(championId === undefined ? [] : [championId]),
     ]
-    const rows = this.db.prepare(
-      `SELECT a.augment_id AS augmentId, COUNT(DISTINCT a.game_id) AS games,
-              MIN(m.played_at) AS firstPlayedAt,
-              MAX(m.played_at) AS lastPlayedAt,
-              AVG(p.grade_score) AS averageGrade,
-              AVG(p.role_fit_score) AS averageRecallScore,
-              SUM(p.kills + p.assists) * 1.0 / MAX(1, SUM(p.deaths)) AS kda,
-              AVG(p.damage_to_champions * 60.0 / MAX(1, m.duration_secs))
-                AS damagePerMinute
+    // Repeated slots are valid. One game contributes exactly once to each
+    // distinct augment's personal history, including the pace and KDA sums.
+    const samples = `WITH samples AS (
+       SELECT a.augment_id, a.game_id, p.champion_id, m.played_at,
+              p.kills, p.assists, p.deaths,
+              p.damage_to_champions * 60.0 / m.duration_secs AS dpm,
+              CASE WHEN p.grade_status = 'ready' THEN p.grade_score END AS grade_score,
+              CASE WHEN p.grade_status = 'ready' AND p.role_fit_score BETWEEN 0 AND 100
+                   THEN p.role_fit_score END AS recall_score,
+              MAX(a.name_snapshot) AS name, MAX(a.rarity_snapshot) AS rarity,
+              MAX(a.icon_path_snapshot) AS icon_path
        FROM participant_augments a
        JOIN match_participants p
          ON p.game_id = a.game_id AND p.puuid = a.puuid
         AND p.participant_id = a.participant_id AND p.is_player = 1
        JOIN matches m ON m.game_id = a.game_id AND m.puuid = a.puuid
-       WHERE a.puuid = ? AND m.is_matched = 1 ${filter}
-       GROUP BY a.augment_id
-       ORDER BY games DESC, a.augment_id`,
-    ).all(...params) as Array<Omit<OwnerAugmentSummary, "champions"> & {
+       WHERE a.puuid = ? AND m.is_matched = 1
+         AND m.duration_secs BETWEEN 1 AND ${MAX_ANALYTIC_MATCH_DURATION_SECS}
+         AND COALESCE(m.duration_quality, 'legacy') NOT IN ('invalid', 'inconsistent')
+         AND COALESCE(p.grade_status, '') <> 'terminated' ${filter}
+       GROUP BY a.augment_id, a.game_id
+       HAVING COUNT(DISTINCT p.participant_id) = 1
+    )`
+    const rows = this.db.prepare(
+      `${samples}
+       SELECT augment_id AS augmentId, COUNT(*) AS games, COUNT(recall_score) AS gradedGames,
+              MIN(played_at) AS firstPlayedAt, MAX(played_at) AS lastPlayedAt,
+              AVG(grade_score) AS averageGrade, AVG(recall_score) AS averageRecallScore,
+              SUM(kills + assists) * 1.0 / MAX(1, SUM(deaths)) AS kda,
+              AVG(dpm) AS damagePerMinute,
+              MAX(name) AS name, MAX(rarity) AS rarity, MAX(icon_path) AS iconPath
+       FROM samples GROUP BY augment_id ORDER BY games DESC, augment_id`,
+    ).all(...params) as Array<Omit<OwnerAugmentSummary, "champions" | "averageGrade" | "averageRecallScore"> & {
       averageGrade: number | null
       averageRecallScore: number | null
     }>
     const championRows = this.db.prepare(
-      `SELECT a.augment_id AS augmentId, p.champion_id AS championId,
-              COUNT(DISTINCT a.game_id) AS games
-       FROM participant_augments a
-       JOIN match_participants p
-         ON p.game_id = a.game_id AND p.puuid = a.puuid
-        AND p.participant_id = a.participant_id AND p.is_player = 1
-       JOIN matches m ON m.game_id = a.game_id AND m.puuid = a.puuid
-       WHERE a.puuid = ? AND m.is_matched = 1 ${filter}
-       GROUP BY a.augment_id, p.champion_id
-       ORDER BY games DESC, p.champion_id`,
+      `${samples}
+       SELECT augment_id AS augmentId, champion_id AS championId, COUNT(*) AS games
+       FROM samples GROUP BY augment_id, champion_id
+       ORDER BY games DESC, champion_id`,
     ).all(...params) as Array<{
       augmentId: number
       championId: number
@@ -832,30 +888,34 @@ export class ParticipantsRepository {
       ...row,
       averageGrade: row.averageGrade ?? undefined,
       averageRecallScore: row.averageRecallScore ?? undefined,
+      name: row.name ?? undefined,
+      iconPath: row.iconPath ?? undefined,
+      rarity: row.rarity ?? undefined,
       champions: championRows
         .filter((entry) => entry.augmentId === row.augmentId)
         .map(({ championId, games }) => ({ championId, games })),
     }))
   }
 
-  cacheAugmentCatalog(dataVersion: string, entries: AugmentCatalogEntry[]) {
+  cacheAugmentCatalog(
+    dataVersion: string,
+    entries: AugmentCatalogEntry[],
+    source: "league_client" | "communitydragon" = "communitydragon",
+  ) {
+    if (!entries.length) return 0
     const save = this.db.transaction(() => {
       const catalog = this.db.prepare(
         `INSERT INTO augment_catalog
          (augment_id, data_version, name, rarity, icon_path, source, fetched_at)
-         VALUES (?, ?, ?, ?, ?, 'communitydragon', ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(augment_id, data_version) DO UPDATE SET
            name = excluded.name,
            rarity = excluded.rarity,
            icon_path = excluded.icon_path,
-           fetched_at = excluded.fetched_at`,
-      )
-      const snapshots = this.db.prepare(
-        `UPDATE participant_augments SET
-           name_snapshot = ?,
-           rarity_snapshot = COALESCE(?, rarity_snapshot),
-           icon_path_snapshot = COALESCE(?, icon_path_snapshot)
-         WHERE augment_id = ?`,
+           source = excluded.source,
+           fetched_at = excluded.fetched_at
+         WHERE name IS NOT excluded.name OR rarity IS NOT excluded.rarity
+           OR icon_path IS NOT excluded.icon_path OR source IS NOT excluded.source`,
       )
       const now = Date.now()
       for (const entry of entries) {
@@ -865,15 +925,23 @@ export class ParticipantsRepository {
           entry.name,
           entry.rarity ?? null,
           entry.iconPath ?? null,
+          source,
           now,
         )
-        snapshots.run(
-          entry.name,
-          entry.rarity ?? null,
-          entry.iconPath ?? null,
-          entry.augmentId,
-        )
       }
+      // Fill missing metadata in a single pass. A catalog refresh must not
+      // rewrite the names captured when a historical patch was being played.
+      this.db.prepare(`
+        UPDATE participant_augments AS a SET
+          name_snapshot = COALESCE(a.name_snapshot, catalog.name),
+          rarity_snapshot = COALESCE(a.rarity_snapshot, catalog.rarity),
+          icon_path_snapshot = COALESCE(a.icon_path_snapshot, catalog.icon_path)
+        FROM augment_catalog AS catalog
+        WHERE a.augment_id = catalog.augment_id AND catalog.data_version = ?
+          AND (a.name_snapshot IS NULL OR
+            (a.rarity_snapshot IS NULL AND catalog.rarity IS NOT NULL) OR
+            (a.icon_path_snapshot IS NULL AND catalog.icon_path IS NOT NULL))
+      `).run(dataVersion)
     })
     save()
     return entries.length
@@ -882,11 +950,8 @@ export class ParticipantsRepository {
   /**
    * Which of the given games have no usable lobby recorded.
    *
-   * A game counts as missing when nothing was stored for it, and also when
-   * what was stored predates the full scoreboard — those rows carry the
-   * statistics but no names or builds. Marking each row with the version that
-   * wrote it means such a game is read again exactly once, rather than every
-   * sync forever when a payload genuinely has nothing more to give.
+   * Retry missing, partial and older scoreboards. Missing optional names or
+   * builds alone do not justify repeatedly fetching a complete roster.
    */
   getGamesMissingLobby(
     puuid: string,
@@ -898,10 +963,11 @@ export class ParticipantsRepository {
     const placeholders = gameIds.map(() => "?").join(", ")
     const rows = this.db
       .prepare(
-        `SELECT game_id AS gameId FROM match_participants
-         WHERE puuid = ? AND game_id IN (${placeholders})
-         GROUP BY game_id
-         HAVING MIN(detail_version) >= ?`,
+        `SELECT me.game_id AS gameId FROM match_participants me
+         LEFT JOIN matches m ON m.game_id = me.game_id AND m.puuid = me.puuid
+         WHERE me.puuid = ? AND me.game_id IN (${placeholders})
+         GROUP BY me.game_id
+         HAVING MIN(me.detail_version) >= ? AND ${HAS_EXPECTED_ROSTER}`,
       )
       .all(puuid, ...gameIds, LOBBY_DETAIL_VERSION) as { gameId: number }[]
 
@@ -926,6 +992,7 @@ export class ParticipantsRepository {
       "me.puuid = ?",
       "me.is_player = 1",
       "COALESCE(m.is_matched, 1) = 1",
+      HAS_EXPECTED_ROSTER,
     ]
     const params: (string | number)[] = [filter.puuid]
 

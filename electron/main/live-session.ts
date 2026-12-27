@@ -1,7 +1,8 @@
 import type { LcuClient } from "./lcu-client.js"
 import type { LiveGameSnapshot } from "./game-client.js"
 import type { TrackedMode } from "./matches/types.js"
-import { LEAGUE_CLASSIC_QUEUE_IDS } from "./matches/eligibility.js"
+import { LEAGUE_CLASSIC_QUEUE_IDS, RANKED_CLASSIC_QUEUE_ID } from "./matches/eligibility.js"
+import { isArenaMatch, isMayhemMatch, isUrfMatch } from "../../src/shared/league-queues.js"
 
 export type LivePhase = "Idle" | "ChampSelect" | "InProgress"
 
@@ -21,6 +22,7 @@ export interface LiveSession {
   gameId?: number
   queueId?: number
   queueName?: string
+  isRanked?: boolean
   mode?: TrackedMode
   gameMode?: string
   gameType?: string
@@ -49,10 +51,10 @@ export interface ReadLiveSessionOptions {
  */
 export function needsInProgressMetadataRefresh(session: LiveSession) {
   if (session.phase !== "InProgress") return false
-  const mapKnown = session.mapId !== undefined || session.game?.mapNumber !== undefined
-  const classificationKnown = session.queueId !== undefined ||
+  const mapKnown = positiveId(session.mapId) ?? positiveId(session.game?.mapNumber)
+  const classificationKnown = positiveId(session.queueId) !== undefined ||
     Boolean(session.gameType?.trim()) || Boolean(session.game?.gameType?.trim())
-  return session.gameId === undefined || !mapKnown || !classificationKnown
+  return !positiveId(session.gameId) || !mapKnown || !classificationKnown
 }
 
 /**
@@ -67,13 +69,14 @@ export function mergeInProgressSessionMetadata(
   return {
     ...previous,
     ...refreshed,
-    gameId: refreshed.gameId ?? previous.gameId,
-    queueId: refreshed.queueId ?? previous.queueId,
+    gameId: positiveId(refreshed.gameId) ?? positiveId(previous.gameId),
+    queueId: positiveId(refreshed.queueId) ?? previous.queueId ?? refreshed.queueId,
     queueName: refreshed.queueName ?? previous.queueName,
+    isRanked: refreshed.isRanked ?? previous.isRanked,
     mode: refreshed.mode ?? previous.mode,
     gameMode: refreshed.gameMode ?? previous.gameMode ?? previous.game?.gameMode,
     gameType: refreshed.gameType ?? previous.gameType ?? previous.game?.gameType,
-    mapId: refreshed.mapId ?? previous.mapId ?? previous.game?.mapNumber,
+    mapId: positiveId(refreshed.mapId) ?? positiveId(previous.mapId) ?? positiveId(previous.game?.mapNumber),
     localPlayerCellId: refreshed.localPlayerCellId ?? previous.localPlayerCellId,
     allies: refreshed.allies.length > 0 ? refreshed.allies : previous.allies,
     enemies: refreshed.enemies.length > 0 ? refreshed.enemies : previous.enemies,
@@ -93,6 +96,16 @@ const idle = (): LiveSession => ({
 const number = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined
 
+function positiveId(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
+}
+
+function playerEntries(entries: unknown): Record<string, unknown>[] {
+  return Array.isArray(entries)
+    ? entries.filter((entry) => entry && typeof entry === "object" && !Array.isArray(entry))
+    : []
+}
+
 const text = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim().length > 0
     ? value.trim()
@@ -102,7 +115,13 @@ function modeFor(queueId?: number, gameMode?: string, mapId?: number): TrackedMo
   if ((queueId !== undefined && LEAGUE_CLASSIC_QUEUE_IDS.some((id) => id === queueId)) || gameMode === "JADE") {
     return "league_classic"
   }
-  if (mapId === 12) return gameMode?.startsWith("KIWI") ? "mayhem" : "aram"
+  const queue = { queueId, gameMode, mapId }
+  if (isArenaMatch(queue)) return undefined
+  if (isMayhemMatch(queue)) return "mayhem"
+  if (mapId === 12 || (!mapId && (queueId === 450 || gameMode?.toUpperCase().startsWith("ARAM")))) {
+    return "aram"
+  }
+  if (isUrfMatch(queue)) return "urf"
   if (mapId !== 11) return undefined
   if (queueId === 420) return "sr_ranked_solo"
   if (queueId === 440) return "sr_ranked_flex"
@@ -116,8 +135,8 @@ function player(entry: Record<string, unknown>): LivePlayer {
   const tagLine = text(entry.tagLine)
   return {
     cellId: number(entry.cellId) ?? -1,
-    championId: number(entry.championId) ?? 0,
-    championPickIntent: number(entry.championPickIntent) ?? 0,
+    championId: positiveId(entry.championId) ?? 0,
+    championPickIntent: positiveId(entry.championPickIntent) ?? 0,
     summonerId: number(entry.summonerId),
     displayName:
       gameName && tagLine
@@ -172,13 +191,18 @@ async function resolveNames(
   )
 }
 
+function hidesPlayerNames(session: LiveSession) {
+  return session.isRanked || session.queueId === 420 || session.queueId === 440 ||
+    session.queueId === RANKED_CLASSIC_QUEUE_ID
+}
+
 /** Adds optional display names after the critical game identity has published. */
 export async function enrichLiveSessionNames(
   client: LcuClient,
   session: LiveSession,
   requestTimeoutMs = 1_500,
 ): Promise<LiveSession> {
-  if (session.queueId === 420 || session.queueId === 440) return session
+  if (hidesPlayerNames(session)) return session
   const [allies, enemies] = await Promise.all([
     resolveNames(client, session.allies, requestTimeoutMs),
     session.phase === "InProgress"
@@ -192,9 +216,7 @@ function roster(
   entries: unknown,
   cellOffset: number,
 ): LivePlayer[] {
-  if (!Array.isArray(entries)) return []
-
-  return entries.map((entry: Record<string, unknown>, index) => ({
+  return playerEntries(entries).map((entry, index) => ({
     ...player(entry),
     cellId: cellOffset + index,
   }))
@@ -219,16 +241,18 @@ export async function readLiveSession(
   )
   const data = (flow.gameData ?? {}) as Record<string, any>
   const queue = (data.queue ?? {}) as Record<string, any>
-  const queueId = number(queue.id) ?? number(data.queueId)
+  const queueId = positiveId(queue.id) ?? positiveId(data.queueId) ??
+    (queue.id === 0 || data.queueId === 0 ? 0 : undefined)
   const gameType = text(queue.type) ?? text(data.gameType)
   const gameMode =
     text(data.gameMode) ?? text(queue.gameMode) ?? gameType
-  const mapId = number(data.mapId) ?? number(queue.mapId)
+  const mapId = positiveId(data.mapId) ?? positiveId(queue.mapId)
   const result: LiveSession = {
     phase,
-    gameId: number(data.gameId),
+    gameId: positiveId(data.gameId),
     queueId,
-    queueName: typeof queue.name === "string" ? queue.name : undefined,
+    queueName: text(queue.name) ?? text(queue.shortName),
+    isRanked: typeof queue.isRanked === "boolean" ? queue.isRanked : undefined,
     mode: modeFor(queueId, gameMode, mapId),
     gameMode,
     gameType,
@@ -247,24 +271,26 @@ export async function readLiveSession(
     // Current champ-select sessions expose their own gameId. Prefer the
     // gameflow value when present, but do not wait for InProgress to persist
     // assignments when champ select already identifies the match.
-    result.gameId ??= number(select.gameId)
+    result.gameId ??= positiveId(select.gameId)
     result.localPlayerCellId = number(select.localPlayerCellId)
     result.rerollsRemaining = number(select.rerollsRemaining)
     result.secondsRemaining = Math.max(0, Math.ceil((number(select.timer?.adjustedTimeLeftInPhase) ?? 0) / 1000))
-    result.benchChampionIds = Array.isArray(select.benchChampions)
-      ? select.benchChampions.filter((id: unknown): id is number => typeof id === "number")
-      : []
-    result.allies = Array.isArray(select.myTeam)
-      ? select.myTeam.map((entry: Record<string, unknown>) => player(entry))
-      : []
-    result.enemies = Array.isArray(select.theirTeam)
-      ? select.theirTeam.map((entry: Record<string, unknown>) => player(entry))
-      : []
+    // LCU versions expose either numeric ids or champion records on the bench.
+    if (Array.isArray(select.benchChampions)) {
+      const ids = new Set<number>()
+      for (const entry of select.benchChampions) {
+        const id = number(entry?.championId ?? entry)
+        if (id && Number.isSafeInteger(id) && id > 0) ids.add(id)
+      }
+      result.benchChampionIds = [...ids]
+    }
+    result.allies = playerEntries(select.myTeam).map(player)
+    result.enemies = playerEntries(select.theirTeam).map(player)
 
     // Ranked champion select intentionally hides teammate identities. In
     // queues where the client shows them, resolve missing Riot IDs through the
     // local summoner endpoint instead of spending Web API requests.
-    if (options.resolvePlayerNames !== false && queueId !== 420 && queueId !== 440) {
+    if (options.resolvePlayerNames !== false && !hidesPlayerNames(result)) {
       result.allies = await resolveNames(
         client,
         result.allies,
@@ -274,7 +300,7 @@ export async function readLiveSession(
   } else {
     const teamOne = roster(data.teamOne, 0)
     const teamTwo = roster(data.teamTwo, 100)
-    const localIsTeamTwo = teamTwo.some((entry) => entry.puuid === localPuuid)
+    const localIsTeamTwo = localPuuid && teamTwo.some((entry) => entry.puuid === localPuuid)
 
     if (localIsTeamTwo) {
       result.allies = teamTwo
@@ -286,7 +312,7 @@ export async function readLiveSession(
       result.enemies = teamTwo
     }
 
-    const local = result.allies.find((entry) => entry.puuid === localPuuid)
+    const local = localPuuid && result.allies.find((entry) => entry.puuid === localPuuid)
     if (local) result.localPlayerCellId = local.cellId
 
     if (options.resolvePlayerNames !== false) {
@@ -308,7 +334,7 @@ export async function readLiveSession(
       result.allies = options.resolvePlayerNames === false
         ? selections
         : await resolveNames(client, selections, options.requestTimeoutMs)
-      const selectedLocal = result.allies.find(
+      const selectedLocal = localPuuid && result.allies.find(
         (entry) => entry.puuid === localPuuid,
       )
       if (selectedLocal) result.localPlayerCellId = selectedLocal.cellId

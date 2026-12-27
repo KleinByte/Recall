@@ -36,9 +36,8 @@ describe("settings categories", () => {
     expect(main).toContain("const MINIMAP_VISION_DEBUG_AVAILABLE =")
     expect(main).toContain("Boolean(VITE_DEV_SERVER_URL) && !app.isPackaged")
     expect(main).toContain("if (!MINIMAP_VISION_DEBUG_AVAILABLE) return false")
-    expect(main).toContain(
-      "MINIMAP_VISION_DEBUG_AVAILABLE &&\n      settingsStore.getMain(\"minimap-vision-debug-enabled\") === true",
-    )
+    expect(main).toMatch(/function minimapDebugEnabled\(\) \{\s*return MINIMAP_VISION_DEBUG_AVAILABLE &&\s*!collectionDisabled\(\) &&\s*settingsStore.getMain\("minimap-telemetry-enabled"\) !== false/)
+    expect(main).toMatch(/minimapDebugEnabled\(\) &&\s*settingsStore.getMain\("minimap-vision-debug-enabled"\) === true/)
     expect(rendererEntry).toContain("const minimapDebug = import.meta.env.DEV &&")
   })
 

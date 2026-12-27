@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed } from "vue"
 import { championIconUrl, championNameById, formatCompact } from "../helpers/format"
-import { POSITIONS, positionForPlayer } from "../helpers/roles"
+import { rosterGroups } from "../helpers/match-roster"
 import type { Champion } from "../types/lol"
-import type { ParticipantRow } from "../types/stats"
+import type { MatchRow, ParticipantRow } from "../types/stats"
 
 type StatValue = number | string | undefined
 interface StatRow {
@@ -16,6 +16,7 @@ interface StatRow {
 }
 
 const props = defineProps<{
+  match: MatchRow
   participants: ParticipantRow[]
   champions: Champion[] | null
 }>()
@@ -93,17 +94,9 @@ const GROUPS: { label: string; rows: StatRow[] }[] = [
   },
 ]
 
-const ordered = computed(() => [...props.participants].sort((left, right) => {
-  if (left.teamId !== right.teamId) return left.teamId - right.teamId
-  const leftPosition = positionForPlayer(left)
-  const rightPosition = positionForPlayer(right)
-  const leftIndex = leftPosition ? POSITIONS.indexOf(leftPosition) : 99
-  const rightIndex = rightPosition ? POSITIONS.indexOf(rightPosition) : 99
-  return leftIndex - rightIndex || left.participantId - right.participantId
-}))
-
-const firstRedId = computed(() => ordered.value.find((row) => row.teamId === 200)?.participantId)
-const isFirstRed = (row: ParticipantRow) => row.participantId === firstRedId.value
+const groups = computed(() => rosterGroups(props.match, props.participants))
+const ordered = computed(() => groups.value.flatMap((group) => group.rows))
+const groupStarts = computed(() => new Set(groups.value.slice(1).map((group) => group.rows[0].participantId)))
 
 const isBest = (definition: StatRow, player: ParticipantRow) => {
   if (!definition.best) return false
@@ -129,7 +122,7 @@ const formatValue = (definition: StatRow, player: ParticipantRow) => {
 
 <template>
   <div class="stats-scroll">
-    <table class="stats-table">
+    <table class="stats-table" :style="{ minWidth: `${Math.max(1060, 174 + ordered.length * 86)}px` }">
       <thead>
         <tr>
           <th scope="col">Metric</th>
@@ -137,7 +130,7 @@ const formatValue = (definition: StatRow, player: ParticipantRow) => {
             v-for="player in ordered"
             :key="player.participantId"
             scope="col"
-            :class="{ owner: player.isPlayer === 1, 'team-split': isFirstRed(player) }"
+            :class="{ owner: player.isPlayer === 1, 'team-split': groupStarts.has(player.participantId) }"
           >
             <img :src="championIconUrl(player.championId)" :alt="championNameById(champions, player.championId)" />
             <span :title="player.summonerName">{{ player.summonerName || championNameById(champions, player.championId) }}</span>
@@ -155,7 +148,7 @@ const formatValue = (definition: StatRow, player: ParticipantRow) => {
             :class="{
               owner: player.isPlayer === 1,
               leader: isBest(definition, player),
-              'team-split': isFirstRed(player),
+              'team-split': groupStarts.has(player.participantId),
             }"
           >
             {{ formatValue(definition, player) }}

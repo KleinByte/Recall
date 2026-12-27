@@ -104,8 +104,8 @@ function reviewFixture(): MatchReview {
   } as MatchReview
 }
 
-function timelineController(playbackMaximumTimestamp = 0) {
-  const review = ref<MatchReview | undefined>(reviewFixture())
+function timelineController(playbackMaximumTimestamp = 0, initialReview = reviewFixture()) {
+  const review = ref<MatchReview | undefined>(initialReview)
   const assets = ref<GameAssetCatalog>({
     version: "14.1.1",
     items: { 3006: { name: "Berserker's Greaves", icon: "boots.png" } },
@@ -124,6 +124,19 @@ function timelineController(playbackMaximumTimestamp = 0) {
 }
 
 describe("useReviewTimeline", () => {
+  it("keeps the position clock while excluding incomplete team gold from the curve and legend", () => {
+    const review = reviewFixture()
+    review.timeline.summary!.frames.push({ ...frame(180_000, 99_999, 0), teamGoldComplete: false })
+    const timeline = timelineController(0, review)
+    expect(timeline.timelineDomain.value).toMatchObject({
+      maximumTimestamp: 180_000, maximumDifference: 3_000,
+    })
+    expect(timeline.timelineDifferencePoints.value.split(" ")).toHaveLength(2)
+    expect(timeline.finalTimelineFrame.value).toBeUndefined()
+    timeline.selectTimelineTimestamp(180_000)
+    expect(timeline.timelineCursor.value?.blueGold).toBe(7_500)
+  })
+
   it("derives filters, tracks, labels, and gold geometry from one review", () => {
     const timeline = timelineController()
 
@@ -185,11 +198,13 @@ describe("useReviewTimeline", () => {
     } as unknown as HTMLElement
     timeline.beginTimelineScrub({
       currentTarget: target,
-      clientX: 70,
+      // The curve occupies 2% through 98%, so a quarter of its duration is at 26%.
+      clientX: 72,
       pointerId: 9,
     } as unknown as PointerEvent)
     expect(timeline.timelineScrubbing.value).toBe(true)
     expect(timeline.timelineCursorTimestamp.value).toBe(30_000)
+    expect(timeline.timelineCursor.value?.x).toBe(26)
     expect(target.setPointerCapture).toHaveBeenCalledWith(9)
 
     timeline.endTimelineScrub({

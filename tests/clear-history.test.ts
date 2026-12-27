@@ -130,6 +130,12 @@ describe("ClearHistoryService Recall lifecycle", () => {
     insertLobby(db, 2, "keep-me")
     insertMinimapTelemetry(db, 1, "remove-me")
     insertMinimapTelemetry(db, 2, "keep-me")
+    db.exec(`
+      INSERT INTO active_game_sessions
+        (owner_puuid, game_id, lifecycle_state, session_json, lifecycle_json, started_at, updated_at)
+      VALUES ('remove-me', 1, 'suspended', '{}', '{}', 1, 2),
+             ('keep-me', 2, 'tracking', '{}', '{}', 1, 2)
+    `)
     const timelineSources = new MatchSourceRepository(db)
     const retainedRaw = timelineSources.persistRawPayload({
       ownerPuuid: "keep-me",
@@ -237,6 +243,7 @@ describe("ClearHistoryService Recall lifecycle", () => {
     const result = new ClearHistoryService(db).clear("remove-me", verifiedBackup)
 
     expect(result.deleted).toBe(1)
+    expect(db.prepare("SELECT owner_puuid FROM active_game_sessions").all()).toEqual([{ owner_puuid: "keep-me" }])
     expect(result.recoveryPoint).toBe(verifiedBackup.fileName)
     expect(db.prepare("SELECT COUNT(*) AS count FROM matches WHERE puuid = 'remove-me'").get())
       .toEqual({ count: 0 })

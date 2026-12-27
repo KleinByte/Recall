@@ -23,13 +23,13 @@ import {
   formatRelativeDate,
   modeLabel,
 } from "../helpers/format"
-import {
-  isRecognizedRankedQueue,
-} from "../helpers/ranked-queues"
+import { isRecognizedRankedQueue, rankedQueueLabel } from "../helpers/ranked-queues"
+import { RANK_GOAL_TIERS, tierFloor } from "../shared/ranked-ladder"
 import type { Champion } from "../types/lol"
 import type {
   ChallengeRow,
   Goal,
+  GoalInput,
   LifetimeTotals,
   PersonalRecord,
   RankedHistory,
@@ -41,20 +41,6 @@ const props = defineProps<{
   connected: boolean
 }>()
 const events = useApiEvents()
-
-/** Ladder points per tier, matching how the main process scores a rank. */
-const POINTS_PER_TIER = 400
-
-const TIERS = [
-  "IRON",
-  "BRONZE",
-  "SILVER",
-  "GOLD",
-  "PLATINUM",
-  "EMERALD",
-  "DIAMOND",
-  "MASTER",
-]
 
 type RecordScopeId = "rankedSolo" | "aram" | "mayhem" | "leagueClassic" | "allRift"
 
@@ -103,12 +89,19 @@ const records = ref<PersonalRecord[]>([])
 const recordScope = ref<RecordScopeId>("rankedSolo")
 const recordCategory = ref<PersonalRecord["category"] | null>(null)
 const recordsLoading = ref(false)
+const recordsFailed = ref(false)
+const loading = ref(true)
+const failed = ref(false)
+const goalsAvailable = ref(false)
 const lifetime = ref<LifetimeTotals | null>(null)
 const goals = ref<Goal[]>([])
 const challenges = ref<ChallengeRow[]>([])
 
 const adding = ref(false)
+const editingGoal = ref(false)
+const editError = ref("")
 const goalKind = ref<"challenge" | "rank">("rank")
+const targetQueue = ref("RANKED_SOLO_5x5")
 const targetTier = ref("GOLD")
 const challengeSearch = ref("")
 const chosenChallenge = ref<ChallengeRow | null>(null)
@@ -138,10 +131,13 @@ let recordsRequest = 0
 async function loadRecords() {
   const request = ++recordsRequest
   recordsLoading.value = true
+  recordsFailed.value = false
 
   try {
     const nextRecords = await api.getRecords(selectedRecordScope.value.filter)
     if (request === recordsRequest) records.value = nextRecords
+  } catch {
+    if (request === recordsRequest) recordsFailed.value = true
   } finally {
     if (request === recordsRequest) recordsLoading.value = false
   }
@@ -155,23 +151,22 @@ async function selectRecordScope(scope: RecordScopeId) {
 }
 
 async function load() {
-  try {
-    const [nextRanked, nextGoals, nextChallenges, nextLifetime] =
-      await Promise.all([
-        api.getRankedHistory(),
-        api.listGoals(),
-        api.listChallenges({ includeRetired: false }),
-        api.getLifetimeTotals(),
-        loadRecords(),
-      ])
-
-    ranked.value = nextRanked
-    goals.value = nextGoals
-    challenges.value = nextChallenges
-    lifetime.value = nextLifetime
-  } catch {
-    // No account seen yet; the empty states cover this.
-  }
+  loading.value = true
+  const results = await Promise.allSettled([
+    api.getRankedHistory(),
+    api.listGoals(),
+    api.listChallenges({ includeRetired: false }),
+    api.getLifetimeTotals(),
+    loadRecords(),
+  ])
+  const [nextRanked, nextGoals, nextChallenges, nextLifetime] = results
+  failed.value = results.some((result) => result.status === "rejected")
+  if (nextRanked.status === "fulfilled") ranked.value = nextRanked.value
+  if (nextGoals.status === "fulfilled") goals.value = nextGoals.value
+  goalsAvailable.value = nextGoals.status === "fulfilled"
+  if (nextChallenges.status === "fulfilled") challenges.value = nextChallenges.value
+  if (nextLifetime.status === "fulfilled") lifetime.value = nextLifetime.value
+  loading.value = false
 }
 
 const refresh = useCoalescedTask(load)
@@ -189,11 +184,24 @@ const rankedQueues = computed(() =>
     .filter((entry) => isRecognizedRankedQueue(entry.queue) && entry.points.length > 0),
 )
 
+// Classic's exact queue key comes from the client snapshot.
+const goalQueues = computed(() => [...new Set([
+  "RANKED_SOLO_5x5",
+  "RANKED_FLEX_SR",
+  ...rankedQueues.value.map((entry) => entry.queue),
+])])
+
+const goalChallenges = computed(() =>
+  selectIncompleteChallenges(challenges.value)
+    .filter((challenge) => challenge.isRetired !== 1 && challenge.category !== "LEGACY" &&
+      Number.isFinite(challenge.nextThreshold) && challenge.nextThreshold! >= 0),
+)
+
 const challengeMatches = computed(() => {
   const needle = challengeSearch.value.trim().toLowerCase()
   if (needle.length < 2) return []
 
-  return selectIncompleteChallenges(challenges.value)
+  return goalChallenges.value
     .filter((challenge) => challenge.name.toLowerCase().includes(needle))
     .slice(0, 6)
 })
@@ -206,47 +214,83 @@ function chooseChallenge(challenge: ChallengeRow) {
   challengeSearch.value = challenge.name
 }
 
-async function saveGoal() {
+const draft = computed<GoalInput | null>(() => {
   if (goalKind.value === "rank") {
     const tier = targetTier.value
-    await api.addGoal({
+    if (!RANK_GOAL_TIERS.includes(tier) || !goalQueues.value.includes(targetQueue.value)) return null
+    return {
       kind: "rank",
-      targetKey: "RANKED_SOLO_5x5",
-      targetValue: TIERS.indexOf(tier) * POINTS_PER_TIER,
-      label: `Reach ${tier.charAt(0)}${tier.slice(1).toLowerCase()}`,
-    })
-  } else {
-    const challenge = chosenChallenge.value
-    if (!challenge) return
-
-    const target = challenge.nextThreshold ?? challenge.currentThreshold ?? 0
-
-    await api.addGoal({
-      kind: "challenge",
-      targetKey: String(challenge.challengeId),
-      targetValue: target,
-      label: `${challenge.name} — reach ${formatCompact(target)}`,
-    })
+      targetKey: targetQueue.value,
+      targetValue: tierFloor(tier),
+      label: `Reach ${tier.charAt(0)}${tier.slice(1).toLowerCase()} in ${rankedQueueLabel(targetQueue.value)}`,
+    }
   }
 
-  resetForm()
-  await load()
+  const challenge = goalChallenges.value.find((row) =>
+    row.challengeId === chosenChallenge.value?.challengeId &&
+    row.nextThreshold === chosenChallenge.value?.nextThreshold)
+  if (!challenge || challenge.nextThreshold === null) return null
+  return {
+    kind: "challenge",
+    targetKey: String(challenge.challengeId),
+    targetValue: challenge.nextThreshold,
+    label: `${challenge.name} — reach ${formatCompact(challenge.nextThreshold)}`,
+  }
+})
+
+const draftWarning = computed(() => {
+  const goal = draft.value
+  if (!goal) return goalKind.value === "challenge" && chosenChallenge.value
+    ? "This milestone changed. Choose a challenge again." : ""
+  if (outstanding.value.some((row) => row.kind === goal.kind &&
+    row.targetKey === goal.targetKey && row.targetValue === goal.targetValue)) {
+    return "You already have this goal."
+  }
+  if (goal.kind === "rank") {
+    const current = rankedQueues.value.find((entry) => entry.queue === goal.targetKey)?.points.at(-1)
+    if (current && current.points >= goal.targetValue) return "Your last recorded rank already meets this goal."
+  }
+  return ""
+})
+
+const canSave = computed(() => goalsAvailable.value && !editingGoal.value &&
+  !loading.value && !!draft.value && !draftWarning.value)
+
+async function saveGoal() {
+  if (!canSave.value || !draft.value) return
+  editingGoal.value = true
+  editError.value = ""
+  try {
+    await api.addGoal(draft.value)
+    resetForm()
+    await refresh()
+  } catch {
+    editError.value = "Could not save this goal. Try again."
+  } finally {
+    editingGoal.value = false
+  }
 }
 
 function resetForm() {
   adding.value = false
   challengeSearch.value = ""
   chosenChallenge.value = null
+  editError.value = ""
 }
 
 async function removeGoal(id: number) {
-  await api.removeGoal(id)
-  await load()
+  if (editingGoal.value) return
+  editingGoal.value = true
+  editError.value = ""
+  try {
+    await api.removeGoal(id)
+    await refresh()
+  } catch {
+    editError.value = "Could not remove this goal. Try again."
+  } finally {
+    editingGoal.value = false
+  }
 }
-
-const canSave = computed(
-  () => goalKind.value === "rank" || chosenChallenge.value !== null,
-)
 
 const championName = (id: number) => championNameById(props.champions, id)
 
@@ -387,6 +431,13 @@ const activeRecordGroup = computed(() =>
       description="Where you are heading, and the best you have managed so far."
     />
 
+    <EmptyState v-if="failed" compact tone="warning" role="alert"
+      title="Some progress data could not be refreshed">
+      <template #actions>
+        <UiButton size="compact" :disabled="loading" @click="refresh()">Retry</UiButton>
+      </template>
+    </EmptyState>
+
     <Panel
       v-if="lifetime"
       title="Lifetime totals"
@@ -492,14 +543,14 @@ const activeRecordGroup = computed(() =>
     />
 
     <EmptyState
-      v-else
+      v-else-if="!loading && !failed"
       title="No ranked history yet"
       description="Recall notes where you stand each time it syncs, so a climb draws itself from here on. Nothing before today can be recovered — the client only reports where you are now."
     />
 
     <Panel title="Goals" class="goals-panel">
       <template #actions>
-        <UiButton v-if="!adding" size="compact" @click="adding = true">
+        <UiButton v-if="!adding" size="compact" :disabled="!goalsAvailable || editingGoal" @click="adding = true">
           Set a goal
         </UiButton>
       </template>
@@ -513,19 +564,29 @@ const activeRecordGroup = computed(() =>
           class="kind-tabs"
         />
 
-        <UiField v-if="goalKind === 'rank'" label="Target" compact class="goal-field">
-          <select v-model="targetTier" class="league-select">
-            <option v-for="tier in TIERS" :key="tier" :value="tier">
-              {{ tier.charAt(0) + tier.slice(1).toLowerCase() }}
-            </option>
-          </select>
-        </UiField>
+        <div v-if="goalKind === 'rank'" class="goal-field rank-fields">
+          <UiField label="Ranked queue" compact>
+            <select v-model="targetQueue" class="league-select" :disabled="editingGoal">
+              <option v-for="queue in goalQueues" :key="queue" :value="queue">
+                {{ rankedQueueLabel(queue) }}
+              </option>
+            </select>
+          </UiField>
+          <UiField label="Target tier" compact>
+            <select v-model="targetTier" class="league-select" :disabled="editingGoal">
+              <option v-for="tier in RANK_GOAL_TIERS" :key="tier" :value="tier">
+                {{ tier.charAt(0) + tier.slice(1).toLowerCase() }}
+              </option>
+            </select>
+          </UiField>
+        </div>
 
         <div v-else class="goal-field">
           <UiField label="Challenge" compact>
             <input
               v-model="challengeSearch"
               class="league-input"
+              :disabled="editingGoal"
               placeholder="Search your challenges"
               @input="chosenChallenge = null"
             />
@@ -541,8 +602,12 @@ const activeRecordGroup = computed(() =>
               </button>
             </li>
           </ul>
+          <span v-else-if="!chosenChallenge && challengeSearch.trim().length >= 2" class="muted" role="status">
+            No unfinished challenges match your search.
+          </span>
         </div>
 
+        <span v-if="draftWarning" class="muted" role="status">{{ draftWarning }}</span>
         <div class="form-actions">
           <UiButton
             variant="primary"
@@ -551,12 +616,13 @@ const activeRecordGroup = computed(() =>
           >
             Save
           </UiButton>
-          <UiButton variant="ghost" @click="resetForm">Cancel</UiButton>
+          <UiButton variant="ghost" :disabled="editingGoal" @click="resetForm">Cancel</UiButton>
         </div>
       </Surface>
 
+      <p v-if="editError" role="alert">{{ editError }}</p>
       <EmptyState
-        v-if="!outstanding.length && !achieved.length && !adding"
+        v-if="goalsAvailable && !goals.length && !adding"
         compact
         title="No goals set"
         description="A goal turns a number into something to aim at."
@@ -570,6 +636,8 @@ const activeRecordGroup = computed(() =>
               variant="ghost"
               size="compact"
               class="remove"
+              :disabled="editingGoal"
+              :aria-label="`Remove goal ${goal.label}`"
               title="Remove this goal"
               @click="removeGoal(goal.id)"
             >
@@ -591,7 +659,8 @@ const activeRecordGroup = computed(() =>
         <li v-for="goal in achieved" :key="goal.id">
           <div class="goal-head">
             <span class="goal-label">✓ {{ goal.label }}</span>
-            <UiButton variant="ghost" size="compact" class="remove" @click="removeGoal(goal.id)">
+            <UiButton variant="ghost" size="compact" class="remove" @click="removeGoal(goal.id)"
+              :disabled="editingGoal" :aria-label="`Remove goal ${goal.label}`">
               Remove
             </UiButton>
           </div>
@@ -616,6 +685,12 @@ const activeRecordGroup = computed(() =>
         Curated personal bests for {{ selectedRecordScope.label }}. Choose a category, then open any result in Review.
       </p>
 
+      <EmptyState v-if="recordsFailed" compact role="alert" tone="warning"
+        :title="`Could not refresh ${selectedRecordScope.label} records`">
+        <template #actions>
+          <UiButton size="compact" @click="loadRecords()">Retry</UiButton>
+        </template>
+      </EmptyState>
       <div v-if="records.length && activeRecordGroup" class="record-browser">
         <nav class="record-categories" aria-label="Record categories">
           <button
@@ -672,7 +747,7 @@ const activeRecordGroup = computed(() =>
         :description="`Recall is collecting ${selectedRecordScope.label} bests.`"
       />
       <EmptyState
-        v-else
+        v-else-if="!recordsFailed"
         compact
         title="No personal records yet"
         :description="`No ${selectedRecordScope.label} games have been recorded yet.`"
@@ -883,6 +958,11 @@ const activeRecordGroup = computed(() =>
 
 .kind-tabs { align-self: flex-start; }
 .goal-field { position: relative; max-width: 420px; }
+.rank-fields {
+  display: grid;
+  gap: var(--ui-space-3);
+  grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));
+}
 
 .suggestions {
   list-style: none;

@@ -7,9 +7,10 @@ import { buildMatchRow } from "./fixtures/matches.js"
 const PUUID = "test-puuid"
 
 let repo: MatchesRepository
+let db: InstanceType<typeof Database>
 
 beforeEach(() => {
-  const db = new Database(":memory:")
+  db = new Database(":memory:")
   applyMigrations(db)
   repo = new MatchesRepository(db)
 })
@@ -87,6 +88,26 @@ describe("MatchesRepository", () => {
       durationQuality: "source_reported",
     })
     expect(repo.getMatch(13, PUUID)?.durationQuality).toBe("invalid")
+  })
+
+  it("uses the repaired duration for both saved and displayed economy rates", () => {
+    repo.insertMany([buildMatchRow({
+      gameId: 14, durationSecs: 0, durationQuality: "invalid", totalMinionsKilled: 75,
+      neutralMinions: 15, goldEarned: 9000,
+    })])
+    repo.reconcileLcuDetailDuration(14, PUUID, 900)
+    expect(repo.getMatch(14, PUUID)).toMatchObject({ csPerMin: 6, goldPerMin: 600 })
+    expect(db.prepare("SELECT cs_per_min, gold_per_min FROM matches").get())
+      .toMatchObject({ cs_per_min: 6, gold_per_min: 600 })
+
+    repo.insertMany([buildMatchRow({
+      gameId: 14, durationSecs: 1200, durationQuality: "verified", riotMatchId: "NA1_14",
+    })])
+    expect(db.prepare("SELECT cs_per_min, gold_per_min FROM matches").get())
+      .toMatchObject({ cs_per_min: 4.5, gold_per_min: 450 })
+    db.prepare("UPDATE matches SET cs_per_min = 6, gold_per_min = 600").run()
+    expect(repo.getMatch(14, PUUID)).toMatchObject({ csPerMin: 4.5, goldPerMin: 450 })
+    expect(repo.getStyleAverages({ puuid: PUUID })).toMatchObject({ csPerMin: 4.5, goldPerMin: 450 })
   })
 
   it("keeps the same game separately for different accounts", () => {

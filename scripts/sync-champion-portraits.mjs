@@ -65,49 +65,52 @@ if (checkOnly) {
     `Local champion portraits cover Data Dragon ${patch} (${remoteKeys.length} champions); ` +
     `no downloads were performed.`,
   )
-  process.exit(0)
+} else {
+  await syncPortraits()
 }
 
-await mkdir(targetDirectory, { recursive: true })
-const entries = []
-for (let index = 0; index < champions.length; index += 4) {
-  const batch = champions.slice(index, index + 4)
-  entries.push(...await Promise.all(batch.map(async (champion) => {
-    if (!/^[A-Za-z0-9]+\.png$/.test(champion.file)) {
-      throw new Error(`Unsafe champion portrait filename: ${champion.file}`)
-    }
-    const url = `https://ddragon.leagueoflegends.com/cdn/${patch}/img/champion/${champion.file}`
-    const bytes = await fetchBytes(url)
-    if (bytes.length < 256 || !bytes.subarray(1, 4).equals(Buffer.from("PNG"))) {
-      throw new Error(`Invalid champion portrait: ${champion.file}`)
-    }
-    await writeFile(resolve(targetDirectory, champion.file), bytes)
-    return {
-      ...champion,
-      bytes: bytes.length,
-      sha256: createHash("sha256").update(bytes).digest("hex"),
-    }
-  })))
-}
-
-const retainedFiles = new Set(["manifest.json", ...entries.map((entry) => entry.file)])
-for (const file of await readdir(targetDirectory)) {
-  if (!retainedFiles.has(file) && file.toLowerCase().endsWith(".png")) {
-    await rm(resolve(targetDirectory, file))
+async function syncPortraits() {
+  await mkdir(targetDirectory, { recursive: true })
+  const entries = []
+  for (let index = 0; index < champions.length; index += 4) {
+    const batch = champions.slice(index, index + 4)
+    entries.push(...await Promise.all(batch.map(async (champion) => {
+      if (!/^[A-Za-z0-9]+\.png$/.test(champion.file)) {
+        throw new Error(`Unsafe champion portrait filename: ${champion.file}`)
+      }
+      const url = `https://ddragon.leagueoflegends.com/cdn/${patch}/img/champion/${champion.file}`
+      const bytes = await fetchBytes(url)
+      if (bytes.length < 256 || !bytes.subarray(1, 4).equals(Buffer.from("PNG"))) {
+        throw new Error(`Invalid champion portrait: ${champion.file}`)
+      }
+      await writeFile(resolve(targetDirectory, champion.file), bytes)
+      return {
+        ...champion,
+        bytes: bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+      }
+    })))
   }
-}
 
-const manifest = {
-  schemaVersion: 1,
-  patch,
-  locale: "en_US",
-  source: `https://ddragon.leagueoflegends.com/cdn/${patch}`,
-  championCount: entries.length,
-  champions: entries,
+  const retainedFiles = new Set(["manifest.json", ...entries.map((entry) => entry.file)])
+  for (const file of await readdir(targetDirectory)) {
+    if (!retainedFiles.has(file) && file.toLowerCase().endsWith(".png")) {
+      await rm(resolve(targetDirectory, file))
+    }
+  }
+
+  const manifest = {
+    schemaVersion: 1,
+    patch,
+    locale: "en_US",
+    source: `https://ddragon.leagueoflegends.com/cdn/${patch}`,
+    championCount: entries.length,
+    champions: entries,
+  }
+  await writeFile(
+    resolve(targetDirectory, "manifest.json"),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+    "utf8",
+  )
+  console.log(`Saved ${entries.length} champion portraits from Data Dragon ${patch}.`)
 }
-await writeFile(
-  resolve(targetDirectory, "manifest.json"),
-  `${JSON.stringify(manifest, null, 2)}\n`,
-  "utf8",
-)
-console.log(`Saved ${entries.length} champion portraits from Data Dragon ${patch}.`)

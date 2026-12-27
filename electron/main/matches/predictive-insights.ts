@@ -116,23 +116,18 @@ export function buildPregameRows(observations: InsightObservation[]): PregameRow
     const obs = entry.observation
     const inferredPriorChampionGames = championCounts.get(obs.championId) ?? 0
     const priorChampionGames = obs.priorChampionGames ?? inferredPriorChampionGames
-    if (obs.recallScore === undefined) {
+    if (obs.recallScore === undefined || !Number.isFinite(obs.recallScore)) {
       championCounts.set(obs.championId, inferredPriorChampionGames + 1)
       continue
     }
 
     // Session context
     const sessionGame = entry.sessionGame
-    let previousWin: boolean | undefined = obs.previousWin
-    let restMinutes: number | undefined = obs.restMinutes
-
-    if (sessionGame > 1 && i > 0) {
-      const prev = sessionized[i - 1]
-      if (prev.session === entry.session) {
-        previousWin ??= prev.observation.win
-        restMinutes ??= entry.restMinutes
-      }
-    }
+    const prev = sessionized[i - 1]
+    const previousWin = sessionGame === 1 ? undefined : obs.previousWin ??
+      (prev?.session === entry.session && prev.sessionGame + 1 === sessionGame
+        ? prev.observation.win : undefined)
+    const restMinutes = obs.restMinutes ?? entry.restMinutes
 
     // Build fixed feature vector
     const features: Record<string, number> = {}
@@ -245,7 +240,7 @@ function logLoss(y: number[], preds: number[]): number {
   let sum = 0
   for (let i = 0; i < y.length; i++) {
     const p = Math.max(eps, Math.min(1 - eps, preds[i]))
-    sum -= y[i] * Math.log(p) + (1 - y[i]) * Math.log(1 - p)
+    sum -= Math.log(y[i] === 1 ? p : 1 - p)
   }
   return sum / y.length
 }
@@ -272,6 +267,8 @@ export function fitRidgeLogistic(
 ): RidgeResult {
   const n = X.length
   if (n === 0) throw new PredictiveModelError("Empty training set")
+  if (y.length !== n) throw new PredictiveModelError("Expected one label per row")
+  if (!Number.isFinite(lambda) || lambda < 0) throw new PredictiveModelError("Invalid ridge penalty")
   const d = X[0].length
 
   // Validate inputs
@@ -286,6 +283,8 @@ export function fitRidgeLogistic(
   }
 
   const weights = new Array(d).fill(0)
+  const gradW = new Array(d).fill(0)
+  const preds = new Array<number>(n)
   let intercept = 0
 
   let prevLoss = Infinity
@@ -296,25 +295,21 @@ export function fitRidgeLogistic(
   for (let iter = 0; iter < MAX_ITER; iter++) {
     iterations = iter + 1
 
-    // Compute predictions
-    const preds: number[] = []
+    // Reuse buffers across iterations and accumulate each row's gradient
+    // while the feature values are already in cache.
+    gradW.fill(0)
+    let gradB = 0
     for (let i = 0; i < n; i++) {
+      const row = X[i]
       let z = intercept
       for (let j = 0; j < d; j++) {
-        z += weights[j] * X[i][j]
+        z += weights[j] * row[j]
       }
-      preds.push(sigmoid(z))
-    }
-
-    // Compute gradients
-    const gradW = new Array(d).fill(0)
-    let gradB = 0
-
-    for (let i = 0; i < n; i++) {
+      preds[i] = sigmoid(z)
       const error = preds[i] - y[i]
       gradB += error
       for (let j = 0; j < d; j++) {
-        gradW[j] += error * X[i][j]
+        gradW[j] += error * row[j]
       }
     }
 
@@ -394,11 +389,8 @@ function standardize(X: number[][], params?: StandardizationParams): { X: number
   return { X: Xs, params: { means, stds } }
 }
 
-function rowsToMatrix(rows: PregameRow[]): { X: number[][]; featureNames: string[] } {
-  if (rows.length === 0) return { X: [], featureNames: [] }
-  const featureNames = Object.keys(rows[0].features)
-  const X = rows.map((r) => featureNames.map((f) => r.features[f] ?? 0))
-  return { X, featureNames }
+function rowsToMatrix(rows: PregameRow[], featureNames: string[]): number[][] {
+  return rows.map((r) => featureNames.map((f) => r.features[f] ?? 0))
 }
 
 function predict(X: number[][], model: RidgeResult): number[] {
@@ -434,8 +426,9 @@ export function validatePredictiveSignals(
   holdout: PregameRow[],
   threshold: number,
 ): { valid: boolean; signals: PredictiveSignal[]; logLossImprovement: number; brierOk: boolean } | null {
-  const { X: trainX, featureNames } = rowsToMatrix(training)
-  const { X: holdX } = rowsToMatrix(holdout)
+  const featureNames = Object.keys(training[0]?.features ?? {})
+  const trainX = rowsToMatrix(training, featureNames)
+  const holdX = rowsToMatrix(holdout, featureNames)
 
   if (trainX.length === 0 || holdX.length === 0 || featureNames.length === 0) return null
 
@@ -464,26 +457,27 @@ export function validatePredictiveSignals(
   let bestLambda = LAMBDA_CANDIDATES[0]
   let bestFoldLoss = Infinity
 
+  // Each validation window is future data for that fold. Both its scaler and
+  // strong-game cutoff must be frozen before the window starts.
+  const folds = Array.from({ length: N_FOLDS }, (_, fold) => {
+    const end = foldSize * (fold + 1)
+    const valEnd = fold === N_FOLDS - 1 ? training.length : end + foldSize
+    const train = training.slice(0, end)
+    const cutoff = quantile(train.map((row) => row.gradeScore), .75)!
+    const { X: foldTrainX, params } = standardize(trainX.slice(0, end))
+    return {
+      foldTrainX,
+      foldValX: standardize(trainX.slice(end, valEnd), params).X,
+      foldTrainY: train.map((row) => Number(row.gradeScore >= cutoff)),
+      foldValY: training.slice(end, valEnd).map((row) => Number(row.gradeScore >= cutoff)),
+    }
+  })
+
   for (const lambda of LAMBDA_CANDIDATES) {
     let totalLoss = 0
     const currentFoldSigns: number[][] = []
 
-    for (let fold = 0; fold < N_FOLDS; fold++) {
-      const trainEnd = foldSize * (fold + 1)
-      const valStart = trainEnd
-      const valEnd = Math.min(valStart + foldSize, trainX.length)
-
-      if (valEnd <= valStart) continue
-
-      // Fit scaler on this fold's training partition only
-      const foldTrainRaw = trainX.slice(0, trainEnd)
-      const foldValRaw = trainX.slice(valStart, valEnd)
-      const { X: foldTrainX, params: foldScaleParams } = standardize(foldTrainRaw)
-      const { X: foldValX } = standardize(foldValRaw, foldScaleParams)
-
-      const foldTrainY = trainY.slice(0, trainEnd)
-      const foldValY = trainY.slice(valStart, valEnd)
-
+    for (const { foldTrainX, foldValX, foldTrainY, foldValY } of folds) {
       try {
         const model = fitRidgeLogistic(foldTrainX, foldTrainY, lambda)
         const preds = predict(foldValX, model)
@@ -535,9 +529,9 @@ export function validatePredictiveSignals(
     const positiveCount = signs.filter((s) => s > 0).length
     const negativeCount = signs.filter((s) => s < 0).length
 
-    if (positiveCount >= MIN_FOLD_SIGN_STABILITY) {
+    if (positiveCount >= MIN_FOLD_SIGN_STABILITY && finalModel.weights[j] > 0) {
       stableFeatures.push({ index: j, sign: 1 })
-    } else if (negativeCount >= MIN_FOLD_SIGN_STABILITY) {
+    } else if (negativeCount >= MIN_FOLD_SIGN_STABILITY && finalModel.weights[j] < 0) {
       stableFeatures.push({ index: j, sign: -1 })
     }
   }
@@ -554,7 +548,7 @@ export function validatePredictiveSignals(
 
   // Compute marginal probability effect over holdout
   const signals: PredictiveSignal[] = topFeatures.map(({ index, sign }) => {
-    // Average marginal effect: mean(P(y=1|x_j=1) - P(y=1|x_j=0)) over holdout
+    // Model probability contrast at one training SD above and below each observation.
     let totalEffect = 0
     for (const row of holdXs) {
       const rowHigh = [...row]
@@ -586,7 +580,7 @@ export function validatePredictiveSignals(
 
 export function buildPredictiveSection(observations: InsightObservation[]): PredictiveSection {
   try {
-    const graded = observations.filter((obs) => obs.recallScore !== undefined)
+    const graded = observations.filter((obs) => Number.isFinite(obs.recallScore))
 
     if (graded.length < MIN_GRADED) {
       return {
@@ -596,8 +590,9 @@ export function buildPredictiveSection(observations: InsightObservation[]): Pred
       }
     }
 
-    // Use centralized split helper (single source of chronological split + threshold)
-    const { training, holdout, threshold } = splitPredictiveHistory(graded)
+    // Ungraded games still supply pregame context, including the previous
+    // result and champion familiarity. Only graded games become outcomes.
+    const { training, holdout, threshold } = splitPredictiveHistory(observations)
 
     // Check class balance on all rows
     const allScores = [...training, ...holdout].map((r) => r.gradeScore)

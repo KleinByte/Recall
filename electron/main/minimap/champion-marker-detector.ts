@@ -5,7 +5,7 @@ import type {
   RgbaFrame,
 } from "../../../src/shared/minimap/contracts.js"
 
-export const CHAMPION_MARKER_DETECTOR_VERSION = 8
+export const CHAMPION_MARKER_DETECTOR_VERSION = 9
 
 /** Raw roster portrait. Pixel preprocessing is owned by the OpenCV worker. */
 export interface ChampionMarkerTemplate extends ChampionTemplateDescriptor {

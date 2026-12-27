@@ -20,8 +20,10 @@ import Store from "electron-store"
 import { SettingsStore, type UiSettings } from "./settings-store.js"
 import type { MinimapVisionDebugSnapshot, MinimapVisionDebugStatus } from "../../src/types/app.js"
 import { MatchSourceRepository } from "./database/match-source-repo.js"
+import { TimelineRepository } from "./database/timeline-repo.js"
 import { resolveDisplayTimezone } from "./matches/time-contract.js"
 import {
+  prepareRecoveryCandidate,
   restoreDatabaseFromSelectedBackup,
 } from "./database/recovery.js"
 import { openDatabase } from "./database/connection.js"
@@ -73,7 +75,9 @@ import { championStatusFor } from "./challenges/pinned.js"
 import { LcuClient } from "./lcu-client.js"
 import { LcuDiscovery, type LcuCredentials } from "./lcu-discovery.js"
 import { LcuEvents as LcuEventStream } from "./lcu-events.js"
-import { MatchSync } from "./match-sync.js"
+import { MatchSync, type SyncResult } from "./match-sync.js"
+import { leagueReadPath } from "../../src/shared/league-client.js"
+import { challengeGoalProgress } from "../../src/shared/challenge-eligibility.js"
 import { MatchGradingService } from "./matches/match-grading-service.js"
 import { syncUntilRecorded } from "./post-game-sync.js"
 import type {
@@ -109,10 +113,11 @@ import {
   readLeagueMinimapSettings,
 } from "./minimap/league-minimap-settings.js"
 import { MinimapTelemetryRepository } from "./database/minimap-telemetry-repo.js"
-import { ActiveGameRepository } from "./database/active-game-repo.js"
+import { ActiveGameRepository, confirmedGameJournal, type ActiveGameRecord } from "./database/active-game-repo.js"
+import { PostGamePathingAnalysisService } from "./pathing/postgame-pathing-analysis-service.js"
 import { LiveTempoTracker } from "./live-analysis.js"
 import { fetchQueues } from "./matches/queues.js"
-import { RiotHistoryBackfill } from "./riot/history-backfill.js"
+import { restartHistoryForCutover, RiotHistoryBackfill } from "./riot/history-backfill.js"
 import { canonicalPlatformId, regionalRouteFor } from "./riot/routing.js"
 import { normalizeRiotApiKey } from "./riot/api-client.js"
 import { BackupManager } from "./database/backup-manager.js"
@@ -122,20 +127,18 @@ import { DatabaseWriteCoordinator } from "./database-write-coordinator.js"
 import { ExportService } from "./database/export-service.js"
 import { ReviewRepository } from "./database/review-repo.js"
 import { LcuTimelineService } from "./lcu-timeline-service.js"
-import {
-  evaluateMatchLabels,
-  prioritizePerformanceLabels,
-} from "./matches/labels.js"
-import { evaluateTimelineLabels } from "./matches/timeline-labels.js"
 import { ReviewService } from "./review/review-service.js"
 import {
   recommendChampions,
+  recommendationGame,
   type RecommendationCandidate,
 } from "./review/recommendations.js"
 import type { ChampionChoiceObjective } from "./review/types.js"
 import { latestSchemaVersion } from "./database/migrations.js"
 import {
   mergeChampionCatalog,
+  offlineChampionCatalog,
+  readChampionCatalog,
   type ChampionCatalogEntry,
 } from "./champion-catalog.js"
 
@@ -179,6 +182,9 @@ const isolatedUserDataDir = process.env.RECALL_USER_DATA_DIR?.trim()
 if (isolatedUserDataDir) {
   app.setPath("userData", path.resolve(isolatedUserDataDir))
 }
+// Isolated builds share the installed app's Windows login entry and updater
+// cache. A debug run must never redirect startup or replace that installation.
+const managesInstallation = app.isPackaged && !isolatedUserDataDir
 
 // Disable GPU Acceleration for Windows 7
 if (os.release().startsWith("6.1")) app.disableHardwareAcceleration()
@@ -204,7 +210,7 @@ let settingsStore: SettingsStore
 const START_HIDDEN_ARG = "--hidden"
 
 function configureLoginItem(enabled: boolean) {
-  if (!app.isPackaged || process.platform !== "win32") return
+  if (!managesInstallation || process.platform !== "win32") return
   app.setLoginItemSettings({
     openAtLogin: enabled,
     path: process.execPath,
@@ -257,6 +263,9 @@ interface ActiveGameRuntime {
   gameClient: GameClient
   minimapTelemetry: RecallMinimapIntegration
   lifecycle: GameLifecycleCoordinator
+  pendingJournal?: ActiveGameRecord
+  checkingIdentity?: Promise<void>
+  conflictingIdentity?: boolean
   liveTimer: NodeJS.Timeout
   finalization?: Promise<void>
   lastJournalWriteAt: number
@@ -296,7 +305,6 @@ let lastMinimapDebugPublishAt = 0
 let minimapDebugGameId: number | undefined
 let liveRevision = 0
 let liveGameReading = false
-let activeGameRestore: Promise<void> | undefined
 let pendingFinishedGamePuuid: string | undefined
 let liveSession: LiveSession = {
   phase: "Idle",
@@ -455,7 +463,8 @@ function attachCachedMasteries(ownerPuuid: string, rows: ParticipantRow[]) {
  */
 async function attachPlayerMasteries(ownerPuuid: string, rows: ParticipantRow[]) {
   const cached = attachCachedMasteries(ownerPuuid, rows)
-  if (!session) return cached
+  const active = session
+  if (!active || active.summoner.puuid !== ownerPuuid || collectionDisabled()) return cached
 
   const refresh = new Map<string, { participantPuuid: string; championId: number }>()
   const now = Date.now()
@@ -469,9 +478,10 @@ async function attachPlayerMasteries(ownerPuuid: string, rows: ParticipantRow[])
   }
 
   await Promise.allSettled([...refresh.values()].map(async (entry) => {
-    const payload = await session!.client.request<
+    const payload = await active.client.request<
       LcuChampionMastery[] | Record<string, LcuChampionMastery>
     >(`/lol-champion-mastery/v1/${encodeURIComponent(entry.participantPuuid)}/champion-mastery`)
+    if (session !== active || collectionDisabled()) return
     const masteries = Array.isArray(payload) ? payload : Object.values(payload ?? {})
     const found = masteries.find((mastery) => mastery.championId === entry.championId)
     if (!found) return
@@ -565,10 +575,19 @@ function getAnalysisWorker() {
   return analysisWorker
 }
 
-async function ensureRecallFrozen(win?: BrowserWindow) {
+async function ensureRecallFrozen(
+  win?: BrowserWindow,
+  enrichment?: { active: Session; timelines?: Promise<void> },
+) {
   const service = getMatchGradingService()
   const status = service.referenceStatus()
   if (collectionDisabled()) return status
+  try {
+    const regraded = service.repairPendingGrades()
+    if (win && regraded) broadcast(win, "stats:updated", { inserted: 0, regraded })
+  } catch (error) {
+    console.warn("Could not resume pending match grades:", (error as Error).message)
+  }
   const needsDirectCutover = service.needsDirectCutover()
   // A recipe cutover must not freeze at process startup, before the signed-in
   // source-enrichment pass has had a chance to recover retained timelines.
@@ -583,7 +602,20 @@ async function ensureRecallFrozen(win?: BrowserWindow) {
        (status.supportedScopes.length === 0 && !hasRecoverableRawReferenceData))) {
     return status
   }
+  if (enrichment) {
+    // First and newly eligible modes also take immutable snapshots. A later
+    // per-match regrade cannot fix a half-populated reference distribution.
+    await enrichment.timelines
+    if (collectionDisabled() || session !== enrichment.active || riotBackfillTask) return status
+  } else {
+    // Interrupted syncs can have a full scoreboard window but unfinished
+    // timelines. Give the next authenticated sync a chance to finish first.
+    const owner = currentPuuid()
+    if (owner && new TimelineRepository(getDatabase())
+      .captureCandidates(owner, Number.MAX_SAFE_INTEGER, 1).length) return status
+  }
   const backup = await getBackupManager().createAsync(getDatabase(), "pre-repair")
+  if (collectionDisabled() || (enrichment && session !== enrichment.active) || riotBackfillTask) return status
   const result = await trackDatabaseTask(getAnalysisWorker().ensureFrozenReference({
     databasePath: getDatabasePath(),
     backup: {
@@ -694,27 +726,15 @@ function getTimelineService(win: BrowserWindow) {
       getDatabase(),
       () => session?.client,
       (gameId) => broadcast(win, "timeline:updated", gameId),
-      async (gameId, puuid, timeline) => {
+      async (gameId, puuid) => {
         const match = getRepository().getMatch(gameId, puuid)
         if (!match) return
         const detail = getParticipants().getMatchDetail(gameId, puuid)
         const player = detail.participants.find((entry) => entry.isPlayer === 1)
         if (!player) return
         getMatchGradingService().refreshMetricObservations(gameId, puuid)
-        const labels = prioritizePerformanceLabels([
-          ...evaluateMatchLabels({
-            match,
-            player,
-            participants: detail.participants,
-          }),
-          ...evaluateTimelineLabels({
-            match,
-            player,
-            participants: detail.participants,
-            timeline,
-          }),
-        ])
-        getRepository().replacePerformanceLabels(gameId, puuid, labels)
+        getRepository().refreshPerformanceLabels(match, detail.participants)
+        if (puuid !== currentPuuid()) return
         broadcast(win, "stats:updated", { inserted: 0, labelsUpdated: 1 })
         broadcastHeldRecords(win, match, puuid)
         broadcast(win, "review:updated", gameId)
@@ -730,16 +750,16 @@ function broadcastHeldRecords(
   match: MatchRow,
   puuid: string,
 ) {
+  if (postGame?.puuid !== puuid || postGame.gameId !== match.gameId) return
   const records = getRepository()
     .getRecords({ puuid, ...recordScopeForMatch(match) })
     .filter((record) => record.gameId === match.gameId)
   broadcast(win, "match:records", { gameId: match.gameId, records })
 
-  const announced = announcedRecordKeys.get(match.gameId) ?? new Set<string>()
+  const announced = postGame.announced
   const newRecords = records.filter((record) => !announced.has(record.key))
   if (!newRecords.length) return
   for (const record of newRecords) announced.add(record.key)
-  announcedRecordKeys.set(match.gameId, announced)
 
   broadcast(win, "record:notification", {
     gameId: match.gameId,
@@ -748,7 +768,7 @@ function broadcastHeldRecords(
   })
 }
 
-const announcedRecordKeys = new Map<number, Set<string>>()
+let postGame: { puuid: string; gameId: number; announced: Set<string> } | undefined
 
 function getReviewService(win: BrowserWindow) {
   if (!reviewService) {
@@ -1051,8 +1071,18 @@ function resetTempoOverlayPosition(mainWindow: BrowserWindow) {
 const MINIMAP_DEBUG_OVERLAY_WIDTH = 430
 const MINIMAP_DEBUG_OVERLAY_HEIGHT = 800
 
+function minimapDebugEnabled() {
+  return MINIMAP_VISION_DEBUG_AVAILABLE &&
+    !collectionDisabled() &&
+    settingsStore.getMain("minimap-telemetry-enabled") !== false
+}
+
+function minimapOverlayEnabled() {
+  return minimapDebugEnabled() && settingsStore.getMain("minimap-vision-overlay-enabled") === true
+}
+
 function minimapVisionDebugStatus(): MinimapVisionDebugStatus {
-  if (!MINIMAP_VISION_DEBUG_AVAILABLE) {
+  if (!minimapOverlayEnabled()) {
     return { visible: false, locked: false }
   }
   return { visible: minimapVisionDebugRequestedVisible, locked: minimapVisionDebugLocked }
@@ -1151,10 +1181,7 @@ function createMinimapVisionDebugWindow(mainWindow: BrowserWindow) {
 }
 
 function setMinimapVisionDebugLocked(mainWindow: BrowserWindow, locked: boolean) {
-  if (!MINIMAP_VISION_DEBUG_AVAILABLE ||
-      settingsStore.getMain("minimap-vision-overlay-enabled") !== true) {
-    return minimapVisionDebugStatus()
-  }
+  if (!minimapOverlayEnabled()) return minimapVisionDebugStatus()
   const overlay = createMinimapVisionDebugWindow(mainWindow)
   minimapVisionDebugLocked = locked
   overlay.setIgnoreMouseEvents(locked, { forward: true })
@@ -1163,8 +1190,7 @@ function setMinimapVisionDebugLocked(mainWindow: BrowserWindow, locked: boolean)
 }
 
 function toggleMinimapVisionDebugOverlay(mainWindow: BrowserWindow) {
-  if (!MINIMAP_VISION_DEBUG_AVAILABLE ||
-      settingsStore.getMain("minimap-vision-overlay-enabled") !== true) {
+  if (!minimapOverlayEnabled()) {
     minimapVisionDebugRequestedVisible = false
     minimapVisionDebugWindow?.hide()
     return minimapVisionDebugStatus()
@@ -1183,10 +1209,7 @@ function toggleMinimapVisionDebugOverlay(mainWindow: BrowserWindow) {
 }
 
 function resetMinimapVisionDebugPosition(mainWindow: BrowserWindow) {
-  if (!MINIMAP_VISION_DEBUG_AVAILABLE ||
-      settingsStore.getMain("minimap-vision-overlay-enabled") !== true) {
-    return minimapVisionDebugStatus()
-  }
+  if (!minimapOverlayEnabled()) return minimapVisionDebugStatus()
   settingsStore.deleteMain("minimap-vision-overlay-position")
   const overlay = createMinimapVisionDebugWindow(mainWindow)
   const position = fittedMinimapVisionDebugPosition()
@@ -1251,8 +1274,9 @@ function minimapVisionHealthSnapshot(
 }
 
 function publishMinimapDebugFrame(event: MinimapDebugFrameEvent) {
-  // PNG encoding and IPC are intentionally bounded; the capture loop remains
-  // real-time while the overlay displays the latest available frame.
+  if (!minimapOverlayEnabled() || !minimapVisionDebugRequestedVisible ||
+      !activeGame || event.gameId !== liveSession.gameId) return
+  // Bound IPC while the capture loop continues at full cadence.
   const now = Date.now()
   if (now - lastMinimapDebugPublishAt < 333) return
   lastMinimapDebugPublishAt = now
@@ -1368,9 +1392,7 @@ function clearMinimapVisionDebugOverlay(mainWindow: BrowserWindow) {
 }
 
 function publishMinimapDebugHealth() {
-  if (!MINIMAP_VISION_DEBUG_AVAILABLE ||
-      !minimapVisionDebugRequestedVisible || !activeGame ||
-      settingsStore.getMain("minimap-vision-overlay-enabled") !== true) return
+  if (!minimapOverlayEnabled() || !minimapVisionDebugRequestedVisible || !activeGame) return
   const health = activeGame.minimapTelemetry.getHealth()
   latestMinimapVisionDebug = {
     ...latestMinimapVisionDebug,
@@ -1466,12 +1488,9 @@ function createMinimapIntegration(
       broadcast(win, "minimap:pathing-updated", gameId)
     },
     getDebugEnabled: () =>
-      MINIMAP_VISION_DEBUG_AVAILABLE &&
+      minimapDebugEnabled() &&
       settingsStore.getMain("minimap-vision-debug-enabled") === true,
-    getDebugOverlayEnabled: () =>
-      MINIMAP_VISION_DEBUG_AVAILABLE &&
-      settingsStore.getMain("minimap-vision-overlay-enabled") === true &&
-      minimapVisionDebugRequestedVisible,
+    getDebugOverlayEnabled: () => minimapOverlayEnabled() && minimapVisionDebugRequestedVisible,
     onDebugFrame: publishMinimapDebugFrame,
     debugDirectory: path.join(app.getPath("userData"), "Minimap Vision Debug"),
     getCalibrationHints: async () => {
@@ -1523,6 +1542,7 @@ function persistActiveGame(runtime: ActiveGameRuntime, force = false) {
   if (activeGame !== runtime || collectionDisabled() || liveSession.phase === "Idle") {
     return
   }
+  if (runtime.pendingJournal && !liveSession.gameId) return
   const now = Date.now()
   if (!force && now - runtime.lastJournalWriteAt < 10_000) return
   runtime.lastJournalWriteAt = now
@@ -1557,7 +1577,22 @@ function createActiveGameRuntime(win: BrowserWindow, ownerPuuid: string) {
     lastJournalWriteAt: 0,
   }
   activeGame = runtime
+  try {
+    runtime.pendingJournal = getActiveGames().get(ownerPuuid)
+  } catch (error) {
+    console.warn("Could not read active game journal:", (error as Error).message)
+  }
   return runtime
+}
+
+function confirmLiveMetadata(runtime: ActiveGameRuntime, current: LiveSession): LiveSession {
+  if (current.gameId) runtime.conflictingIdentity = false
+  if (!runtime.pendingJournal) return current
+  const saved = confirmedGameJournal(runtime.pendingJournal, runtime.ownerPuuid, current)
+  if (current.gameId || current.phase === "ChampSelect") runtime.pendingJournal = undefined
+  if (!saved) return current
+  runtime.lifecycle.restore(saved.lifecycle)
+  return mergeInProgressSessionMetadata(saved.session, current)
 }
 
 async function stopActiveGameRuntime(
@@ -1625,6 +1660,8 @@ function finalizeActiveGame(
     } catch (error) {
       console.warn(`Could not finalize active game capture: ${(error as Error).message}`)
     } finally {
+      runtime.pendingJournal = undefined
+      runtime.conflictingIdentity = false
       clearActiveGameJournal(runtime.ownerPuuid)
       if (activeGame === runtime) {
         runtime.lifecycle.finalized()
@@ -1654,6 +1691,7 @@ async function applyLifecycleEffect(
 ) {
   if (activeGame !== runtime) return
   if (effect.type === "clear_draft") {
+    runtime.pendingJournal = undefined
     assignedPositions.clear()
     clearActiveGameJournal(runtime.ownerPuuid)
     if (liveSession.phase === "ChampSelect") clearLiveSession(win)
@@ -1667,9 +1705,34 @@ async function applyLifecycleEffect(
   persistActiveGame(runtime, forceJournal)
 }
 
-function handleLcuPhase(win: BrowserWindow, phase: string) {
+function recheckLiveIdentity(win: BrowserWindow, runtime: ActiveGameRuntime) {
+  if (runtime.checkingIdentity) return
+  const check = refreshLiveSession(win, "InProgress").finally(() => {
+    if (runtime.checkingIdentity === check) runtime.checkingIdentity = undefined
+  })
+  runtime.checkingIdentity = check
+}
+
+function handleLcuPhase(win: BrowserWindow, phase: string, reconcile = false, reportedId?: number) {
   const runtime = activeGame
   if (!runtime) return
+  if (reportedId && liveSession.gameId && liveSession.gameId !== reportedId &&
+      phase !== "ChampSelect") {
+    // Ignore late terminal events. For a new game, pause writes while an
+    // authoritative HTTP read separates a real switch from a delayed event.
+    if (!["InProgress", "GameStart", "Reconnect"].includes(phase)) return
+    if (!runtime.conflictingIdentity) {
+      runtime.conflictingIdentity = true
+      trackMinimapTelemetry(runtime.minimapTelemetry.stop())
+    }
+    recheckLiveIdentity(win, runtime)
+    return
+  }
+  if (runtime.pendingJournal && liveSession.phase === "Idle" &&
+      ["None", "Lobby", "Matchmaking", "ReadyCheck", "EndOfGame"].includes(phase)) {
+    runtime.pendingJournal = undefined
+    clearActiveGameJournal(runtime.ownerPuuid)
+  }
   if (phase !== "ChampSelect" && phase !== "InProgress" && phase !== "GameStart") {
     // Invalidates metadata reads that began under a previous phase while Port
     // polling itself remains independent of LCU transport state.
@@ -1678,7 +1741,13 @@ function handleLcuPhase(win: BrowserWindow, phase: string) {
   const effect = runtime.lifecycle.observeLcuPhase(phase)
   void applyLifecycleEffect(win, runtime, effect, true)
   if (phase === "ChampSelect") void refreshLiveSession(win, "ChampSelect")
-  else if (phase === "InProgress" || phase === "GameStart") {
+  else if (phase === "Reconnect" && (reconcile || runtime.pendingJournal)) {
+    recheckLiveIdentity(win, runtime)
+  } else if (phase === "InProgress" || phase === "GameStart") {
+    if (runtime.conflictingIdentity || (reconcile && liveSession.phase === "InProgress" && liveSession.gameId)) {
+      recheckLiveIdentity(win, runtime)
+      return
+    }
     if (liveSession.phase !== "InProgress") {
       liveRevision += 1
       liveSession = liveSession.phase === "ChampSelect"
@@ -1694,31 +1763,13 @@ function handleLcuPhase(win: BrowserWindow, phase: string) {
       persistActiveGame(runtime, true)
       broadcastLive(win)
     }
-    if (needsInProgressMetadataRefresh(liveSession)) {
+    if (reconcile || needsInProgressMetadataRefresh(liveSession)) {
       void refreshLiveSession(win, "InProgress")
     }
     // Port 2999 is the first source available after the map spawns and is not
     // delayed behind LCU metadata or optional identity enrichment.
     void refreshLiveGameData(win)
   }
-}
-
-async function restoreActiveGameRuntime(win: BrowserWindow) {
-  if (activeGameRestore) return activeGameRestore
-  activeGameRestore = (async () => {
-    if (collectionDisabled()) return
-    const saved = getActiveGames().getLatest()
-    if (!saved) return
-    const runtime = await ensureActiveGameRuntime(win, saved.ownerPuuid)
-    runtime.lifecycle.restore(saved.lifecycle)
-    liveRevision += 1
-    liveSession = saved.session
-    trackMinimapTelemetry(runtime.minimapTelemetry.update(liveSession))
-    broadcastLive(win)
-    persistActiveGame(runtime, true)
-    void refreshLiveGameData(win)
-  })()
-  return activeGameRestore
 }
 
 async function startSession(
@@ -1740,6 +1791,7 @@ async function startSession(
     summoner = await client.request<Summoner>(
       "/lol-summoner/v1/current-summoner",
     )
+    if (!summoner?.puuid?.trim()) throw new Error("League sign-in is incomplete")
     if (!isCurrent()) {
       client.close()
       return
@@ -1793,11 +1845,13 @@ async function startSession(
     getLiveGameCaptures(),
     new MatchSourceRepository(getDatabase()),
     getMatchGradingService(),
+    () => isCurrent() && session?.client === client,
   )
   const challengeSync = new ChallengeSync(
     client,
     getChallenges(),
     summoner.puuid,
+    () => isCurrent() && session?.client === client,
   )
   const events = new LcuEventStream(credentials)
   const runtime = await ensureActiveGameRuntime(win, summoner.puuid)
@@ -1806,6 +1860,7 @@ async function startSession(
     return
   }
   runtime.lifecycle.observeLcuConnected()
+  if (postGame?.puuid !== summoner.puuid) postGame = undefined
 
   session = {
     credentials,
@@ -1817,6 +1872,15 @@ async function startSession(
     regionalRoute,
     platformId,
     timer: setInterval(() => void runSync(win), PERIODIC_SYNC_INTERVAL_MS),
+  }
+  // A profile change is the only time the offline pointer needs updating.
+  // Dashboard reads formerly rewrote the entire settings file per IPC call.
+  try {
+    if (settingsStore.getMain("last-puuid") !== summoner.puuid) {
+      settingsStore.setMain("last-puuid", summoner.puuid)
+    }
+  } catch {
+    console.warn("Unable to remember the current League profile for offline use")
   }
 
   events.on("end-of-game", (event: unknown) => {
@@ -1836,7 +1900,10 @@ async function startSession(
   events.on("game-start", (selections: unknown) => {
     broadcast(win, "game-start", selections)
   })
-  events.on("phase", (phase: string) => handleLcuPhase(win, phase))
+  events.on("phase", (phase: string, data: unknown) => {
+    if (activeGame !== runtime || session?.events !== events) return
+    handleLcuPhase(win, phase, false, gameIdFromLifecycleEvent(data))
+  })
   events.on("connected", () => {
     if (activeGame !== runtime || session?.events !== events) return
     runtime.lifecycle.observeLcuConnected()
@@ -1860,7 +1927,8 @@ async function startSession(
   // one-time cost: the direct-cutover predicate becomes false after rebuild.
   const riotApiKey = readRiotApiKey()
   if (getMatchGradingService().needsDirectCutover() && regionalRoute && riotApiKey) {
-    await startRiotHistoryBackfill(win, true)
+    const history = getRiotBackfills().get(summoner.puuid, regionalRoute)
+    await startRiotHistoryBackfill(win, restartHistoryForCutover(history), { syncOnComplete: false })
   } else if (regionalRoute && riotApiKey) {
     const history = getRiotBackfills().get(summoner.puuid, regionalRoute)
     // A normal disconnect persists "paused"; a process crash may leave the
@@ -1953,7 +2021,7 @@ async function refreshLiveSession(
   if (session !== lcuSession || activeGame !== runtime) return
   const revision = ++liveRevision
   try {
-    const next = await readLiveSession(
+    const fresh = await readLiveSession(
       lcuSession.client,
       phase,
       lcuSession.summoner.puuid,
@@ -1965,6 +2033,8 @@ async function refreshLiveSession(
     if (revision !== liveRevision || session !== lcuSession ||
         activeGame !== runtime) return
 
+    if (runtime.conflictingIdentity && !fresh.gameId) return
+    const next = confirmLiveMetadata(runtime, fresh)
     const effect = runtime.lifecycle.observeSession(phase, next.gameId)
     if (effect.type === "finalize") {
       await applyLifecycleEffect(win, runtime, effect)
@@ -2032,8 +2102,16 @@ async function refreshLiveSession(
  */
 async function refreshLiveGameData(win: BrowserWindow) {
   const runtime = activeGame
-  if (!runtime || liveGameReading || runtime.finalization) return
+  if (!runtime || liveGameReading || runtime.finalization || runtime.checkingIdentity) return
   const lifecycleStage = runtime.lifecycle.snapshot().stage
+  if (runtime.conflictingIdentity) {
+    const effect = runtime.lifecycle.observePortUnavailable()
+    if (effect.type !== "none") await applyLifecycleEffect(win, runtime, effect)
+    else if (lifecycleStage !== "ending" && session?.summoner.puuid === runtime.ownerPuuid) {
+      recheckLiveIdentity(win, runtime)
+    }
+    return
+  }
   const probingFromDraft = liveSession.phase === "ChampSelect" &&
     (lifecycleStage === "champ_select" || lifecycleStage === "launching" ||
       lifecycleStage === "suspended" || lifecycleStage === "tracking")
@@ -2051,7 +2129,7 @@ async function refreshLiveGameData(win: BrowserWindow) {
   const lcuSession = session?.summoner.puuid === runtime.ownerPuuid
     ? session
     : undefined
-  const metadataTask = startingPhase === "InProgress" &&
+  const metadataTask = startingPhase === "InProgress" && lifecycleStage !== "ending" &&
       needsInProgressMetadataRefresh(liveSession) && lcuSession
     ? readLiveSession(
         lcuSession.client,
@@ -2084,7 +2162,7 @@ async function refreshLiveGameData(win: BrowserWindow) {
             updatedAt: game.updatedAt,
           }
         }
-        game.analysis = liveTempoTracker.update(game)
+        game.analysis = liveTempoTracker.update(game, liveSession)
         const captureGameId = liveSession.gameId ?? expectedGameId
         if (captureGameId !== undefined) {
           getLiveGameCaptures().record(captureGameId, runtime.ownerPuuid, game)
@@ -2112,8 +2190,10 @@ async function refreshLiveGameData(win: BrowserWindow) {
       }
     }
 
-    const refreshed = await metadataTask
-    if (!refreshed || !stillCurrent()) return
+    const fresh = await metadataTask
+    if (!fresh || !stillCurrent() || session !== lcuSession ||
+        runtime.lifecycle.snapshot().stage === "ending") return
+    const refreshed = confirmLiveMetadata(runtime, fresh)
     const effect = runtime.lifecycle.observeSession("InProgress", refreshed.gameId)
     if (effect.type === "finalize") {
       await applyLifecycleEffect(win, runtime, effect)
@@ -2148,7 +2228,7 @@ function initialiseLiveSession(win: BrowserWindow): Promise<void> {
       )
       if (session !== lcuSession || activeGame !== runtime) return
       lcuSession.events.reconcilePhase(phase)
-      handleLcuPhase(win, phase)
+      handleLcuPhase(win, phase, true)
     } catch {
       // The client moves through transitional phases quickly; the event stream
       // will provide the next stable state.
@@ -2186,7 +2266,7 @@ async function catchFinishedGame(win: BrowserWindow) {
       if (session !== active || collectionDisabled()) return { inserted: 0 }
       await snapshotAccountProfile(win, active)
       if (session !== active || collectionDisabled()) return { inserted: 0 }
-      if (result.inserted > 0) await afterSync(win, active, result)
+      if (result.inserted || result.lobbies || result.graded) await afterSync(win, active, result)
 
       return result
     })
@@ -2242,6 +2322,7 @@ async function runSync(win: BrowserWindow) {
 async function startRiotHistoryBackfill(
   win: BrowserWindow,
   restart: boolean,
+  { syncOnComplete = true } = {},
 ) {
   if (collectionDisabled()) return
   const revision = ++riotBackfillRevision
@@ -2271,6 +2352,7 @@ async function startRiotHistoryBackfill(
   const controller = new AbortController()
   riotBackfillAbort = controller
   let announcedImported: number | undefined
+  let dataChanged = false
 
   const backfill = new RiotHistoryBackfill(
     apiKey,
@@ -2290,6 +2372,7 @@ async function startRiotHistoryBackfill(
         tagLine: active.summoner.tagLine,
       },
       onAccountResolved: (resolvedMatchPuuid) => {
+        if (revision !== riotBackfillRevision || session !== active) return
         saveRiotAccount(
           active.summoner,
           resolvedMatchPuuid,
@@ -2297,8 +2380,9 @@ async function startRiotHistoryBackfill(
           active.platformId ?? "",
         )
       },
+      onDataChanged: () => { dataChanged = true },
       onProgress: (state) => {
-        if (revision !== riotBackfillRevision) return
+        if (revision !== riotBackfillRevision || session !== active) return
         broadcast(win, "riot-history:updated", state)
         if (state.status === "complete") {
           getDataTrustService().recordSync(active.summoner.puuid, "riot_history", {
@@ -2317,22 +2401,20 @@ async function startRiotHistoryBackfill(
           })
           broadcast(win, "data-trust:updated")
         }
-        if (announcedImported === undefined) {
-          announcedImported = state.matchesImported
-          return
-        }
-
-        const imported = state.matchesImported - announcedImported
+        announcedImported ??= state.matchesImported
+        const imported = Math.max(0, state.matchesImported - announcedImported)
         // Import progress has its own lightweight event. Rebuilding every
         // dashboard chart after each ten-match batch made app startup look
         // like a refresh loop, so publish the heavier stats event once when
         // this import run settles.
-        if (imported > 0 && state.status !== "running") {
+        if ((dataChanged || imported > 0) && state.status !== "running") {
+          dataChanged = false
           announcedImported = state.matchesImported
           broadcast(win, "stats:updated", {
             inserted: imported,
             source: "riot-api",
           })
+          broadcast(win, "review:updated")
         }
       },
     },
@@ -2359,22 +2441,32 @@ async function startRiotHistoryBackfill(
 
   try {
     await task
-    if (completed && revision === riotBackfillRevision && session === active) {
-      await ensureRecallFrozen(win)
-    }
   } finally {
-    if (revision === riotBackfillRevision) {
-      riotBackfillAbort = undefined
-      riotBackfillTask = undefined
-    }
+    if (riotBackfillAbort === controller) riotBackfillAbort = undefined
+    if (riotBackfillTask === task) riotBackfillTask = undefined
+  }
+  // Run the same local scoreboard and timeline pass as initial sign-in.
+  // Match-V5 may have skipped a timeline that League can still supply.
+  if (syncOnComplete && completed && revision === riotBackfillRevision && session === active) {
+    await runSync(win)
   }
 }
 
-/** Tells the renderer what changed, and refreshes everything a game affects. */
-async function afterSync(
+// Post-game polling and a manual refresh can share one MatchSync result.
+// Publish it once, including the record notifications and backup decision.
+const finishedSyncTasks = new WeakMap<SyncResult, Promise<void>>()
+function afterSync(win: BrowserWindow, active: Session, result: SyncResult) {
+  const pending = finishedSyncTasks.get(result)
+  if (pending) return pending
+  const task = publishSyncResult(win, active, result)
+  finishedSyncTasks.set(result, task)
+  return task
+}
+
+async function publishSyncResult(
   win: BrowserWindow,
   active: Session,
-  result: { inserted: number },
+  result: SyncResult,
 ) {
   const isCurrent = () => !collectionDisabled() && session === active
   if (!isCurrent()) return
@@ -2382,14 +2474,7 @@ async function afterSync(
   const needsDirectCutover = getMatchGradingService().needsDirectCutover()
   const timelineTask = getTimelineService(win)
     .queueRecentMatches(active.summoner.puuid)
-  if (timelineTask) {
-    const trackedTimelineTask = trackDatabaseTask(timelineTask)
-    // During a recipe replacement, retained/source timelines need to be
-    // present before the immutable local reference is rebuilt. Normal syncs
-    // remain asynchronous after the cutover has completed.
-    if (needsDirectCutover) await trackedTimelineTask
-    if (!isCurrent()) return
-  }
+  const timelines = timelineTask && trackDatabaseTask(timelineTask)
   // A periodic/local sync may overlap the one-time full-history enrichment.
   // Do not let that race freeze a partially enriched reference.
   if (needsDirectCutover && riotBackfillTask) {
@@ -2407,17 +2492,19 @@ async function afterSync(
     // clearing the optional API key allows the retained/local-only fallback.
     cutoverEnrichmentComplete = enrichment?.status === "complete"
   }
-  if (cutoverEnrichmentComplete) await ensureRecallFrozen(win)
+  if (cutoverEnrichmentComplete) await ensureRecallFrozen(win, { active, timelines })
   if (!isCurrent()) return
 
-  if (result.inserted > 0) {
+  if (result.inserted || result.lobbies || result.graded) {
     broadcast(win, "stats:updated", result)
-
-    const [latest] = getRepository().getRecentMatches(
-      { puuid: active.summoner.puuid },
-      result.inserted,
-    )
+    if (!result.inserted) broadcast(win, "review:updated")
+  }
+  if (result.inserted > 0) {
+    const latest = result.postGameId
+      ? getRepository().getMatch(result.postGameId, active.summoner.puuid)
+      : undefined
     if (latest) {
+      postGame = { puuid: active.summoner.puuid, gameId: latest.gameId, announced: new Set() }
       broadcast(win, "match:recorded", latest)
       broadcastHeldRecords(win, latest, active.summoner.puuid)
       broadcast(win, "review:updated", latest.gameId)
@@ -2425,21 +2512,26 @@ async function afterSync(
     createDailyBackupIfNeeded(win)
   }
   getDataTrustService().recordSync(active.summoner.puuid, "league_client", {
-    success: true,
-    seen: result.inserted,
+    success: !result.historyUnavailable,
+    error: result.historyUnavailable ? "League match history is unavailable" : undefined,
+    seen: result.fetched,
     written: result.inserted,
   })
   // Challenges are synced after matches so a challenge failure can never cost
   // us a recorded game.
-  const challengeResult = await active.challengeSync.syncNow()
+  await refreshChallenges(win, active)
   if (!isCurrent()) return
-  if (challengeResult.changed > 0) {
-    broadcast(win, "challenges:updated", challengeResult)
-  }
-
   await snapshotProfile(win, active)
   if (!isCurrent()) return
   await snapshotRanked(win, active)
+}
+
+async function refreshChallenges(win: BrowserWindow, active: Session) {
+  const result = await active.challengeSync.syncNow()
+  if (session === active && !collectionDisabled() && result.changed > 0) {
+    broadcast(win, "challenges:updated", result)
+  }
+  return result
 }
 
 /** Refreshes mutable LCU identity fields without allowing a stale session to write. */
@@ -2597,10 +2689,7 @@ function requireSession() {
  * when the League client is closed.
  */
 function currentPuuid(): string | undefined {
-  if (session) {
-    settingsStore.setMain("last-puuid", session.summoner.puuid)
-    return session.summoner.puuid
-  }
+  if (session) return session.summoner.puuid
   if (activeGame) return activeGame.ownerPuuid
   return settingsStore.getMain("last-puuid")
 }
@@ -2625,7 +2714,7 @@ function readPinned(): number[] {
 }
 
 function storedChampionCatalog(): ChampionCatalogEntry[] {
-  return mergeChampionCatalog(settingsStore.getMain("champion-catalog"))
+  return offlineChampionCatalog(settingsStore.getMain("champion-catalog"))
 }
 
 function rememberChampionCatalog(fetched: unknown): ChampionCatalogEntry[] {
@@ -2639,19 +2728,11 @@ function rememberChampionCatalog(fetched: unknown): ChampionCatalogEntry[] {
 async function loadChampionCatalog(): Promise<ChampionCatalogEntry[]> {
   const stored = storedChampionCatalog()
   championNames = new Map(stored.map((champion) => [champion.id, champion.name]))
-  if (!session) return stored
-
-  try {
-    const fetched = await session.client.request<ChampionCatalogEntry[]>(
-      `/lol-champions/v1/inventories/${session.summoner.summonerId}/champions-minimal`,
-    )
-    // Keep every positive-id entry the client returned. Hidden entries do not
-    // belong in picker UIs, but remembering their names prevents an imported
-    // match from ever regressing to a raw "Champion 123" label.
-    return rememberChampionCatalog(fetched)
-  } catch {
-    return stored
-  }
+  const active = session
+  if (!active) return stored
+  const fetched = await readChampionCatalog(active.client, active.summoner.summonerId)
+  if (session !== active || !fetched.length) return stored
+  return rememberChampionCatalog(fetched)
 }
 
 /** Champion names for recommendations, online or offline. */
@@ -2698,6 +2779,7 @@ function registerRecoveryIpc(win: BrowserWindow) {
   })
 
   ipcMain.handle("recovery:backup:restore", async (_event, id: unknown) => {
+    if (startupState.kind === "restoring") throw new Error("A restore is already in progress")
     if (typeof id !== "string" || id.length > 240) throw new Error("Invalid backup selection")
     const sourcePath = id === "external"
       ? externalSelection
@@ -2758,11 +2840,9 @@ function registerRecoveryIpc(win: BrowserWindow) {
 
 function registerIpc(win: BrowserWindow) {
   ipcMain.on("app-ready", () => {
-    void restoreActiveGameRuntime(win)
-      .catch((error) => {
-        console.warn(`Could not restore active game: ${(error as Error).message}`)
-      })
-      .finally(() => connectToLcu(win))
+    // A restart journal is dormant until the authenticated client confirms
+    // the same owner and game. Port 2999 alone cannot establish that link.
+    connectToLcu(win)
   })
   ipcMain.handle("tempo-overlay:status", () => tempoOverlayStatus())
   ipcMain.handle("tempo-overlay:toggle", () => toggleTempoOverlay(win))
@@ -2791,14 +2871,21 @@ function registerIpc(win: BrowserWindow) {
   ipcMain.handle("settings:launch-at-login:get", () =>
     settingsStore.getRenderer("launch-at-login"))
   ipcMain.handle("settings:launch-at-login:set", (_event, value: unknown) => {
+    const previous = settingsStore.getMain("launch-at-login") ?? true
     const enabled = settingsStore.setRenderer("launch-at-login", value) as boolean
-    configureLoginItem(enabled)
+    try {
+      configureLoginItem(enabled)
+    } catch (error) {
+      settingsStore.setMain("launch-at-login", previous)
+      throw error
+    }
     return enabled
   })
   ipcMain.handle("settings:minimap-telemetry:get", () =>
     settingsStore.getRenderer("minimap-telemetry-enabled") ?? true)
   ipcMain.handle("settings:minimap-telemetry:set", (_event, value: unknown) => {
     const enabled = settingsStore.setRenderer("minimap-telemetry-enabled", value) as boolean
+    if (!enabled) clearMinimapVisionDebugOverlay(win)
     if (activeGame) {
       trackMinimapTelemetry(activeGame.minimapTelemetry.update(liveSession))
     }
@@ -2810,6 +2897,7 @@ function registerIpc(win: BrowserWindow) {
   ipcMain.handle("settings:minimap-vision-debug:set", (_event, value: unknown) =>
   {
     if (!MINIMAP_VISION_DEBUG_AVAILABLE) return false
+    if (value === true && !minimapDebugEnabled()) return false
     const enabled = settingsStore.setRenderer("minimap-vision-debug-enabled", value) as boolean
     if (activeGame) {
       trackMinimapTelemetry(activeGame.minimapTelemetry.update(liveSession))
@@ -2821,6 +2909,7 @@ function registerIpc(win: BrowserWindow) {
     (settingsStore.getRenderer("minimap-vision-overlay-enabled") ?? false))
   ipcMain.handle("settings:minimap-vision-overlay:set", (_event, value: unknown) => {
     if (!MINIMAP_VISION_DEBUG_AVAILABLE) return false
+    if (value === true && !minimapDebugEnabled()) return false
     const enabled = settingsStore.setRenderer("minimap-vision-overlay-enabled", value) as boolean
     if (!enabled && (minimapVisionDebugRequestedVisible || latestMinimapVisionDebug.enabled)) {
       clearMinimapVisionDebugOverlay(win)
@@ -2876,15 +2965,21 @@ function registerIpc(win: BrowserWindow) {
     },
   })
 
-  ipcMain.handle("review:overview", () =>
-    getReviewService(win).overview(withPuuid().puuid),
-  )
+  ipcMain.handle("review:overview", async () => {
+    const puuid = withPuuid().puuid
+    const overview = getReviewService(win).overview(puuid)
+    if (!overview.latest) return overview
+    const scoreboard = await attachPlayerMasteries(puuid, overview.latest.scoreboard)
+    return { ...overview, latest: { ...overview.latest, scoreboard } }
+  })
   ipcMain.handle("review:jungle-pathing", (_event, rawGameId: unknown) => {
     const gameId = integer(rawGameId, "Game id")
-    return new MinimapTelemetryRepository(getDatabase()).getReview(
-      gameId,
-      withPuuid().puuid,
-    )
+    const service = new PostGamePathingAnalysisService(new MinimapTelemetryRepository(getDatabase()))
+    return service.reviewHistory(gameId, withPuuid().puuid, {
+      livePhase: liveSession.phase,
+      gameActive: !!activeGame && activeGame.lifecycle.snapshot().stage !== "idle",
+      collectionDisabled: collectionDisabled(),
+    })
   })
   ipcMain.handle("stats:champion-jungle-clears", (_event, rawChampionId: unknown) => {
     const championId = integer(rawChampionId, "Champion id")
@@ -2893,7 +2988,7 @@ function registerIpc(win: BrowserWindow) {
       championId,
     )
   })
-  ipcMain.handle("augments:owner-summary", (_event, rawAugmentId: unknown, rawChampionId: unknown) =>
+  ipcMain.handle("augments:owner-summary", (_event, rawAugmentId: unknown, rawChampionId: unknown, mode?: unknown) =>
     getParticipants().getOwnerAugmentSummaries(
       withPuuid().puuid,
       rawAugmentId === undefined || rawAugmentId === null
@@ -2902,13 +2997,15 @@ function registerIpc(win: BrowserWindow) {
       rawChampionId === undefined || rawChampionId === null
         ? undefined
         : integer(rawChampionId, "Champion id"),
+      mode === undefined ? undefined : oneOf(mode, ["arena", "mayhem"] as const, "Augment mode"),
     ),
   )
   ipcMain.handle("augments:cache-catalog", (_event, rawInput: unknown) => {
     if (!rawInput || typeof rawInput !== "object") {
       throw new Error("Augment catalog is invalid")
     }
-    const input = rawInput as { dataVersion?: unknown; entries?: unknown }
+    const input = rawInput as { dataVersion?: unknown; entries?: unknown; source?: unknown }
+    const source = oneOf(input.source ?? "communitydragon", ["league_client", "communitydragon"] as const, "Catalog source")
     const dataVersion = limitedString(input.dataVersion, "Data version", 40)
     if (!dataVersion || !Array.isArray(input.entries) || input.entries.length > 1_000) {
       throw new Error("Augment catalog is invalid")
@@ -2938,7 +3035,7 @@ function registerIpc(win: BrowserWindow) {
         iconPath,
       }
     })
-    return getParticipants().cacheAugmentCatalog(dataVersion, entries)
+    return getParticipants().cacheAugmentCatalog(dataVersion, entries, source)
   })
   ipcMain.handle("review:match", async (_event, rawGameId: unknown) => {
     const puuid = withPuuid().puuid
@@ -2991,7 +3088,7 @@ function registerIpc(win: BrowserWindow) {
       ))]
       const mode = oneOf(rawMode, [
         "sr_ranked_solo", "sr_ranked_flex", "sr_normal", "sr_quickplay",
-        "sr_swiftplay", "aram", "mayhem", "league_classic", "other",
+        "sr_swiftplay", "aram", "mayhem", "league_classic", "urf", "other",
       ] as const, "Mode")
       const objective = oneOf(rawObjective, [
         "best_overall", "recent_form", "challenges", "practice", "most_reliable",
@@ -3005,7 +3102,7 @@ function registerIpc(win: BrowserWindow) {
             readPinned().flatMap((id) => {
               const challenge = getChallenges().getById(id, puuid)
               if (!challenge) return []
-              const status = championStatusFor(challenge, championId)
+              const status = championStatusFor(challenge, championId, mode)
               return status && !status.completed ? [status.name] : []
             }),
           )
@@ -3013,17 +3110,7 @@ function registerIpc(win: BrowserWindow) {
             championId,
             championName: (await championNameFor(championId)) ?? `Champion ${championId}`,
             incompleteChallengeNames: statuses,
-            games: all.filter((match) => match.championId === championId).map((match) => ({
-              championId,
-              championName: "",
-              playedAt: match.playedAt,
-              win: match.win === 1,
-              kills: match.kills,
-              deaths: match.deaths,
-              assists: match.assists,
-              gradeScore: match.gradeScore,
-              recallScore: match.recallScore,
-            })),
+            games: all.filter((match) => match.championId === championId).map(recommendationGame),
           }
         }),
       )
@@ -3129,11 +3216,13 @@ function registerIpc(win: BrowserWindow) {
   })
 
   ipcMain.handle("riot-history:retry", () => {
+    if (!session?.regionalRoute || collectionDisabled() || !readRiotApiKey()) return false
     void startRiotHistoryBackfill(win, false)
     return true
   })
 
   ipcMain.handle("riot-history:reimport-details", () => {
+    if (!session?.regionalRoute || collectionDisabled() || !readRiotApiKey()) return false
     void startRiotHistoryBackfill(win, true)
     return true
   })
@@ -3141,19 +3230,25 @@ function registerIpc(win: BrowserWindow) {
   ipcMain.handle("lcu:status", () => ({
     connected: session !== undefined,
     summoner: session?.summoner ?? null,
+    ownerPuuid: currentPuuid(),
   }))
 
   ipcMain.handle("live:get", () => liveSession)
-  ipcMain.handle("minimap-telemetry:health", () =>
-    activeGame?.minimapTelemetry.getHealth() ?? {
-      state: "idle",
-      processedFrames: 0,
-      droppedFrames: 0,
-      averageProcessingMs: 0,
-    })
+  ipcMain.handle("minimap-telemetry:health", () => {
+    const health = activeGame?.minimapTelemetry.getHealth()
+    return {
+      state: health?.state ?? "idle",
+      eligibilityReason: health?.eligibilityReason,
+      processedFrames: health?.processedFrames ?? 0,
+      confirmedObservations: health?.confirmedObservations ?? 0,
+      calibrationFailureReason: health?.calibrationFailureReason,
+      nextRetryAt: health?.nextRetryAt,
+      visionWorkerState: health?.visionWorkerState,
+    }
+  })
 
-  ipcMain.handle("lcu:request", (_event, requestPath: string) =>
-    requireSession().client.request(requestPath),
+  ipcMain.handle("lcu:request", (_event, requestPath: unknown) =>
+    requireSession().client.request(leagueReadPath(requestPath)),
   )
 
   ipcMain.handle("stats:summary", (_event, filter: Partial<MatchQuery>) =>
@@ -3217,12 +3312,12 @@ function registerIpc(win: BrowserWindow) {
       const puuid = withPuuid().puuid
       const result = getRepository().listMatches(
         { ...query, puuid },
-        page,
-        pageSize,
+        integer(page, "Page"),
+        Math.min(100, integer(pageSize, "Page size")),
       )
       return {
         ...result,
-        rows: attachMatchCardDetails(puuid, result.rows),
+        rows: getRepository().refreshMatchCardLabels(attachMatchCardDetails(puuid, result.rows)),
       }
     },
   )
@@ -3263,8 +3358,9 @@ function registerIpc(win: BrowserWindow) {
 
   ipcMain.handle(
     "stats:rvi",
-    async (_event, filter: Partial<StatsFilter>, family: ModeFamily, scoringContext?: PerformanceScoringContext) => {
+    async (_event, filter: Partial<StatsFilter> & { gameId?: number }, family: ModeFamily, scoringContext?: PerformanceScoringContext) => {
       const scoped = withPuuid(filter)
+      if (scoped.gameId !== undefined) integer(scoped.gameId, "Game id")
       return runStableAnalysis({
         expectedIdentity: scoped.puuid,
         currentIdentity: currentPuuid,
@@ -3387,11 +3483,15 @@ function registerIpc(win: BrowserWindow) {
           ? (byId.get(goal.targetKey)?.currentValue ?? 0)
           : currentRankPoints(puuid, goal.targetKey)
 
-      const progress =
-        goal.targetValue <= 0 ? 1 : Math.min(1, current / goal.targetValue)
+      const progress = goal.kind === "challenge"
+        ? challengeGoalProgress(byId.get(goal.targetKey), goal.targetValue)
+        : goal.targetValue <= 0 ? 0 : Math.min(1, Math.max(0, current / goal.targetValue))
 
       // A goal reached is worth marking, so it stops being a to-do.
-      if (progress >= 1 && !goal.achievedAt) getGoals().markAchieved(goal.id)
+      if (progress >= 1 && !goal.achievedAt) {
+        goal.achievedAt = Date.now()
+        getGoals().markAchieved(goal.id, goal.achievedAt)
+      }
 
       return { ...goal, current, progress }
     })
@@ -3425,12 +3525,18 @@ function registerIpc(win: BrowserWindow) {
     return Object.fromEntries(championsNeededFor(all, championIds))
   })
 
+  ipcMain.handle("challenges:refresh", () => {
+    if (collectionDisabled()) throw new Error("Collection is paused")
+    return trackDatabaseTask(refreshChallenges(win, requireSession()))
+  })
+
   ipcMain.handle("challenges:pinned", () => readPinned())
 
   ipcMain.handle("challenges:pin", (_event, challengeId: number) => {
     const pinned = readPinned()
     if (!pinned.includes(challengeId)) {
       settingsStore.setMain("pinned-challenges", [...pinned, challengeId])
+      broadcast(win, "challenges:pins-updated")
     }
     return readPinned()
   })
@@ -3440,6 +3546,7 @@ function registerIpc(win: BrowserWindow) {
       "pinned-challenges",
       readPinned().filter((id) => id !== challengeId),
     )
+    broadcast(win, "challenges:pins-updated")
     return readPinned()
   })
 
@@ -3461,7 +3568,7 @@ function registerIpc(win: BrowserWindow) {
       return pinned
         .map((id) => repo.getById(id, puuid))
         .filter((challenge) => challenge !== undefined)
-        .map((challenge) => championStatusFor(challenge!, championId))
+        .map((challenge) => championStatusFor(challenge!, championId, liveSession.gameMode ?? liveSession.mode))
         .filter((status) => status !== undefined)
     },
   )
@@ -3499,7 +3606,7 @@ function registerIpc(win: BrowserWindow) {
   })
 
   ipcMain.handle("stats:sync", () => {
-    if (!session || collectionDisabled()) return { fetched: 0, inserted: 0 }
+    if (!session || collectionDisabled()) return { fetched: 0, inserted: 0, historyUnavailable: true }
     return runSync(win)
   })
 
@@ -3574,6 +3681,7 @@ function registerIpc(win: BrowserWindow) {
 
     if (response !== 1) return { deleted: 0 }
 
+    if (currentPuuid() !== puuid) throw new Error("League account changed during confirmation")
     const previousCollectionMode = settingsStore.getMain("collection-mode")
     const finishMaintenance = databaseWrites.beginMaintenance("clear-history")
     try {
@@ -3602,6 +3710,7 @@ function registerIpc(win: BrowserWindow) {
       if (settingsStore.getMain("last-puuid") === puuid) {
         settingsStore.deleteMain("last-puuid")
       }
+      broadcast(win, "lcu:status", { connected: false, summoner: null, ownerPuuid: null })
       broadcast(win, "stats:updated", { fetched: 0, inserted: 0 })
       broadcast(win, "performance-reference:updated", getMatchGradingService().referenceStatus())
       broadcast(win, "data-trust:updated")
@@ -3708,7 +3817,7 @@ async function main() {
   await app.whenReady()
 
   try {
-    const restored = getBackupManager().applyRestoreIntent(latestSchemaVersion)
+    const restored = getBackupManager().applyRestoreIntent(latestSchemaVersion, prepareRecoveryCandidate)
     if (restored) console.log("Restored the selected verified database backup")
   } catch (error) {
     startupRestoreError = (error as Error).message
@@ -3718,34 +3827,58 @@ async function main() {
     )
   }
 
-  const restoredSnapshot = restoreLatestUpdateSnapshot(
-    getDatabasePath(),
-    getDatabaseBackupDir(),
-  )
-  if (restoredSnapshot) {
-    console.log(`Restored database after update from ${restoredSnapshot}`)
+  let databaseFailure: unknown
+  try {
+    const restoredSnapshot = restoreLatestUpdateSnapshot(
+      getDatabasePath(),
+      getDatabaseBackupDir(),
+    )
+    if (restoredSnapshot) {
+      console.log(`Restored database after update from ${restoredSnapshot}`)
+    }
+    // Adoption must precede both database creation and electron-store.
+    adoptPreviousInstallData()
+  } catch (error) {
+    databaseFailure = error
   }
-
-  // Must run before the database is opened so a renamed install keeps its
-  // recorded games.
-  adoptPreviousInstallData()
-  // Constructing electron-store creates config.json, so it must happen only
-  // after the previous installation has had a chance to copy that file.
-  store = new Store()
-  settingsStore = new SettingsStore(store)
-  if (settingsStore.getMain("launch-at-login") === undefined) {
-    settingsStore.setMain("launch-at-login", true)
-  }
-  configureLoginItem(settingsStore.getMain("launch-at-login") !== false)
 
   // Open and validate persistent data before enabling normal application
   // services. A failure now becomes a first-class renderer state: the window
   // still opens, but no database-backed IPC or League collection starts.
-  let databaseFailure: unknown
-  try {
-    getRepository()
-  } catch (error) {
-    databaseFailure = error
+  if (databaseFailure === undefined) {
+    // A damaged profile can contain a collection opt-out and an encrypted
+    // key. Preserve the file and avoid starting collection with defaults.
+    try {
+      store = new Store()
+      settingsStore = new SettingsStore(store)
+      if (settingsStore.getMain("launch-at-login") === undefined) {
+        settingsStore.setMain("launch-at-login", true)
+      }
+    } catch {
+      const { response } = await dialog.showMessageBox({
+        type: "error",
+        title: "Recall could not open settings",
+        message: "Check that your settings file is readable and its folder allows changes.",
+        detail: `Your match history is preserved. No data collection has started.\n\n${path.join(app.getPath("userData"), "config.json")}`,
+        buttons: ["Retry", "Show folder and quit", "Quit"],
+        defaultId: 0,
+        cancelId: 2,
+      })
+      if (response === 0) app.relaunch()
+      else if (response === 1) await shell.openPath(app.getPath("userData"))
+      app.quit()
+      return
+    }
+    try {
+      configureLoginItem(settingsStore.getMain("launch-at-login") !== false)
+    } catch {
+      console.warn("Windows did not accept the start-at-login setting")
+    }
+    try {
+      getRepository()
+    } catch (error) {
+      databaseFailure = error
+    }
   }
 
   if (databaseFailure !== undefined) {
@@ -3767,6 +3900,10 @@ async function main() {
   // retry the work through the normal post-sync path.
   if (startupState.kind === "ready") {
     try {
+      if (!collectionDisabled()) {
+        new MinimapTelemetryRepository(getDatabase()).reconcileOrphanedCaptureSessions()
+        getActiveGames().clearCompleted()
+      }
       await ensureRecallFrozen()
     } catch (error) {
       startupMaintenanceError = error instanceof Error ? error.message : String(error)
@@ -3794,9 +3931,17 @@ async function main() {
 
   const updater = createUpdaterService({
     updater: autoUpdater,
-    isPackaged: app.isPackaged,
+    isPackaged: managesInstallation,
     publish: (status) => broadcast(win, "app:update-status", status),
-    beforeInstall: () => prepareShutdown(win, true),
+    beforeInstall: async () => {
+      if (shutdownPreparing || shutdownPrepared) throw new Error("Recall is already shutting down")
+      shutdownPreparing = prepareShutdown(win, true)
+      try {
+        await shutdownPreparing
+      } finally {
+        shutdownPreparing = undefined
+      }
+    },
     beginInstall: (version) => markUpdateInProgress(
       app.getPath("userData"),
       version,
@@ -3841,6 +3986,7 @@ async function main() {
   })
 
   app.on("will-quit", () => {
+    updater.stop()
     globalShortcut.unregister("Alt+T")
     screen.removeListener("display-removed", keepTempoOverlayOnScreen)
     screen.removeListener("display-metrics-changed", keepTempoOverlayOnScreen)

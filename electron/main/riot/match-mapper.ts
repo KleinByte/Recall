@@ -14,7 +14,7 @@ import type {
   TeamRow,
 } from "../matches/types.js"
 
-export const MATCH_V5_MAPPER_VERSION = 3
+export const MATCH_V5_MAPPER_VERSION = 4
 
 interface RiotPerks {
   styles?: {
@@ -212,12 +212,16 @@ function extendedMetrics(participant: RiotMatchParticipant) {
 
 function durationSeconds(info: NonNullable<RiotMatchDto["info"]>) {
   const duration = int(info.gameDuration)
+  const start = int(info.gameStartTimestamp)
+  const end = int(info.gameEndTimestamp)
+  const elapsed = start > 0 && end > start ? end - start : 0
   // Riot documented older Match-V5 records in milliseconds.
-  if (duration > 100_000) return Math.round(duration / 1_000)
+  if (duration > 100_000 || (elapsed > 0 && Math.abs(duration - elapsed) <= elapsed * .02)) {
+    return Math.round(duration / 1_000)
+  }
   if (duration > 0) return duration
 
-  const elapsed = int(info.gameEndTimestamp) - int(info.gameStartTimestamp)
-  return elapsed > 0 ? Math.round(elapsed / 1_000) : 0
+  return Math.round(elapsed / 1_000)
 }
 
 function durationQuality(
@@ -308,12 +312,14 @@ export function mapRiotMatch(
   participantPuuid = ownerPuuid,
 ): MappedRiotMatch | undefined {
   const info = dto.info
-  if (!info?.gameId || !info.participants?.length) return undefined
-
-  const mine = info.participants.find(
-    (participant) => participant.puuid === participantPuuid,
-  )
-  if (!mine) return undefined
+  if (!info?.gameId || !Number.isSafeInteger(info.gameId) || info.gameId <= 0 ||
+      !Array.isArray(info.participants) || !info.participants.length ||
+      !participantPuuid || info.participants.some((row) => !row)) return undefined
+  const owners = info.participants.filter((participant) => participant.puuid === participantPuuid)
+  if (owners.length !== 1) return undefined
+  const mine = owners[0]
+  const slots = info.participants.map((row, index) => int(row.participantId) || index + 1)
+  if (new Set(slots).size !== slots.length || slots.some((id) => id < 1)) return undefined
 
   const duration = durationSeconds(info)
   const game: LcuGame = {
@@ -395,7 +401,7 @@ export function mapRiotMatch(
       gameId: info.gameId!,
       participantPuuid: participant.puuid,
       puuid: ownerPuuid,
-      participantId: int(participant.participantId) || index + 1,
+      participantId: slots[index],
       teamId: int(participant.teamId),
       isPlayer: participant.puuid === participantPuuid ? 1 : 0,
       ...gradeCoreFacts,

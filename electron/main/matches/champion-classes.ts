@@ -1,5 +1,5 @@
 /**
- * Champion class tags bundled from Riot Data Dragon patch 16.15.1.
+ * Champion class tags bundled from Riot Data Dragon patch 16.24.1.
  *
  * Used as the offline fallback for champion-class-aware RVI scaling. The
  * live LCU champion catalog overrides these entries whenever it is available,
@@ -20,7 +20,7 @@ export const CHAMPION_CLASSES: ReadonlyMap<number, readonly ChampionClass[]> = n
   [7, ["assassin", "mage"]], // LeBlanc
   [8, ["mage", "fighter"]], // Vladimir
   [9, ["mage", "support"]], // Fiddlesticks
-  [10, ["mage", "marksman"]], // Kayle
+  [10, ["marksman", "mage"]], // Kayle
   [11, ["fighter", "assassin"]], // Master Yi
   [12, ["tank", "support"]], // Alistar
   [13, ["mage"]], // Ryze
@@ -181,67 +181,7 @@ export const CHAMPION_CLASSES: ReadonlyMap<number, readonly ChampionClass[]> = n
   [897, ["tank", "fighter"]], // K'Sante
   [901, ["marksman", "mage"]], // Smolder
   [902, ["support", "mage"]], // Milio
-  [904, ["fighter", "assassin"]], // Zaahen
+  [904, ["fighter"]], // Zaahen
   [910, ["mage", "support"]], // Hwei
   [950, ["assassin", "fighter"]], // Naafiri
-  [60001, ["mage", "support"]], // Annie
-  [60002, ["fighter", "tank"]], // Olaf
-  [60004, ["mage", "marksman"]], // Twisted Fate
-  [60009, ["mage", "support"]], // Fiddlesticks
-  [60010, ["mage", "marksman"]], // Kayle
-  [60011, ["fighter", "assassin"]], // Master Yi
-  [60012, ["tank", "support"]], // Alistar
-  [60013, ["mage"]], // Ryze
-  [60014, ["tank", "fighter"]], // Sion
-  [60015, ["marksman"]], // Sivir
-  [60016, ["support", "mage"]], // Soraka
-  [60017, ["marksman", "mage"]], // Teemo
-  [60018, ["marksman", "assassin"]], // Tristana
-  [60019, ["fighter", "tank"]], // Warwick
-  [60020, ["tank", "mage"]], // Nunu & Willump
-  [60021, ["marksman", "mage"]], // Miss Fortune
-  [60022, ["marksman", "support"]], // Ashe
-  [60023, ["fighter", "assassin"]], // Tryndamere
-  [60024, ["fighter"]], // Jax
-  [60025, ["support", "mage"]], // Morgana
-  [60026, ["support", "mage"]], // Zilean
-  [60027, ["tank", "mage"]], // Singed
-  [60028, ["assassin", "mage"]], // Evelynn
-  [60029, ["marksman", "assassin"]], // Twitch
-  [60030, ["mage"]], // Karthus
-  [60031, ["tank", "mage"]], // Cho'Gath
-  [60032, ["tank", "support"]], // Amumu
-  [60033, ["tank"]], // Rammus
-  [60034, ["mage", "support"]], // Anivia
-  [60035, ["assassin"]], // Shaco
-  [60036, ["tank", "fighter"]], // Dr. Mundo
-  [60037, ["support", "mage"]], // Sona
-  [60038, ["assassin", "mage"]], // Kassadin
-  [60040, ["support", "mage"]], // Janna
-  [60041, ["fighter"]], // Gangplank
-  [60042, ["marksman", "mage"]], // Corki
-  [60044, ["support", "tank"]], // Taric
-  [60045, ["mage"]], // Veigar
-  [60053, ["tank", "support"]], // Blitzcrank
-  [60054, ["tank", "mage"]], // Malphite
-  [60055, ["assassin", "mage"]], // Katarina
-  [60059, ["fighter", "tank"]], // Jarvan IV
-  [60062, ["fighter", "tank"]], // Wukong
-  [60063, ["mage", "support"]], // Brand
-  [60064, ["fighter", "assassin"]], // Lee Sin
-  [60067, ["marksman", "assassin"]], // Vayne
-  [60072, ["tank", "fighter"]], // Skarner
-  [60074, ["mage", "support"]], // Heimerdinger
-  [60075, ["fighter", "tank"]], // Nasus
-  [60076, ["assassin", "mage"]], // Nidalee
-  [60079, ["fighter", "mage"]], // Gragas
-  [60080, ["fighter", "assassin"]], // Pantheon
-  [60081, ["marksman", "mage"]], // Ezreal
-  [60086, ["fighter", "tank"]], // Garen
-  [60089, ["tank", "support"]], // Leona
-  [60090, ["mage"]], // Malzahar
-  [60096, ["marksman", "mage"]], // Kog'Maw
-  [60099, ["mage", "support"]], // Lux
-  [60103, ["mage", "assassin"]], // Ahri
-  [60117, ["support", "mage"]], // Lulu
 ])

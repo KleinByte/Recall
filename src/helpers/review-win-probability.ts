@@ -1,4 +1,5 @@
 import type { TimelineEvent, TimelineFrame, TimelineSummary } from "../types/review"
+import { hasTeamGold } from "./timeline-chart"
 
 export interface ReviewWinProbabilityPoint {
   timestamp: number
@@ -38,7 +39,7 @@ export function reviewWinProbability(summary: TimelineSummary) {
   let blueObjectives = 0
   let redObjectives = 0
 
-  return [...summary.frames]
+  return summary.frames.filter(hasTeamGold)
     .sort((left, right) => left.timestamp - right.timestamp)
     .map((frame) => {
       while (events[cursor] && events[cursor].timestamp <= frame.timestamp) {

@@ -112,4 +112,21 @@ describe("migrateLegacyUserData", () => {
     expect(result.migrated).toEqual([])
     expect(existsSync(path.join(currentDir, "stats.db"))).toBe(false)
   })
+
+  it("leaves a failed import retryable without attaching another generation's WAL", () => {
+    seedLegacy()
+    const wal = path.join(currentDir, "stats.db-wal")
+    writeFileSync(wal, "orphaned commits")
+    expect(() => migrateLegacyUserData(legacyDir, currentDir)).toThrow("needs recovery")
+    expect(readFileSync(wal, "utf8")).toBe("orphaned commits")
+    expect(existsSync(path.join(currentDir, "stats.db"))).toBe(false)
+    expect(readFileSync(path.join(legacyDir, "stats.db"), "utf8")).toBe("recorded-history")
+  })
+
+  it("surfaces import failures so startup cannot create a blank replacement", () => {
+    seedLegacy()
+    mkdirSync(path.join(legacyDir, "stats.db-wal"))
+    expect(() => migrateLegacyUserData(legacyDir, currentDir)).toThrow()
+    expect(existsSync(path.join(currentDir, "stats.db"))).toBe(false)
+  })
 })

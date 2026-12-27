@@ -99,14 +99,18 @@ export class GameLifecycleCoordinator {
 
   restore(snapshot: GameLifecycleSnapshot) {
     const interruptedFinalization = snapshot.stage === "finalizing"
+    const stage = interruptedFinalization
+      ? "ending"
+      : ACTIVE_STAGES.has(snapshot.stage) ? "suspended" : snapshot.stage
     this.current = {
       ...snapshot,
       // A process restart cannot prove the old loopback feed is still alive.
       portAvailable: false,
-      stage: interruptedFinalization
-        ? "ending"
-        : ACTIVE_STAGES.has(snapshot.stage) ? "suspended" : snapshot.stage,
-      suspendedAt: snapshot.suspendedAt ?? Date.now(),
+      // Older journals can carry the previous match's final Port poll.
+      lastPortSeenAt: snapshot.startedAt !== undefined && snapshot.lastPortSeenAt !== undefined &&
+          snapshot.lastPortSeenAt < snapshot.startedAt ? undefined : snapshot.lastPortSeenAt,
+      stage,
+      suspendedAt: stage === "suspended" ? snapshot.suspendedAt ?? Date.now() : undefined,
       terminalCandidateAt: interruptedFinalization
         ? snapshot.terminalCandidateAt ?? Date.now()
         : snapshot.terminalCandidateAt,
@@ -316,7 +320,6 @@ export class GameLifecycleCoordinator {
       lcuPhase: this.current.lcuPhase,
       portAvailable: false,
       lastLcuSeenAt: this.current.lastLcuSeenAt,
-      lastPortSeenAt: this.current.lastPortSeenAt,
       startedAt: undefined,
       trackingStartedAt: undefined,
       suspendedAt: undefined,

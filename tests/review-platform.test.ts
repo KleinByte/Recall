@@ -50,6 +50,23 @@ describe("review sessions", () => {
     const [session] = buildSessions(rows)
     expect(session.trend).toBe("improved")
     expect(session.trendDelta).toBeCloseTo(.3)
+    expect(session.trendUnit).toBe("normal_score")
+  })
+
+  it("reports session changes in Recall points, keeping legacy and interrupted games out", () => {
+    const rows = [40, 60, 55, 65].map((recallScore, i) => ({
+      ...match(i + 1, i * 2_000_000, 1_800, 3 - i), recallScore,
+    }))
+    const [session] = buildSessions([...rows, match(5, 8_000_000, 1_800, -2),
+      { ...match(6, 10_000_000), endedInEarlySurrender: 1, recallScore: 0 },
+      { ...match(7, 12_000_000), durationQuality: "inconsistent", recallScore: 5 },
+    ])
+    expect(session).toMatchObject({ games: 5, trend: "improved", trendUnit: "recall_score", trendDelta: 10 })
+    expect(session.matches).toHaveLength(7)
+    expect(session.champions).toHaveLength(5)
+    expect(session.bestMatch?.gameId).toBe(4)
+    expect(session.lowestMatch?.gameId).toBe(1)
+    expect(buildSessions([...rows.slice(0, 3), match(4, 6_000_000)])[0].trend).toBeUndefined()
   })
 })
 

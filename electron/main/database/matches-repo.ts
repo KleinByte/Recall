@@ -2,11 +2,14 @@ import type { Database, Statement } from "better-sqlite3"
 import type {
   MatchRow,
   ModeFamily,
+  ParticipantRow,
   PerformanceLabel,
   TrackedMode,
 } from "../matches/types.js"
 import type { StyleAverages } from "../matches/style.js"
-import { LABEL_EVALUATOR_VERSION } from "../matches/labels.js"
+import { evaluateMatchLabels, LABEL_EVALUATOR_VERSION } from "../matches/labels.js"
+import { optionalMetric } from "../matches/rvi-summary.js"
+import { TimelineRepository } from "./timeline-repo.js"
 import {
   evaluateRecords,
   type PersonalRecord,
@@ -17,10 +20,14 @@ import type { CompactTimeline } from "../riot/timeline-mapper.js"
 import {
   LEAGUE_CLASSIC_QUEUE_IDS,
   PERSONAL_RECORD_RIFT_QUEUE_IDS,
+  RANKED_CLASSIC_QUEUE_ID,
 } from "../matches/eligibility.js"
 import { MAX_ANALYTIC_MATCH_DURATION_SECS } from "../../../src/helpers/time-contract-core.js"
 import { CANONICAL_GRADE_STORAGE_PARTITION } from "../matches/match-grade-recipe.js"
-import { getCompatibleGradeRecipeSelection } from "./grade-recipe-selection.js"
+import {
+  getCompatibleGradeRecipeSelection,
+  getCompatibleRviRecipeSelection,
+} from "./grade-recipe-selection.js"
 
 export interface StatsFilter {
   puuid: string
@@ -403,6 +410,18 @@ const insertSql = (columns: readonly string[]) => `
   VALUES (${columns.map(() => "?").join(", ")})
 `
 
+// Recalculate both cached rates from the same totals and denominator as the
+// stored match. An overlapping import can change the duration independently
+// of the original scoreboard. Older databases may already have stale caches.
+const durationAndRatesSql = `
+  (duration_secs, cs_per_min, gold_per_min) = (
+    SELECT seconds,
+           CASE WHEN seconds > 0 THEN (total_minions_killed + neutral_minions) * 60.0 / seconds ELSE cs_per_min END,
+           CASE WHEN seconds > 0 THEN gold_earned * 60.0 / seconds ELSE gold_per_min END
+    FROM (SELECT COALESCE(?, matches.duration_secs) AS seconds)
+  )
+`
+
 function toValues(row: MatchRow) {
   return [
     row.gameId,
@@ -485,6 +504,7 @@ export class MatchesRepository {
       "map_id", "game_type", "game_end_timestamp", "end_of_game_result",
       "owner_eligible_for_progression", "duration_secs", "duration_quality", "resolved_position",
       "position_resolver_version", "queue_name", "riot_match_id",
+      "total_minions_killed", "neutral_minions", "gold_earned", "cs_per_min", "gold_per_min",
     ]
     if (!enrichmentColumns.every((column) => available.has(column))) return
     this.enrichStatement = db.prepare(`
@@ -494,9 +514,7 @@ export class MatchesRepository {
         game_end_timestamp = COALESCE(?, game_end_timestamp),
         end_of_game_result = COALESCE(?, end_of_game_result),
         owner_eligible_for_progression = COALESCE(?, owner_eligible_for_progression),
-        duration_secs = CASE
-          WHEN ? IS NOT NULL THEN ?
-          ELSE duration_secs END,
+        ${durationAndRatesSql},
         duration_quality = CASE
           WHEN ? IS NOT NULL THEN COALESCE(?, duration_quality)
           WHEN ? = 'verified' OR duration_quality IS NULL THEN COALESCE(?, duration_quality)
@@ -532,14 +550,14 @@ export class MatchesRepository {
         inserted += this.insertStatement.run(
           this.insertColumnIndexes.map((index) => values[index]),
         ).changes
+        const replacementDuration = row.riotMatchId != null ? row.durationSecs : null
         this.enrichStatement?.run(
           row.mapId ?? null,
           row.gameType ?? null,
           row.gameEndTimestamp ?? null,
           row.endOfGameResult ?? null,
           row.ownerEligibleForProgression ?? null,
-          row.riotMatchId ?? null,
-          row.durationSecs,
+          replacementDuration,
           row.riotMatchId ?? null,
           row.durationQuality ?? null,
           row.durationQuality ?? null,
@@ -575,6 +593,40 @@ export class MatchesRepository {
       .prepare("SELECT * FROM matches WHERE game_id = ? AND puuid = ?")
       .get(gameId, puuid) as Record<string, never> | undefined
     return row ? toMatchRow(row, gradeRecipeVisibility(this.db)) : undefined
+  }
+
+  hasPendingGrade(gameId: number, puuid: string): boolean {
+    return Boolean(this.db.prepare(
+      "SELECT 1 FROM pending_match_grades WHERE game_id = ? AND puuid = ?",
+    ).get(gameId, puuid))
+  }
+
+  /** A prior attempt is sufficient unless the lobby or timeline changed. */
+  missingLobbyGrades(puuid: string, completeLobbyIds: number[]): number[] {
+    if (!completeLobbyIds.length) return []
+    const selected = getCompatibleGradeRecipeSelection(this.db)
+    if (!selected || !getCompatibleRviRecipeSelection(this.db, selected)) return []
+    // Drive both primary-key lookups from the short client window. A mode
+    // filter plus IN here makes SQLite scan the owner's full mode history.
+    const requested = [...new Set(completeLobbyIds)]
+    const rows = this.db.prepare(`
+      WITH requested(game_id) AS (VALUES ${requested.map(() => "(?)").join(", ")})
+      SELECT m.game_id AS gameId FROM requested
+      JOIN matches m ON m.game_id = requested.game_id AND m.puuid = ?
+      WHERE m.is_matched = 1 AND m.mode_family IN ('sr', 'aram', 'classic')
+        AND (
+          EXISTS (
+            SELECT 1 FROM pending_match_grades p
+            WHERE p.game_id = m.game_id AND p.puuid = m.puuid
+          ) OR NOT EXISTS (
+            SELECT 1 FROM match_grade_attempts a
+            WHERE a.game_id = m.game_id AND a.puuid = m.puuid
+              AND a.algorithm_version = ? AND a.recipe_id = ?
+              AND a.grade_status <> 'incomplete_lobby'
+          )
+        )
+    `).all(...requested, puuid, selected.algorithmVersion, selected.recipeId) as { gameId: number }[]
+    return rows.map((row) => row.gameId)
   }
 
   /**
@@ -619,12 +671,12 @@ export class MatchesRepository {
         quality = "verified"
       }
       this.db.prepare(`
-        UPDATE matches SET duration_secs = ?, duration_quality = ?
+        UPDATE matches SET ${durationAndRatesSql}, duration_quality = ?
         WHERE game_id = ? AND puuid = ?
       `).run(duration, quality, gameId, puuid)
       return quality
     })
-    return reconcile()
+    return reconcile.immediate()
   }
 
   setRiotMatchId(gameId: number, puuid: string, riotMatchId: string) {
@@ -673,6 +725,46 @@ export class MatchesRepository {
       ).run(gameId, puuid, evaluatorVersion, now)
     })
     mark()
+  }
+
+  /** Re-evaluate against the same authoritative timeline used by grading.
+   * A detail retry can arrive after either source has already supplied it. */
+  refreshPerformanceLabels(match: MatchRow, participants: ParticipantRow[]) {
+    const player = participants.find((row) => row.isPlayer === 1)
+    if (!player) return []
+    const timeline = match.modeFamily === "sr" || match.modeFamily === "classic"
+      ? new TimelineRepository(this.db).selected(match.gameId, match.puuid)?.summary
+      : undefined
+    const labels = evaluateMatchLabels({
+      match, player, participants, timeline,
+    })
+    this.replacePerformanceLabels(match.gameId, match.puuid, labels)
+    return labels
+  }
+
+  /** Upgrade only visible cards, reusing the scoreboards loaded for the page. */
+  refreshMatchCardLabels<T extends MatchRow & { participants: ParticipantRow[] }>(cards: T[]): T[] {
+    if (!cards.length) return cards
+    const stale = this.db.prepare(
+      `SELECT card.key AS pageIndex FROM json_each(?) card
+       WHERE NOT EXISTS (
+         SELECT 1 FROM match_label_evaluations e
+         WHERE e.game_id = json_extract(card.value, '$.gameId')
+           AND e.puuid = json_extract(card.value, '$.puuid')
+           AND e.evaluator_version >= ?
+       )`,
+    ).all(JSON.stringify(cards.map(({ gameId, puuid }) => ({ gameId, puuid }))),
+      LABEL_EVALUATOR_VERSION) as Array<{ pageIndex: number }>
+    if (!stale.length) return cards
+    const updated = cards.slice()
+    this.db.transaction(() => {
+      for (const { pageIndex } of stale) {
+        const card = cards[pageIndex]
+        const labels = this.refreshPerformanceLabels(card, card.participants)
+        updated[pageIndex] = { ...card, labelNames: labels.length ? labels.map((label) => label.name) : undefined }
+      }
+    }).immediate()
+    return updated
   }
 
   replacePerformanceLabels(
@@ -737,9 +829,9 @@ export class MatchesRepository {
       `SELECT label_id AS id, name, category, polarity, tooltip,
               evidence_json AS evidenceJson, source, confidence, priority
        FROM match_performance_labels
-       WHERE game_id = ? AND puuid = ?
+       WHERE game_id = ? AND puuid = ? AND evaluator_version = ?
        ORDER BY priority DESC, label_id`,
-    ).all(gameId, puuid) as Array<Omit<PerformanceLabel, "evidence"> & {
+    ).all(gameId, puuid, LABEL_EVALUATOR_VERSION) as Array<Omit<PerformanceLabel, "evidence"> & {
       evidenceJson: string
     }>
 
@@ -1190,12 +1282,15 @@ export class MatchesRepository {
     const limit = window.limit ?? -1
     const offset = window.offset ?? 0
 
-    // Guards a zero divisor rather than returning null and poisoning the row.
+    // Each rate uses its own observed denominator. SQLite AVG ignores missing
+    // rates, so an invalid duration cannot inflate the other games' pace.
     const ratio = (part: string, whole: string) =>
       `CASE WHEN (${whole}) > 0 THEN (${part}) * 1.0 / (${whole}) ELSE 0 END`
 
     const perMinute = (column: string) =>
-      `${column} * 60.0 / MAX(1, duration_secs)`
+      `CASE WHEN duration_secs BETWEEN 1 AND ${MAX_ANALYTIC_MATCH_DURATION_SECS}
+          AND COALESCE(duration_quality, 'legacy') NOT IN ('invalid', 'inconsistent')
+        THEN (${column}) * 60.0 / duration_secs END`
 
     const row = this.db
       .prepare(
@@ -1222,8 +1317,8 @@ export class MatchesRepository {
            COALESCE(AVG(${perMinute("vision_score")}), 0)        AS visionPerMin,
            COALESCE(AVG(${perMinute("time_ccing_others")}), 0)   AS ccPerMin,
            COALESCE(AVG(${perMinute("damage_to_champions")}), 0) AS damagePerMin,
-           COALESCE(AVG(gold_per_min), 0)   AS goldPerMin,
-           COALESCE(AVG(cs_per_min), 0)     AS csPerMin,
+           COALESCE(AVG(${perMinute("gold_earned")}), 0) AS goldPerMin,
+           COALESCE(AVG(${perMinute("total_minions_killed + neutral_minions")}), 0) AS csPerMin,
            COALESCE(AVG(deaths), 0)         AS avgDeaths,
            COALESCE(AVG(largest_killing_spree), 0) AS avgLargestSpree,
            COALESCE(SUM(double_kills), 0)   AS doubleKills,
@@ -1333,6 +1428,7 @@ export class MatchesRepository {
                     FROM match_performance_labels mpl
                     WHERE mpl.game_id = matches.game_id
                       AND mpl.puuid = matches.puuid
+                      AND mpl.evaluator_version = ${LABEL_EVALUATOR_VERSION}
                     ORDER BY mpl.priority DESC, mpl.label_id
                     LIMIT 6
                   )
@@ -1371,7 +1467,9 @@ export class MatchesRepository {
     )
     if (!matches.length) return []
 
-    const gameIds = new Set(matches.map((match) => match.gameId))
+    // Filter before SQLite hands the main process large JSON payloads. A
+    // single-mode review should never deserialize every mode in a career.
+    const gameIds = JSON.stringify(matches.map((match) => match.gameId))
     const participants = this.recordParticipants(filter.puuid, gameIds)
     const byGame = new Map<number, RecordParticipant[]>()
     for (const participant of participants) {
@@ -1396,7 +1494,7 @@ export class MatchesRepository {
     return evaluateRecords(contexts)
   }
 
-  private recordParticipants(puuid: string, gameIds: ReadonlySet<number>) {
+  private recordParticipants(puuid: string, gameIds: string) {
     const rows = this.db.prepare(
       `SELECT game_id AS gameId, participant_id AS participantId,
               team_id AS teamId, is_player AS isPlayer, kills, deaths,
@@ -1404,12 +1502,19 @@ export class MatchesRepository {
               damage_to_champions AS damageToChampions,
               damage_objectives AS damageObjectives, role, lane,
               assigned_position AS assignedPosition,
+              match_v5_team_position AS matchV5TeamPosition,
+              match_v5_individual_position AS matchV5IndividualPosition,
+              lcu_lane AS lcuLane, lcu_role AS lcuRole,
+              spell1_id AS spell1Id, spell2_id AS spell2Id,
+              resolved_position AS resolvedPosition, position_resolver_version AS positionResolverVersion,
               longest_time_living AS longestTimeLiving,
               total_heal_on_teammates AS totalHealOnTeammates,
+              total_heals_on_teammates AS totalHealsOnTeammates,
+              total_damage_shielded_on_teammates AS totalDamageShieldedOnTeammates,
               extended_metrics_json AS extendedMetricsJson
        FROM match_participants
-       WHERE puuid = ?`,
-    ).all(puuid) as Array<{
+       WHERE puuid = ? AND game_id IN (SELECT value FROM json_each(?))`,
+    ).all(puuid, gameIds) as Array<{
       gameId: number
       participantId: number
       teamId: number
@@ -1423,15 +1528,24 @@ export class MatchesRepository {
       role?: string
       lane?: string
       assignedPosition?: string
+      matchV5TeamPosition: string | null
+      matchV5IndividualPosition: string | null
+      lcuLane: string | null
+      lcuRole: string | null
+      spell1Id: number
+      spell2Id: number
+      resolvedPosition: string | null
+      positionResolverVersion: number | null
       longestTimeLiving: number
       totalHealOnTeammates: number
+      totalHealsOnTeammates: number | null
+      totalDamageShieldedOnTeammates: number | null
       extendedMetricsJson: string
     }>
 
-    return rows.flatMap((entry) => {
-      if (!gameIds.has(entry.gameId)) return []
+    return rows.map((entry) => {
       const extendedMetrics = parseMetrics(entry.extendedMetricsJson)
-      return [{
+      return {
         gameId: entry.gameId,
         row: {
           participantId: entry.participantId,
@@ -1446,30 +1560,35 @@ export class MatchesRepository {
           role: entry.role ?? undefined,
           lane: entry.lane ?? undefined,
           assignedPosition: entry.assignedPosition ?? undefined,
+          matchV5TeamPosition: entry.matchV5TeamPosition,
+          matchV5IndividualPosition: entry.matchV5IndividualPosition,
+          lcuLane: entry.lcuLane,
+          lcuRole: entry.lcuRole,
+          spell1Id: entry.spell1Id,
+          spell2Id: entry.spell2Id,
+          resolvedPosition: entry.resolvedPosition ?? undefined,
+          positionResolverVersion: entry.positionResolverVersion ?? undefined,
           longestTimeLiving: entry.longestTimeLiving,
-          totalHealOnTeammates: entry.totalHealOnTeammates ||
-            metricNumber(extendedMetrics, "totalHealsOnTeammates"),
-          totalDamageShieldedOnTeammates: metricNumber(
-            extendedMetrics,
-            "totalDamageShieldedOnTeammates",
-          ),
+          totalHealOnTeammates: optionalMetric(entry.totalHealsOnTeammates, extendedMetrics,
+            "totalHealsOnTeammates") ?? entry.totalHealOnTeammates,
+          totalDamageShieldedOnTeammates: optionalMetric(entry.totalDamageShieldedOnTeammates,
+            extendedMetrics, "totalDamageShieldedOnTeammates") ?? 0,
           objectivesStolen: metricNumber(extendedMetrics, "objectivesStolen"),
           turretPlatesTaken: metricNumber(extendedMetrics, "challenge.turretPlatesTaken"),
           extendedMetrics,
         },
-      }]
+      }
     })
   }
 
-  private recordTimelines(puuid: string, gameIds: ReadonlySet<number>) {
+  private recordTimelines(puuid: string, gameIds: string) {
     const rows = this.db.prepare(
       `SELECT game_id AS gameId, data_json AS dataJson
        FROM selected_match_timelines
-       WHERE puuid = ?`,
-    ).all(puuid) as Array<{ gameId: number; dataJson: string }>
+       WHERE puuid = ? AND game_id IN (SELECT value FROM json_each(?))`,
+    ).all(puuid, gameIds) as Array<{ gameId: number; dataJson: string }>
     const result = new Map<number, CompactTimeline>()
     for (const row of rows) {
-      if (!gameIds.has(row.gameId)) continue
       try {
         result.set(row.gameId, JSON.parse(row.dataJson) as CompactTimeline)
       } catch {
@@ -1479,7 +1598,7 @@ export class MatchesRepository {
     return result
   }
 
-  private recordAugmentDetails(puuid: string, gameIds: ReadonlySet<number>) {
+  private recordAugmentDetails(puuid: string, gameIds: string) {
     const rows = this.db.prepare(
       `SELECT a.game_id AS gameId, COUNT(*) AS count,
               MIN(a.selected_at_ms) AS firstAtMs
@@ -1487,12 +1606,11 @@ export class MatchesRepository {
        JOIN match_participants p
          ON p.game_id = a.game_id AND p.puuid = a.puuid
         AND p.participant_id = a.participant_id
-       WHERE a.puuid = ? AND p.is_player = 1
+       WHERE a.puuid = ? AND p.is_player = 1 AND a.game_id IN (SELECT value FROM json_each(?))
        GROUP BY a.game_id`,
-    ).all(puuid) as Array<{ gameId: number; count: number; firstAtMs?: number }>
-    return new Map(rows.flatMap((row) => gameIds.has(row.gameId)
-      ? [[row.gameId, { count: row.count, firstAtMs: row.firstAtMs ?? undefined }] as const]
-      : []))
+    ).all(puuid, gameIds) as Array<{ gameId: number; count: number; firstAtMs?: number }>
+    return new Map(rows.map((row) =>
+      [row.gameId, { count: row.count, firstAtMs: row.firstAtMs ?? undefined }] as const))
   }
 
   /** Champions the player has actually played, for filter options. */
@@ -1607,7 +1725,8 @@ function buildQuery(query: MatchQuery, visibility: GradeRecipeVisibility) {
     params.push(...query.modes)
   }
 
-  if (query.rankedOnly) conditions.push("is_ranked = 1")
+  // Older releases unconditionally stored all Classic matches as unranked.
+  if (query.rankedOnly) conditions.push(`(is_ranked = 1 OR queue_id = ${RANKED_CLASSIC_QUEUE_ID})`)
 
   if (query.result === "win") conditions.push("win = 1")
   if (query.result === "loss") conditions.push("win = 0")
@@ -1871,7 +1990,7 @@ function toMatchRow(
       ? row.grade_reference_sample_count ?? undefined
       : undefined,
     modeFamily: row.mode_family,
-    isRanked: row.is_ranked,
+    isRanked: row.queue_id === RANKED_CLASSIC_QUEUE_ID ? 1 : row.is_ranked,
     lane: row.lane ?? undefined,
     role: row.role ?? undefined,
     assignedPosition: row.assigned_position ?? undefined,
@@ -1884,8 +2003,10 @@ function toMatchRow(
     turretKills: row.turret_kills,
     inhibitorKills: row.inhibitor_kills,
     firstBlood: row.first_blood,
-    csPerMin: row.cs_per_min,
-    goldPerMin: row.gold_per_min,
+    csPerMin: row.duration_secs > 0
+      ? (row.total_minions_killed + row.neutral_minions) * 60 / row.duration_secs : row.cs_per_min,
+    goldPerMin: row.duration_secs > 0
+      ? row.gold_earned * 60 / row.duration_secs : row.gold_per_min,
     queueName: row.queue_name ?? undefined,
     riotMatchId: row.riot_match_id ?? undefined,
     bookmarked: row.bookmarked === undefined ? undefined : row.bookmarked === 1,

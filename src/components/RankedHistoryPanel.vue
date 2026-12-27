@@ -8,6 +8,7 @@ import {
   seasonsWithRankedHistory,
 } from "../helpers/ranked-seasons"
 import { rankedQueueLabel } from "../helpers/ranked-queues"
+import { formatDisplayTime } from "../helpers/display-time"
 import type { RankedHistory } from "../types/stats"
 
 const props = withDefaults(defineProps<{
@@ -86,11 +87,11 @@ const periodLabel = computed(() => props.allowSeasonSelection
 )
 const historyMeta = computed(() => {
   if (!first.value) return `${periodLabel.value} · no readings`
-  const start = new Intl.DateTimeFormat(undefined, {
+  const start = formatDisplayTime(first.value.recordedAt, {
     month: "short",
     day: "numeric",
     year: "numeric",
-  }).format(new Date(first.value.recordedAt))
+  })
   return `${periodLabel.value} · since ${start}`
 })
 </script>

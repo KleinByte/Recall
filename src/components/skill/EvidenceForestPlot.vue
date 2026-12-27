@@ -14,6 +14,7 @@ import {
   buildPatternReviewGroups,
   defaultPatternReviewFilter,
   hasUsableInterval,
+  isClearPattern,
   patternReviewCounts,
   type PatternReviewFilter,
   type PatternReviewItem,
@@ -349,7 +350,7 @@ function panelPosition(value: number, scale: number) {
                 <span class="zero-line" aria-hidden="true" />
                 <span
                   class="interval-line"
-                  :class="{ clear: finding.interval!.low > 0 || finding.interval!.high < 0 }"
+                  :class="{ clear: isClearPattern(finding) }"
                   :style="{
                     left: `${panelPosition(finding.interval!.low * panel.multiplier, panel.scale)}%`,
                     width: `${Math.max(2, panelPosition(finding.interval!.high * panel.multiplier, panel.scale) - panelPosition(finding.interval!.low * panel.multiplier, panel.scale))}%`,

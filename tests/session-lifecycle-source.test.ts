@@ -42,7 +42,9 @@ describe("LCU session lifecycle source contract", () => {
     expect(postSync).toBeGreaterThan(afterAccount)
     expect(sync).toContain("if (collectionDisabled() || session !== active) return")
 
-    const after = body("async function afterSync(", "/** Refreshes mutable LCU identity")
+    const after = body("function afterSync(", "/** Refreshes mutable LCU identity")
+    expect(after).toContain("finishedSyncTasks.get(result)")
+    expect(after).toContain("finishedSyncTasks.set(result, task)")
     expect(after).toContain("const isCurrent = () => !collectionDisabled() && session === active")
 
     for (const name of ["snapshotRanked", "snapshotProfile"]) {

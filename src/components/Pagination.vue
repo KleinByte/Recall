@@ -21,7 +21,7 @@ const to = () => Math.min(props.total, props.page * props.pageSize)
 
 <template>
   <nav class="pagination" aria-label="Pagination">
-    <div class="range">
+    <div class="range" role="status">
       {{ from().toLocaleString() }}–{{ to().toLocaleString() }} of
       {{ total.toLocaleString() }}
     </div>

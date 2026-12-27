@@ -422,7 +422,9 @@ export function buildPerformanceProfile(
   if (aggregate.headline.score === null || aggregate.headline.confidence === null) return undefined
   const activeArms = activeVectorKeys(input.family, scoringContext)
 
-  const recentObservations = observations.slice(-PERFORMANCE_RECENT_GAMES)
+  const recentObservations = observations
+    .filter(({ recallScore }) => recallScore !== null)
+    .slice(-PERFORMANCE_RECENT_GAMES)
   const recent = scoringContext === "profile"
     ? aggregateRviProfile({
       recipeId,

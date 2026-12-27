@@ -9,6 +9,7 @@ import {
 import type { ChallengeRow } from "../types/stats"
 import {
   challengeCategoryLabel,
+  challengeChampionCountLabel,
   challengeGameModeLabel,
   challengeGameModes,
   challengeRemaining,
@@ -52,14 +53,7 @@ const isChampionList = computed(
   () => props.challenge.idListType === "CHAMPION",
 )
 
-const completedCount = computed(() => {
-  try {
-    const parsed = JSON.parse(props.challenge.completedIds) as unknown
-    return Array.isArray(parsed) ? parsed.length : 0
-  } catch {
-    return 0
-  }
-})
+const completedCount = computed(() => challengeChampionCountLabel(props.challenge))
 
 const detailId = computed(() => `challenge-details-${props.challenge.challengeId}`)
 const categoryLabel = computed(() => challengeCategoryLabel(props.challenge.category))
@@ -143,7 +137,7 @@ const memberStatus = (member: ChallengeRow) => {
           <span class="value">
             {{ formatDecimal(challenge.currentValue, 0) }}
             <span v-if="challenge.nextThreshold !== null" class="muted">
-              / {{ formatDecimal(challenge.nextThreshold, 0) }}
+              {{ challenge.isReverseDirection ? "→" : "/" }} {{ formatDecimal(challenge.nextThreshold, 0) }}
             </span>
           </span>
           <span v-if="!completed && remaining !== null" class="remaining">
@@ -225,13 +219,16 @@ const memberStatus = (member: ChallengeRow) => {
             <div class="milestone-value numeric">
               <strong>{{ formatDecimal(challenge.currentValue, 0) }}</strong>
               <span v-if="challenge.nextThreshold !== null">
-                / {{ formatDecimal(challenge.nextThreshold, 0) }}
+                {{ challenge.isReverseDirection ? "→" : "/" }} {{ formatDecimal(challenge.nextThreshold, 0) }}
               </span>
             </div>
             <span class="track large" aria-hidden="true">
               <span class="fill" :style="{ width: `${progress * 100}%` }" />
             </span>
             <p v-if="completed" class="complete-copy">Target reached</p>
+            <p v-else-if="challenge.isReverseDirection" class="muted milestone-copy">
+              {{ remaining === null ? "Rank not yet reported" : `Climb ${remaining} more ${remaining === 1 ? 'rank' : 'ranks'}` }}
+            </p>
             <p v-else-if="remaining !== null" class="muted milestone-copy">
               {{ formatDecimal(remaining, 0) }} remaining to the next tier
             </p>

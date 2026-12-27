@@ -55,6 +55,7 @@ export function hasUsableInterval(finding: InsightFinding): boolean {
 export function isClearPattern(finding: InsightFinding): boolean {
   return Boolean(
     hasUsableInterval(finding) &&
+    finding.conditionTest?.passes !== false &&
     (finding.interval!.low > 0 || finding.interval!.high < 0),
   )
 }

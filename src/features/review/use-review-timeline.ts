@@ -5,9 +5,12 @@ import {
   timelineObjectiveIconUrl,
   type GameAssetCatalog,
 } from "../../helpers/game-assets"
+import { itemAsset } from "../../helpers/items"
 import {
+  hasTeamGold,
   sampleTimelineEvents,
   timelineChartDomain,
+  timelineChartTimestamp,
   timelineChartX,
   timelineChartY,
   timelineGoldDifferencePoints,
@@ -68,12 +71,16 @@ export function useReviewTimeline({
       ),
     }
   })
+  const goldFrames = computed(() => review.value?.timeline.summary?.frames.filter(hasTeamGold) ?? [])
   const timelineDifferencePoints = computed(() => {
-    const frames = review.value?.timeline.summary?.frames ?? []
+    const frames = goldFrames.value
     if (frames.length < 2) return ""
     return timelineGoldDifferencePoints(frames, timelineDomain.value)
   })
-  const finalTimelineFrame = computed(() => review.value?.timeline.summary?.frames.at(-1))
+  const finalTimelineFrame = computed(() => {
+    const last = review.value?.timeline.summary?.frames.at(-1)
+    return last && hasTeamGold(last) ? last : undefined
+  })
   const finalGoldDifference = computed(() =>
     (finalTimelineFrame.value?.blueGold ?? 0) - (finalTimelineFrame.value?.redGold ?? 0),
   )
@@ -221,7 +228,7 @@ export function useReviewTimeline({
 
   function itemName(event: TimelineEvent) {
     const id = itemId(event)
-    return assets.value.items[id ?? 0]?.name ?? `Item ${id ?? "unknown"}`
+    return assets.value.items[id ?? 0]?.name ?? (id ? itemAsset(id).name : "Unknown item")
   }
 
   function itemIcon(event: TimelineEvent) {
@@ -309,9 +316,9 @@ export function useReviewTimeline({
   const timelineCursor = computed(() => {
     const timestamp = timelineCursorTimestamp.value
     const summary = review.value?.timeline.summary
-    if (timestamp === undefined || !summary) return undefined
-    const blueGold = timelineTeamGoldAt(timestamp, summary.frames, 100)
-    const redGold = timelineTeamGoldAt(timestamp, summary.frames, 200)
+    if (timestamp === undefined || !summary || !goldFrames.value.length) return undefined
+    const blueGold = timelineTeamGoldAt(timestamp, goldFrames.value, 100)
+    const redGold = timelineTeamGoldAt(timestamp, goldFrames.value, 200)
     const difference = blueGold - redGold
     let blueKills = 0
     let redKills = 0
@@ -336,8 +343,9 @@ export function useReviewTimeline({
   function setTimelineCursor(event: PointerEvent) {
     const target = event.currentTarget as HTMLElement
     const rect = target.getBoundingClientRect()
-    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
-    timelineCursorTimestamp.value = ratio * timelineDomain.value.maximumTimestamp
+    if (!rect.width) return
+    const xPercent = 100 * (event.clientX - rect.left) / rect.width
+    timelineCursorTimestamp.value = timelineChartTimestamp(xPercent, timelineDomain.value)
   }
 
   function beginTimelineScrub(event: PointerEvent) {
@@ -373,6 +381,7 @@ export function useReviewTimeline({
   }
 
   function resetTimelineView() {
+    timelineScrubbing.value = false
     timelineFilter.value = "all"
     timelineCursorTimestamp.value = 0
     timelineMapView.value = "deaths"

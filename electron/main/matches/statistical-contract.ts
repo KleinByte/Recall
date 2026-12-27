@@ -17,7 +17,7 @@ export interface ConditionObservation {
 
 export interface ConditionFinding {
   status: "ready" | "insufficient_evidence" | "unstable"
-  estimator: "arithmetic_mean_difference"
+  estimator: "arithmetic_mean_difference" | "median_difference"
   selectedGames: number
   complementGames: number
   sessions: number
@@ -28,56 +28,92 @@ export interface ConditionFinding {
   seedKey: string
 }
 
-const mean = (values: readonly number[]) => values.reduce((sum, value) => sum + value, 0) / values.length
+/** Sort once. A sampled session contributes its multiplicity to every game it contains. */
+function sessionStatistic(
+  rows: readonly ConditionObservation[],
+  sessionIndex: ReadonlyMap<string | number, number>,
+  estimator: ConditionFinding["estimator"],
+) {
+  const sorted = [...rows].sort((left, right) => left.gradeScore - right.gradeScore)
+  const sizes = new Uint32Array(sessionIndex.size)
+  const sessions = Uint32Array.from(sorted, (row) => sessionIndex.get(row.sessionId)!)
+  for (const session of sessions) sizes[session] += 1
+  const evaluate = (counts: Uint32Array, size: number): number | undefined => {
+    if (!size) return undefined
+    if (estimator === "arithmetic_mean_difference") {
+      let sum = 0
+      for (let i = 0; i < sessions.length; i++) sum += counts[sessions[i]] * sorted[i].gradeScore
+      return sum / size
+    }
+    const lower = Math.floor((size - 1) / 2)
+    const upper = Math.floor(size / 2)
+    let cumulative = 0
+    let first: number | undefined
+    for (let i = 0; i < sessions.length; i++) {
+      cumulative += counts[sessions[i]]
+      if (cumulative > lower) first ??= sorted[i].gradeScore
+      if (cumulative > upper) return (first! + sorted[i].gradeScore) / 2
+    }
+    return undefined
+  }
+  return { sizes, evaluate }
+}
 
 /** Session-cluster bootstrap over a selected group and its true complement. */
 export function conditionFinding(
   input: readonly ConditionObservation[],
   findingKey: string,
   draws = DEFAULT_BOOTSTRAP_DRAWS,
+  estimator: ConditionFinding["estimator"] = "arithmetic_mean_difference",
 ): ConditionFinding {
+  if (!Number.isSafeInteger(draws) || draws <= 0) throw new RangeError("draws_must_be_positive_integer")
   const observations = input.filter((value) => Number.isFinite(value.gradeScore))
   const selected = observations.filter((value) => value.selected)
   const complement = observations.filter((value) => !value.selected)
   const seedKey = `condition:v3:${findingKey}`
-  const sessionMap = new Map<string | number, ConditionObservation[]>()
-  for (const observation of observations) {
-    const session = sessionMap.get(observation.sessionId) ?? []
-    session.push(observation)
-    sessionMap.set(observation.sessionId, session)
-  }
+  const sessionIds = [...new Set(observations.map((row) => row.sessionId))]
+    .sort((left, right) => String(left).localeCompare(String(right)) ||
+      (typeof left).localeCompare(typeof right))
   const base = {
-    estimator: "arithmetic_mean_difference" as const,
+    estimator,
     selectedGames: selected.length,
     complementGames: complement.length,
-    sessions: sessionMap.size,
+    sessions: sessionIds.length,
     seedKey,
   }
   if (selected.length < CONDITION_MINIMUM_ARM_GAMES ||
-      complement.length < CONDITION_MINIMUM_ARM_GAMES || sessionMap.size === 0) {
+      complement.length < CONDITION_MINIMUM_ARM_GAMES ||
+      new Set(selected.map((row) => row.sessionId)).size < 2 ||
+      new Set(complement.map((row) => row.sessionId)).size < 2) {
     return { ...base, status: "insufficient_evidence", effect: null, interval: null,
       pValue: null, draws: 0 }
   }
-  const sessions = [...sessionMap.entries()]
-    .sort(([left], [right]) => String(left).localeCompare(String(right)))
-    .map(([, entries]) => entries)
+  const sessionIndex = new Map(sessionIds.map((id, index) => [id, index]))
+  const left = sessionStatistic(selected, sessionIndex, estimator)
+  const right = sessionStatistic(complement, sessionIndex, estimator)
+  const counts = new Uint32Array(sessionIds.length).fill(1)
+  const effect = left.evaluate(counts, selected.length)! - right.evaluate(counts, complement.length)!
   const rng = keyedRandom(seedKey)
   const differences: number[] = []
-  for (let attempt = 0; attempt < 10_000 && differences.length < draws; attempt += 1) {
-    const sampledSelected: number[] = []
-    const sampledComplement: number[] = []
-    for (let index = 0; index < sessions.length; index += 1) {
-      const sampled = sessions[Math.floor(rng() * sessions.length)]
-      for (const observation of sampled) {
-        ;(observation.selected ? sampledSelected : sampledComplement).push(observation.gradeScore)
-      }
+  for (let attempt = 0; attempt < 5 * draws && differences.length < draws; attempt += 1) {
+    counts.fill(0)
+    // Count both populations during resampling. The median lookup then only
+    // scans as far as the middle, with no per-draw copies or sort.
+    let leftSize = 0
+    let rightSize = 0
+    for (let index = 0; index < counts.length; index += 1) {
+      const session = Math.floor(rng() * counts.length)
+      counts[session] += 1
+      leftSize += left.sizes[session]
+      rightSize += right.sizes[session]
     }
-    if (!sampledSelected.length || !sampledComplement.length) continue
-    differences.push(mean(sampledSelected) - mean(sampledComplement))
+    const selectedValue = left.evaluate(counts, leftSize)
+    const complementValue = right.evaluate(counts, rightSize)
+    if (selectedValue === undefined || complementValue === undefined) continue
+    differences.push(selectedValue - complementValue)
   }
   if (differences.length < draws) {
-    return { ...base, status: "unstable", effect: mean(selected.map((value) => value.gradeScore)) -
-      mean(complement.map((value) => value.gradeScore)), interval: null, pValue: null,
+    return { ...base, status: "unstable", effect, interval: null, pValue: null,
       draws: differences.length }
   }
   const lessOrEqual = differences.filter((value) => value <= 0).length / differences.length
@@ -85,8 +121,7 @@ export function conditionFinding(
   return {
     ...base,
     status: "ready",
-    effect: mean(selected.map((value) => value.gradeScore)) -
-      mean(complement.map((value) => value.gradeScore)),
+    effect,
     interval: { low: interpolatedQuantile(differences, .025)!,
       high: interpolatedQuantile(differences, .975)!, level: .95 },
     pValue: Math.min(1, 2 * Math.min(lessOrEqual, greaterOrEqual)),
@@ -109,20 +144,16 @@ export function benjaminiHochberg(
   const ordered = findings.map((entry, index) => ({ ...entry, index }))
     .filter((entry) => Number.isFinite(entry.pValue) && entry.pValue >= 0 && entry.pValue <= 1)
     .sort((left, right) => left.pValue - right.pValue || left.key.localeCompare(right.key))
-  let cutoffRank = 0
-  for (let rank = 1; rank <= ordered.length; rank += 1) {
-    if (ordered[rank - 1].pValue <= q * rank / ordered.length) cutoffRank = rank
-  }
   let runningAdjusted = 1
-  const adjusted = new Map<string, number>()
+  const adjusted = new Map<number, number>()
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
     runningAdjusted = Math.min(runningAdjusted, ordered[index].pValue * ordered.length / (index + 1))
-    adjusted.set(ordered[index].key, Math.min(1, runningAdjusted))
+    adjusted.set(ordered[index].index, Math.min(1, runningAdjusted))
   }
-  return findings.map((entry) => ({
+  return findings.map((entry, index) => ({
     key: entry.key,
     pValue: entry.pValue,
-    adjustedPValue: adjusted.get(entry.key) ?? 1,
-    passes: ordered.findIndex((candidate) => candidate.key === entry.key) + 1 <= cutoffRank,
+    adjustedPValue: adjusted.get(index) ?? 1,
+    passes: adjusted.has(index) && adjusted.get(index)! <= q,
   }))
 }

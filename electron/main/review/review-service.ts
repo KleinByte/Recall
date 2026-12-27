@@ -4,10 +4,12 @@ import type { ParticipantsRepository } from "../database/participants-repo.js"
 import type { ReviewRepository } from "../database/review-repo.js"
 import type { MatchGradingService } from "../matches/match-grading-service.js"
 import { recordScopeForMatch } from "../matches/records.js"
+import { scoreboardPosition } from "../matches/position.js"
+import { reviewChange } from "../../../src/shared/performance-vocabulary.js"
 import type { MatchRow } from "../matches/types.js"
 import type { LcuTimelineService } from "../lcu-timeline-service.js"
 import { confidenceForGames, type GradeBreakdown } from "./types.js"
-import { buildSessions } from "./sessions.js"
+import { buildSessions, comparableReviewGame } from "./sessions.js"
 
 export class ReviewService {
   constructor(
@@ -21,9 +23,10 @@ export class ReviewService {
 
   overview(puuid: string) {
     const latest = this.matches.getRecentMatches({ puuid }, 1)[0]
+    const latestReview = latest ? this.match(latest.gameId, puuid) : undefined
     const all = this.matches.getAllMatches(puuid)
     return {
-      latest: latest ? this.match(latest.gameId, puuid) : undefined,
+      latest: latestReview,
       recentSession: buildSessions(
         all,
         this.reviews.getBoundaryOverrides(puuid),
@@ -38,15 +41,23 @@ export class ReviewService {
   }
 
   match(gameId: number, puuid: string) {
-    const match = this.matches.getMatch(gameId, puuid)
+    // Reading a retained timeline can repair its mapping and refresh derived evidence.
+    const timeline = this.timelines.get(gameId, puuid)
+    let match = this.matches.getMatch(gameId, puuid)
     if (!match) throw new Error("Match not found")
-    const detail = this.participants.getMatchDetail(gameId, puuid)
+    let detail = this.participants.getMatchDetail(gameId, puuid)
     const owner = detail.participants.find((participant) => participant.isPlayer === 1)
+    if (owner && this.matches.needsLabelEvaluation(gameId, puuid)) {
+      this.matches.refreshPerformanceLabels(match, detail.participants)
+    }
     let grade = owner
       ? this.reviews.getGradeBreakdown(gameId, puuid, owner.participantId)
       : undefined
-    if (!grade && owner && this.recall) {
-      this.regrade(match, puuid)
+    if (!grade && owner && this.regrade(match, puuid)) {
+      // The same transaction that restored the breakdown rewrote the owner
+      // and participant caches. Return them together on the very first read.
+      match = this.matches.getMatch(gameId, puuid) ?? match
+      detail = this.participants.getMatchDetail(gameId, puuid)
       grade = this.reviews.getGradeBreakdown(gameId, puuid, owner.participantId)
     }
     const baseline = this.baseline(match, puuid)
@@ -62,7 +73,7 @@ export class ReviewService {
       baseline,
       highlights: highlights(grade, baseline),
       annotation: this.reviews.getAnnotation(gameId, puuid),
-      timeline: this.timelines.get(gameId, puuid),
+      timeline,
     }
   }
 
@@ -76,47 +87,48 @@ export class ReviewService {
       this.matches.getAllMatches(puuid),
       this.reviews.getBoundaryOverrides(puuid),
     )
-    const size = Math.min(20, Math.max(1, pageSize))
-    const current = Math.max(1, page)
+    const size = Math.min(100, Math.max(1, pageSize))
+    const current = Math.max(1, Math.min(page, Math.ceil(all.length / size)))
     return {
       rows: all.slice((current - 1) * size, current * size),
       total: all.length,
       page: current,
       pageSize: size,
+      nextSessionPlayable: (all[current * size]?.playTimeSecs ?? 0) > 0,
     }
   }
 
   private baseline(match: MatchRow, puuid: string) {
+    if (!comparableReviewGame(match)) return undefined
     const previous = this.matches.getAllMatches(puuid)
-      .filter((candidate) =>
-        candidate.playedAt < match.playedAt ||
-        (candidate.playedAt === match.playedAt && candidate.gameId < match.gameId),
-      )
+      .filter((candidate) => comparableReviewGame(candidate) && candidate.mode === match.mode &&
+        (match.mode !== "other" || candidate.queueId === match.queueId) &&
+        (candidate.playedAt < match.playedAt ||
+          (candidate.playedAt === match.playedAt && candidate.gameId < match.gameId)))
       .sort((a, b) => b.playedAt - a.playedAt || b.gameId - a.gameId)
-    const championMode = previous.filter((candidate) =>
-      candidate.championId === match.championId && candidate.mode === match.mode,
-    ).slice(0, 20)
-    const roleMode = match.modeFamily === "sr" || match.modeFamily === "classic"
-      ? previous.filter((candidate) =>
-        candidate.mode === match.mode && match.role && candidate.role === match.role,
-      ).slice(0, 20)
+    const championMode = previous.filter((row) => row.championId === match.championId).slice(0, 20)
+    const lanes = match.modeFamily === "sr" || match.modeFamily === "classic"
+    const position = lanes ? scoreboardPosition(match) : "UNKNOWN"
+    const roleMode = position !== "UNKNOWN"
+      ? previous.filter((row) => scoreboardPosition(row) === position).slice(0, 20)
       : []
-    const mode = previous.filter((candidate) => candidate.mode === match.mode).slice(0, 20)
     const selected = championMode.length >= 5
       ? { rows: championMode, scope: "champion_mode" as const }
       : roleMode.length >= 5
         ? { rows: roleMode, scope: "role_mode" as const }
-        : { rows: mode, scope: "mode" as const }
-    if (selected.rows.length === 0) return undefined
-    const minute = (row: MatchRow) => Math.max(1, row.durationSecs / 60)
+        : { rows: previous.slice(0, 20), scope: "mode" as const }
+    if (selected.rows.length < 5) return undefined
+    const minute = (row: MatchRow) => row.durationSecs / 60
+    const gold = (row: MatchRow) => row.goldEarned / minute(row)
+    const cs = (row: MatchRow) => (row.totalMinionsKilled + row.neutralMinions) / minute(row)
     const metrics = [
-      metric("grade", "Compatibility score", match.gradeScore, selected.rows, (row) => row.gradeScore, "higher"),
+      metric("grade", "Recall Score", match.recallScore, selected.rows, (row) => row.recallScore, "higher"),
       metric("kda", "KDA", (match.kills + match.assists) / Math.max(1, match.deaths), selected.rows, (row) => (row.kills + row.assists) / Math.max(1, row.deaths), "higher"),
       metric("damage", "Damage / min", match.damageToChampions / minute(match), selected.rows, (row) => row.damageToChampions / minute(row), "higher"),
       metric("deaths", "Deaths", match.deaths, selected.rows, (row) => row.deaths, "lower"),
-      metric("gold", "Gold / min", match.goldPerMin, selected.rows, (row) => row.goldPerMin, "higher"),
-      metric("cs", "CS / min", match.csPerMin, selected.rows, (row) => row.csPerMin, "higher"),
-      metric("vision", "Vision / min", match.visionScore / minute(match), selected.rows, (row) => row.visionScore / minute(row), "higher"),
+      metric("gold", "Gold / min", gold(match), selected.rows, gold, "higher"),
+      metric("cs", "CS / min", cs(match), selected.rows, cs, "higher"),
+      lanes ? metric("vision", "Vision / min", match.visionScore / minute(match), selected.rows, (row) => row.visionScore / minute(row), "higher") : undefined,
       metric("objectives", "Objective damage / min", match.damageObjectives / minute(match), selected.rows, (row) => row.damageObjectives / minute(row), "higher"),
     ].filter((entry) => entry !== undefined)
     return {
@@ -152,7 +164,8 @@ function metric(
 }
 
 export const REVIEW_METRIC_FLOORS = {
-  grade: .25,
+  // A 0.25 normal-score change at the median is about 10 Recall points.
+  grade: 10,
   kda: .50,
   damage: 50,
   deaths: 1,
@@ -178,7 +191,7 @@ function highlights(
   const strength = weighted.find((component) => component.percentile >= .6)
   if (strength) result.push({
     kind: "strength", title: "Strength",
-    detail: `${strength.label} reached the ${Math.round(strength.percentile * 100)}th frozen-reference percentile.`,
+    detail: `${strength.label} scored ${Math.round(strength.percentile * 100)} out of 100.`,
     metricKey: strength.key,
   })
   const opportunity = [...weighted]
@@ -186,7 +199,7 @@ function highlights(
     .find((component) => component.percentile <= .4)
   if (opportunity) result.push({
     kind: "opportunity", title: "Opportunity",
-    detail: `${opportunity.label} reached the ${Math.round(opportunity.percentile * 100)}th frozen-reference percentile.`,
+    detail: `${opportunity.label} scored ${Math.round(opportunity.percentile * 100)} out of 100.`,
     metricKey: opportunity.key,
   })
   const personal = [...(baseline?.metrics ?? [])]
@@ -196,7 +209,7 @@ function highlights(
       scale: Math.abs(entry.effect),
     }))
     .sort((a, b) => b.scale - a.scale || a.key.localeCompare(b.key))[0]
-  if (personal && personal.scale >= .5) result.push({
+  if (personal && reviewChange(personal.effect) !== "close") result.push({
     kind: personal.directional >= 0 ? "improvement" : "regression",
     title: personal.directional >= 0 ? "Personal improvement" : "Personal regression",
     detail: `${personal.label} was ${Math.abs(personal.difference).toFixed(1)} ${personal.directional >= 0 ? "better" : "worse"} than the selected baseline.`,

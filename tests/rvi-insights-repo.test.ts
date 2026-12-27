@@ -19,6 +19,7 @@ import {
 } from "../electron/main/matches/match-grade-recipe.js"
 import type { PrimaryArchetype } from "../electron/main/matches/match-grade-taxonomy.js"
 import { RVI_VECTOR_KEYS } from "../electron/main/matches/rvi-contract.js"
+import { buildPerformanceProfile } from "../electron/main/matches/performance-profile.js"
 import {
   rviRecipeDefinition,
   rviRecipeIdForCalibration,
@@ -413,6 +414,18 @@ describe("compiled match Grade recipe identity", () => {
 })
 
 describe("InsightsRepository.getRviObservations", () => {
+  it("keeps a single-game review separate when two imported matches share a timestamp", () => {
+    selectRecipe()
+    selectRviRecipe()
+    for (const id of [1, 2]) {
+      addLobby(id, 1_000, 84, "MIDDLE")
+      writeReady(id, 40 * id, [{ key: "combat", componentScore: .4 * id }])
+    }
+    const result = insights.getRviObservations({ puuid: PUUID, modeFamily: "sr", gameId: 1 })
+    expect(result?.observations.map((row) => [row.matchId, row.recallScore])).toEqual([[1, 40]])
+    expect(insights.getRviObservations({ puuid: PUUID, gameId: 3 })?.observations ?? []).toEqual([])
+  })
+
   it("uses the entire selected-recipe history unless a caller explicitly requests a window", () => {
     selectRecipe()
     selectRviRecipe()
@@ -594,6 +607,15 @@ describe("InsightsRepository.getRviObservations", () => {
           source: "scoreboard",
           sourceQuality: "verified",
         },
+        {
+          ...base,
+          metricKey: "early_takedown_participation",
+          rawEvidence: { state: "observed", value: .75 },
+          scoreEvidence: { state: "observed", value: .99 },
+          unit: "ratio",
+          source: "timeline",
+          sourceQuality: "verified",
+        },
       ],
     })
 
@@ -601,6 +623,15 @@ describe("InsightsRepository.getRviObservations", () => {
     expect(result.recipeId).toBe(recipeId)
     expect(result.observations[0].familyPercentiles.combat).toBe(25)
     expect(result.observations[0].familyResponsibilityWeights.combat).toBe(1)
+    const profile = buildPerformanceProfile({
+      family: "sr", recipeId, rviObservations: result.observations,
+    })!
+    const initiative = profile.dimensions.find((arm) => arm.key === "initiative_pressure")
+    expect(initiative?.metrics).toContainEqual(expect.objectContaining({
+      key: "early_takedown_participation", score: 99,
+    }))
+    expect(initiative).toMatchObject({ score: null, games: 0, headlineEligible: false })
+    expect(profile.score).toBe(25)
     expect(result.observations[0].metrics).toEqual(expect.arrayContaining([
       expect.objectContaining({
         key: "damage_share",

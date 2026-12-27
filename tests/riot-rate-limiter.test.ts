@@ -4,6 +4,7 @@ import {
   RiotApiClient,
 } from "../electron/main/riot/api-client.js"
 import { abortableSleep, RiotRateLimiter } from "../electron/main/riot/rate-limiter.js"
+import { RiotRequestScheduler } from "../electron/main/riot/request-scheduler.js"
 
 describe("RiotRateLimiter", () => {
   it("removes abort listeners after both completion and cancellation", async () => {
@@ -94,6 +95,42 @@ describe("RiotRateLimiter", () => {
 })
 
 describe("RiotApiClient", () => {
+  it("cancels a queued request immediately without waiting for an active download", async () => {
+    const scheduler = new RiotRequestScheduler()
+    let release!: () => void
+    const running = new Promise<void>((resolve) => { release = resolve })
+    const first = scheduler.schedule("match-detail", "background", () => running)
+    const cancel = new AbortController()
+    const fetcher = vi.fn()
+    const second = scheduler.schedule("timeline", "interactive", fetcher, cancel.signal)
+    cancel.abort()
+    await expect(second).rejects.toMatchObject({ name: "AbortError" })
+    release()
+    await first
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
+  it("bounds repeated throttling without a Retry-After header", async () => {
+    const sleep = vi.fn(async () => {})
+    const fetcher = vi.fn(async () => new Response("", { status: 429 }))
+    const client = new RiotApiClient("key", "americas", {
+      fetch: fetcher, limiter: new RiotRateLimiter(), sleep,
+    })
+    await expect(client.get("/lol/match/v5/matches/NA1_1", "detail")).rejects.toMatchObject({ status: 429 })
+    expect(fetcher).toHaveBeenCalledTimes(5)
+    expect(sleep).toHaveBeenCalledTimes(4)
+    expect(sleep).toHaveBeenCalledWith(120_050, undefined)
+  })
+
+  it("retries an interrupted JSON body", async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(new Response("{")).mockResolvedValueOnce(new Response("{}"))
+    const client = new RiotApiClient("key", "americas", {
+      fetch: fetcher, limiter: new RiotRateLimiter(), sleep: async () => {},
+    })
+    await expect(client.get("/lol/match/v5/matches/NA1_1", "detail")).resolves.toEqual({})
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
   it("accepts only RGAPI Web API credentials", () => {
     expect(normalizeRiotApiKey("  RGAPI-valid-key  ")).toBe("RGAPI-valid-key")
     expect(() => normalizeRiotApiKey("")).toThrow("Enter an API key")

@@ -91,7 +91,7 @@ const time = (timestamp: number) =>
       <span class="time start">0:00</span>
       <span class="time end">{{ time(maximumTime) }}</span>
     </div>
-    <p v-else class="empty">Timeline snapshots are required to estimate win probability.</p>
+    <p v-else class="empty">Win probability requires a snapshot with gold totals for both teams.</p>
 
     <footer>
       <span><i class="blue-dot" />Blue probability</span>

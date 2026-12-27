@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { VisionWorkerClient } from "../electron/main/vision/vision-worker-client.js"
 import type {
   VisionFrameResult,
@@ -204,5 +204,61 @@ describe("VisionWorkerClient", () => {
     const client = new VisionWorkerClient(() => worker)
     await client.close()
     await expect(client.ping()).rejects.toThrow("vision_worker_closed")
+  })
+
+  it("retires a wedged worker and ignores its late response", async () => {
+    vi.useFakeTimers()
+    const first = new FakeVisionWorker()
+    const second = new FakeVisionWorker()
+    const workers = [first, second]
+    const client = new VisionWorkerClient(() => workers.shift()!)
+    try {
+      const initializing = client.initialize(320)
+      first.respond(0, RUNTIME)
+      await initializing
+      const stalled = client.processFrame({
+        sessionId: "session", gameId: 77, gameTimeMs: 1_000,
+        frame: frame(), includeCamps: false,
+      })
+      const rejected = expect(stalled).rejects.toThrow("vision_worker_timeout:process-frame")
+      await vi.advanceTimersByTimeAsync(5_000)
+      await rejected
+      expect(first.terminated).toBe(true)
+      expect(client.restarts).toBe(1)
+      expect(client.runtime).toBeUndefined()
+      const recovery = client.initialize(320)
+      first.respond(1, {})
+      second.respond(0, RUNTIME)
+      await expect(recovery).resolves.toEqual(RUNTIME)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      await client.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it("releases idle resources without replaying a previous match into a new worker", async () => {
+    const first = new FakeVisionWorker()
+    const second = new FakeVisionWorker()
+    const workers = [first, second]
+    const client = new VisionWorkerClient(() => workers.shift()!)
+    const initializing = client.initialize(320)
+    first.respond(0, RUNTIME)
+    await initializing
+    const setting = client.setRoster("current-session", 78, [])
+    await microtask()
+    first.respond(1, true)
+    await setting
+    await client.reset("old-session")
+    expect(first.requests).toHaveLength(2)
+    await client.release()
+    expect(first.terminated).toBe(true)
+    expect(client.state).toBe("idle")
+    expect(client.restarts).toBe(0)
+    const next = client.initialize(320)
+    second.respond(0, RUNTIME)
+    await expect(next).resolves.toEqual(RUNTIME)
+    expect(second.requests).toHaveLength(1)
+    await client.close()
   })
 })

@@ -56,11 +56,14 @@ export const KNOWN_RANKED_SEASONS: RankedSeason[] = [
 ]
 
 function annualSeason(year: number): RankedSeason {
+  const yearEnd = new Date(year + 1, 0, 1).getTime()
+  const firstKnown = KNOWN_RANKED_SEASONS[0].startMs
+  const partial = firstKnown > new Date(year, 0, 1).getTime() && firstKnown < yearEnd
   return {
     id: `${year}-ranked-year`,
-    label: `${year} ranked year`,
+    label: partial ? `${year} before Season 1` : `${year} ranked year`,
     startMs: new Date(year, 0, 1).getTime(),
-    endMs: new Date(year + 1, 0, 1).getTime(),
+    endMs: partial ? firstKnown : yearEnd,
   }
 }
 
@@ -86,13 +89,14 @@ export function rankedSeasonById(id: string): RankedSeason | undefined {
 
 /** Ranked-season choices covering a recorded date range, newest first. */
 export function rankedSeasonsBetween(startMs: number, endMs = Date.now()): RankedSeason[] {
+  if (endMs < startMs) return []
   const firstYear = new Date(startMs).getFullYear()
   const lastYear = new Date(endMs).getFullYear()
   const seasons = KNOWN_RANKED_SEASONS.filter((season) =>
-    season.startMs <= endMs && (season.endMs === undefined || season.endMs >= startMs))
-  const coveredYears = new Set(seasons.map((season) => new Date(season.startMs).getFullYear()))
+    season.startMs <= endMs && (season.endMs === undefined || season.endMs > startMs))
   for (let year = firstYear; year <= lastYear; year += 1) {
-    if (!coveredYears.has(year)) seasons.push(annualSeason(year))
+    const initial = rankedSeasonAt(Math.max(startMs, new Date(year, 0, 1).getTime()))
+    if (!seasons.some((season) => season.id === initial.id)) seasons.push(initial)
   }
   return seasons.sort((left, right) => right.startMs - left.startMs)
 }

@@ -152,7 +152,8 @@ describe("desktop page layout", () => {
     const scoreboard = read("src/components/ReviewScoreboard.vue")
 
     expect(review).toContain("<ReviewScoreboard")
-    expect(scoreboard).toContain('v-for="teamId in [100, 200]"')
+    expect(scoreboard).toContain('v-for="group in groups"')
+    expect(scoreboard).toContain("rosterGroups(props.match, props.participants)")
     expect(scoreboard).toContain('class="player-row"')
     expect(scoreboard).toContain('class="player-identity"')
     expect(scoreboard).toContain('class="build-cell"')
@@ -202,8 +203,8 @@ describe("desktop page layout", () => {
     const scoreboard = read("src/components/ReviewScoreboard.vue")
     const runePage = read("src/components/RunePage.vue")
 
-    expect(roles).toContain("rcp-fe-lol-champ-select")
-    expect(roles).toContain("position-${position ? INFO[position].asset")
+    expect(roles).toContain("publicAssetUrl(`game-data/positions/")
+    expect(roles).not.toContain("https://")
     expect(review).toContain("<ReviewScoreboard")
     expect(scoreboard).toContain('<RunePage :participant="row"')
     expect(scoreboard).toContain('align="left" compact')
@@ -346,7 +347,8 @@ describe("desktop page layout", () => {
     expect(dashboard).toContain('{ modeFamily: "sr" }')
     expect(dashboard).toContain('aria-label="RVI scope"')
     expect(dashboard).not.toContain("2450")
-    expect(matches).toContain("match.queueName ?? modeLabel(match.mode)")
+    expect(matches).toContain("matchQueueLabel(match)")
+    expect(read("src/helpers/match-roster.ts")).toContain("match.queueName?.trim() || modeLabel(match.mode)")
   })
 
   it("scopes personal records with a compact mode selector", () => {

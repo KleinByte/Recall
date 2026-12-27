@@ -79,6 +79,35 @@ function match(overrides: Partial<NonNullable<RiotMatchDto["info"]>> = {}) {
 }
 
 describe("mapRiotMatch", () => {
+  it.each([
+    [4310, "JADE", 11, "league_classic", 1, 1],
+    [4300, "JADE", 11, "league_classic", 0, 1],
+    [4320, "JADE", 11, "league_classic", 0, 0],
+    [900, "URF", 11, "urf", 0, 1],
+    [2400, "KIWI_JADE", 12, "mayhem", 0, 1],
+  ] as const)("preserves queue %s without a live queue catalog", (queueId, gameMode, mapId, mode, isRanked, isMatched) => {
+    const mapped = mapRiotMatch(match({ queueId, gameMode, mapId }), PUUID)!
+    expect(mapped.match).toMatchObject({ mode, isRanked, isMatched })
+  })
+
+  it("does not derive a duration from an end timestamp alone, or inflate short historical games", () => {
+    const end = 1_700_000_000_000
+    const missingStart = mapRiotMatch(match({
+      gameStartTimestamp: undefined, gameCreation: end - 90_000,
+      gameDuration: undefined, gameEndTimestamp: end,
+    }), PUUID)!
+    expect(missingStart.match).toMatchObject({ durationSecs: 0, durationQuality: "invalid" })
+    const old = mapRiotMatch(match({
+      gameStartTimestamp: end - 90_000, gameEndTimestamp: end, gameDuration: 90_000,
+    }), PUUID)!
+    expect(old.match).toMatchObject({ durationSecs: 90, durationQuality: "verified" })
+  })
+
+  it("rejects duplicate owner identities or conflicting scoreboard slots", () => {
+    expect(mapRiotMatch(match({ participants: [participant(1), participant(2, { puuid: PUUID })] }), PUUID)).toBeUndefined()
+    expect(mapRiotMatch(match({ participants: [participant(1), participant(2, { participantId: 1 })] }), PUUID)).toBeUndefined()
+  })
+
   it("maps the owner, full scoreboard, teams, and perks", () => {
     const result = mapRiotMatch(match(), PUUID)!
 

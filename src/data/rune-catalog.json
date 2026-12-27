@@ -531,7 +531,7 @@
       "id": 8021,
       "name": "Fleet Footwork",
       "shortDesc": "Attacking and moving builds Energy stacks. At 100 stacks, your next attack heals you and grants increased <lol-uikit-tooltipped-keyword key='LinkTooltip_Description_MS'>MS</lol-uikit-tooltipped-keyword>.",
-      "longDesc": "Attacking and moving builds Energy stacks. At 100 stacks, your next attack is Energized<br><br>Energized attacks heal you for 10 - 130 (+0.1 Bonus AD, +0.05 AP) and grant <speed>20% Move Speed</speed> for 1s.<br><br>For Ranged Champions, Healing is 60% effective and Move Speed is 75% effective. All healing is 15% effective against Minions.",
+      "longDesc": "Attacking and moving builds Energy stacks. At 100 stacks, your next attack is Energized<br><br>Energized attacks heal you for 15 - 160 (+0.1 Bonus AD, +0.05 AP) and grant <speed>20% Move Speed</speed> for 1s.<br><br>For Ranged Champions, Healing is 60% effective and Move Speed is 75% effective. All healing is 15% effective against Minions.",
       "endOfGameStatDescs": [
         "Total Healing: @eogvar1@"
       ]
@@ -777,7 +777,7 @@
       "id": 9923,
       "name": "Hail of Blades",
       "shortDesc": "Gain a large amount of Attack Speed and <trueDamage>bonus true damage</trueDamage> for the first 3 attacks made against enemy champions.",
-      "longDesc": "Gain 120% (60% for ranged champions) Attack Speed and <trueDamage>bonus true damage</trueDamage> when you attack an enemy champion for up to 3 attacks.<br><br>No more than 3s can elapse between attacks or this effect will end.<br><br>Cooldown: 10s.<br>On-Hit Damage: 4 - 20 (+0.08 bonus AD, +0.06 AP) damage.<br><br><rules>Attack resets increase the attack limit by 1.<br>Allows you to temporarily exceed the Attack Speed limit.</rules>",
+      "longDesc": "Gain 90% (60% for ranged champions) Attack Speed and <trueDamage>bonus true damage</trueDamage> when you attack an enemy champion for up to 3 attacks.<br><br>No more than 3s can elapse between attacks or this effect will end.<br><br>Cooldown: 10s.<br>On-Hit Damage: 2 - 20 (+0.12 bonus AD, +0.1 AP) damage.<br><br><rules>Attack resets increase the attack limit by 1.<br>Allows you to temporarily exceed the Attack Speed limit.</rules>",
       "endOfGameStatDescs": [
         "Attacks made with extra Attack Speed: @eogvar1@",
         "Damage Dealt: @eogvar2@"
@@ -898,6 +898,15 @@
       "isPerLevel": false
     },
     {
+      "id": 777289,
+      "name": "Glyph of Magic Resist",
+      "type": "kGlyph",
+      "statName": "Magic Resist",
+      "tooltip": "+1.4 Magic Resist",
+      "amount": 1.4,
+      "isPerLevel": false
+    },
+    {
       "id": 775273,
       "name": "Mark of Magic Penetration",
       "type": "kMark",
@@ -913,6 +922,33 @@
       "statName": "Attack Speed",
       "tooltip": "+0.8% Attack Speed",
       "amount": 0.8,
+      "isPerLevel": false
+    },
+    {
+      "id": 775371,
+      "name": "Glyph of Energy",
+      "type": "kGlyph",
+      "statName": "Energy",
+      "tooltip": "+2.3 Energy",
+      "amount": 2.3,
+      "isPerLevel": false
+    },
+    {
+      "id": 775373,
+      "name": "Quintessence of Energy Regeneration",
+      "type": "kQuintessence",
+      "statName": "Energy Regeneration",
+      "tooltip": "+1.8 Energy Regeneration / 5 sec.",
+      "amount": 1.8,
+      "isPerLevel": false
+    },
+    {
+      "id": 775374,
+      "name": "Quintessence of Energy",
+      "type": "kQuintessence",
+      "statName": "Energy",
+      "tooltip": "+6 Energy",
+      "amount": 6,
       "isPerLevel": false
     },
     {
@@ -980,14 +1016,32 @@
       "isPerLevel": false
     },
     {
+      "id": 775301,
+      "name": "Minor Glyph of Mana Regeneration",
+      "type": "kGlyph",
+      "statName": "Mana Regen",
+      "tooltip": "+0.33 Mana Regen / 5 sec.",
+      "amount": 0.33,
+      "isPerLevel": false
+    },
+    {
       "id": 775318,
       "name": "Seal of Scaling Armor",
       "type": "kSeal",
       "statName": "Armor",
-      "tooltip": "+0.15 Armor per level (+2.7 at champion level 18)",
-      "amount": 0.15,
-      "totalAmount": 2.7,
+      "tooltip": "+0.17 Armor per level (+3.06 at champion level 18)",
+      "amount": 0.17,
+      "totalAmount": 3.06,
       "isPerLevel": true
+    },
+    {
+      "id": 775369,
+      "name": "Seal of Energy Regeneration",
+      "type": "kSeal",
+      "statName": "Energy Regeneration",
+      "tooltip": "+0.7 Energy Regeneration / 5 sec.",
+      "amount": 0.7,
+      "isPerLevel": false
     },
     {
       "id": 775319,
@@ -1010,19 +1064,21 @@
     {
       "id": 776337,
       "name": "Empty Rune",
+      "hasIcon": false,
       "type": "kQuintessence",
       "statName": "Attack Speed",
-      "tooltip": "+3% Attack Speed",
-      "amount": 3,
+      "tooltip": "+3.6% Attack Speed",
+      "amount": 3.6,
       "isPerLevel": false
     },
     {
       "id": 776347,
       "name": "Empty Rune",
+      "hasIcon": false,
       "type": "kQuintessence",
       "statName": "Armor",
-      "tooltip": "+2.8 Armor",
-      "amount": 2.8,
+      "tooltip": "+3.45 Armor",
+      "amount": 3.45,
       "isPerLevel": false
     },
     {
@@ -1037,10 +1093,11 @@
     {
       "id": 776355,
       "name": "Empty Rune",
+      "hasIcon": false,
       "type": "kQuintessence",
       "statName": "Cooldown Reduction",
-      "tooltip": "1.7% Cooldown Reduction",
-      "amount": 1.7,
+      "tooltip": "2% Cooldown Reduction",
+      "amount": 2,
       "isPerLevel": false
     },
     {
@@ -1099,6 +1156,15 @@
       "isPerLevel": false
     },
     {
+      "id": 775267,
+      "name": "Minor Mark of Ability Power",
+      "type": "kMark",
+      "statName": "Ability Power",
+      "tooltip": "+0.7 Ability Power",
+      "amount": 0.7,
+      "isPerLevel": false
+    },
+    {
       "id": 775297,
       "name": "Glyph of Ability Power",
       "type": "kGlyph",
@@ -1149,8 +1215,17 @@
       "name": "Glyph of Cooldown Reduction",
       "type": "kGlyph",
       "statName": "Cooldown Reduction",
-      "tooltip": "0.8% Cooldown Reduction",
-      "amount": 0.8,
+      "tooltip": "0.83% Cooldown Reduction",
+      "amount": 0.83,
+      "isPerLevel": false
+    },
+    {
+      "id": 777345,
+      "name": "Quintessence of Health",
+      "type": "kQuintessence",
+      "statName": "Health",
+      "tooltip": "+26 Health",
+      "amount": 26,
       "isPerLevel": false
     },
     {
@@ -1181,6 +1256,15 @@
       "amount": 0.2,
       "totalAmount": 3.6,
       "isPerLevel": true
+    },
+    {
+      "id": 777247,
+      "name": "Mark of Attack Speed",
+      "type": "kMark",
+      "statName": "Attack Speed",
+      "tooltip": "+1.7% Attack Speed",
+      "amount": 1.7,
+      "isPerLevel": false
     },
     {
       "id": 775409,
@@ -1221,10 +1305,11 @@
     {
       "id": 776295,
       "name": "Empty Rune",
+      "hasIcon": false,
       "type": "kGlyph",
       "statName": "Cooldown Reduction",
-      "tooltip": "0.5% Cooldown Reduction",
-      "amount": 0.5,
+      "tooltip": "0.66% Cooldown Reduction",
+      "amount": 0.66,
       "isPerLevel": false
     },
     {
@@ -1237,12 +1322,40 @@
       "isPerLevel": false
     },
     {
+      "id": 775355,
+      "name": "Quintessence of Cooldown Reduction",
+      "type": "kQuintessence",
+      "statName": "Cooldown Reduction",
+      "tooltip": "2.5% Cooldown Reduction",
+      "amount": 2.5,
+      "isPerLevel": false
+    },
+    {
       "id": 776247,
       "name": "Empty Rune",
+      "hasIcon": false,
       "type": "kMark",
       "statName": "Attack Speed",
-      "tooltip": "+1.1% Attack Speed",
-      "amount": 1.1,
+      "tooltip": "+1.35% Attack Speed",
+      "amount": 1.35,
+      "isPerLevel": false
+    },
+    {
+      "id": 777317,
+      "name": "Seal of Armor",
+      "type": "kSeal",
+      "statName": "Armor",
+      "tooltip": "+1 Armor",
+      "amount": 1,
+      "isPerLevel": false
+    },
+    {
+      "id": 775351,
+      "name": "Quintessence of Health Regeneration",
+      "type": "kQuintessence",
+      "statName": "Health Regen",
+      "tooltip": "+3 Health Regen / 5 sec.",
+      "amount": 3,
       "isPerLevel": false
     },
     {
@@ -1252,6 +1365,15 @@
       "statName": "Critical Damage",
       "tooltip": "+4.5% Critical Damage",
       "amount": 4.5,
+      "isPerLevel": false
+    },
+    {
+      "id": 775359,
+      "name": "Quintessence of Mana",
+      "type": "kQuintessence",
+      "statName": "Mana",
+      "tooltip": "+38 Mana",
+      "amount": 38,
       "isPerLevel": false
     },
     {
@@ -1338,10 +1460,11 @@
     {
       "id": 776317,
       "name": "Empty Rune",
+      "hasIcon": false,
       "type": "kSeal",
       "statName": "Armor",
-      "tooltip": "+0.65 Armor",
-      "amount": 0.65,
+      "tooltip": "+0.8 Armor",
+      "amount": 0.8,
       "isPerLevel": false
     }
   ],

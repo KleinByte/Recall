@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { ChampionPositionObservation } from "../src/shared/minimap/contracts.js"
+import { preparePathRuns } from "../src/shared/minimap/path-processing.js"
+import { reliableMinimapSegments, unifiedPlaybackPositionAt } from "../src/helpers/unified-playback"
 import { PathReconstructor } from "../electron/main/pathing/path-reconstructor.js"
 
 const policy = { gameId: 9, livePhase: "PostGame" as const, matchCompleted: true }
@@ -141,6 +143,37 @@ describe("accuracy-first minimap paths", () => {
       end,
     })
     expect(segment.kind).toBe("unknown")
+  })
+
+  it("keeps both visible runs when one confirmed sample falls below the playback threshold", () => {
+    const observations = [.92, .68, .95, .65, .91, .92, .90].map((identityConfidence, index) =>
+      observation({
+        identityConfidence, positionConfidence: 1,
+        frameSequence: 10 + index, gameTimeMs: 10_000 + index * 250,
+        position: { x: .1 + index * .01, y: .8 },
+      }),
+    )
+    const participantKey = observations[0].participantKey
+    const segments = new PathReconstructor().buildSegments({ policy, gameId: 9, participantKey, observations })
+    expect(segments.map((segment) => segment.confidence)).toEqual([.68, .65, .90])
+    expect(segments.map((segment) => segment.pointTimesMs)).toEqual([
+      [10_000, 10_250, 10_500], [10_500, 10_750, 11_000], [11_000, 11_250, 11_500],
+    ])
+    expect(segments[0].points.at(-1)).toEqual(observations[2].position)
+    expect(segments[2].points[0]).toEqual(observations[4].position)
+    expect(preparePathRuns(segments).map((run) => run.confidence)).toEqual([.68, .65, .90])
+
+    const minimapReview = { segments, campClears: [] }
+    expect(reliableMinimapSegments(minimapReview)).toEqual([segments[0], segments[2]])
+    const at = (timestamp: number) => unifiedPlaybackPositionAt({
+      minimapReview, timestamp, mapId: 11, frames: [], events: [], participantId: 1,
+      bindings: [{ participantKey, participantId: 1, reason: "local" }],
+    })
+    expect(at(10_500)?.source).toBe("cv_observed")
+    expect(at(10_500)?.point.left).toBeCloseTo(12)
+    expect(at(10_750)?.source).toBe("estimated")
+    expect(at(11_000)?.source).toBe("cv_observed")
+    expect(at(11_000)?.point.left).toBeCloseTo(14)
   })
 
   it("compacts continuous observations into one timed, smoothed run", () => {

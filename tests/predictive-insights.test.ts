@@ -150,6 +150,36 @@ function signalHistory(count: number): InsightObservation[] {
 // --- Leakage tests ---
 
 describe("Pregame row construction", () => {
+  it("uses ungraded matches as pregame context without turning them into labels", () => {
+    const obs = Array.from({ length: 300 }, (_, index) => {
+      const playedAt = 1700000000000 + index * 86400_000
+      const previousWin = (index * 17) % 37 < 10
+      return [
+        makeObservation(2 * index, { playedAt, championId: 1, recallScore: undefined, win: previousWin }),
+        makeObservation(2 * index + 1, {
+          playedAt: playedAt + 36 * 60_000, championId: 1, recallScore: previousWin ? 90 : 20,
+        }),
+      ]
+    }).flat()
+    const split = splitPredictiveHistory(obs)
+    expect(split.training).toHaveLength(240)
+    expect(split.holdout).toHaveLength(60)
+    expect(split.training[0].raw).toEqual({
+      priorChampionGames: 1, previousWin: true, sessionGame: 2, restMinutes: 6,
+    })
+    expect(buildPredictiveSection(obs).signals).toContainEqual(expect.objectContaining({
+      feature: "previous_win", direction: "positive",
+    }))
+  })
+
+  it("does not infer previous results across missing session ordinals", () => {
+    const rows = buildPregameRows([
+      makeObservation(0, { session: 1, sessionGame: 1, previousWin: true }),
+      makeObservation(1, { session: 1, sessionGame: 3, previousWin: undefined }),
+    ])
+    expect(rows.map((row) => row.features.previous_missing)).toEqual([1, 1])
+  })
+
   it("counts champion familiarity strictly before each game", () => {
     const rows = buildPregameRows(repeatedChampionHistory())
     expect(rows.map((row) => row.raw.priorChampionGames)).toEqual([0, 1, 2])
@@ -301,6 +331,23 @@ describe("Model validation gates", () => {
 // --- Synthetic signal tests ---
 
 describe("Synthetic signal detection", () => {
+  it("uses training columns on holdout and suppresses a coefficient that reversed after validation", () => {
+    const rows: PregameRow[] = Array.from({ length: 250 }, (_, i) => {
+      const stable = i % 2
+      const drift = i < 150 && i % 10 < 6 ? stable : 1 - stable
+      return {
+        features: i < 200 ? { stable, drift } : { drift, stable },
+        playedAt: i, gradeScore: stable ? 90 : 30, raw: { priorChampionGames: 0, sessionGame: 1 },
+      }
+    })
+    const result = validatePredictiveSignals(rows.slice(0, 200), rows.slice(200), 90)
+    expect(result?.valid).toBe(true)
+    expect(result?.signals).toEqual([expect.objectContaining({
+      feature: "stable", direction: "positive",
+    })])
+    expect(result?.signals[0].marginalEffect).toBeGreaterThan(0)
+  })
+
   it("detects a deterministic session-game signal when present", () => {
     const section = buildPredictiveSection(signalHistory(300))
     expect(section.state).toBe("ready")

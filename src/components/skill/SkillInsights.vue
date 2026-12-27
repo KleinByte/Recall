@@ -7,6 +7,7 @@ import GradeJourneyChart from "./GradeJourneyChart.vue"
 import RviContextBreakdown from "./RviContextBreakdown.vue"
 import SkillContextExplorer from "./SkillContextExplorer.vue"
 import { formatPercent } from "../../helpers/format"
+import { formatDisplayTime } from "../../helpers/display-time"
 import { recallGradeFromRecallScore } from "../../shared/recall-grade"
 import type { InsightSection, SkillReport } from "../../types/stats"
 import type { Champion } from "../../types/lol"
@@ -174,8 +175,8 @@ const methodStatus = (section: InsightSection) => {
   return `${observed} of ${section.neededGames} total graded matches needed`
 }
 const signed = (value: number) => `${value > 0 ? "+" : ""}${value.toFixed(1)} pts`
-const shortDate = (timestamp: number) => new Date(timestamp).toLocaleDateString(
-  undefined,
+const shortDate = (timestamp: number) => formatDisplayTime(
+  timestamp,
   { month: "short", day: "numeric", year: "2-digit" },
 )
 </script>

@@ -20,6 +20,41 @@ function message(phase: string) {
 }
 
 describe("LcuEvents gameflow semantics", () => {
+  it("tracks a bench swap without actions and clears a dodged or deselected pick", () => {
+    const events = new LcuEvents(credentials)
+    const picks: (number | null)[] = []
+    const draft = vi.fn()
+    events.on("pick", (id) => picks.push(id))
+    events.on("champ-select", draft)
+    const handle = (events as unknown as { handleMessage(raw: string): void }).handleMessage.bind(events)
+    const send = (data: unknown, eventType = "Update") =>
+      handle(JSON.stringify([8, LCUEvents.ChampSelectSession, { data, eventType }]))
+    send({ localPlayerCellId: 0, actions: [[null, {
+      type: "pick", championId: 84, actorCellId: 0, isAllyAction: true,
+    }]] })
+    send({ localPlayerCellId: 0, myTeam: [null, { cellId: 0, championId: 22 }] })
+    send({ localPlayerCellId: 0, myTeam: [{ cellId: 0, championId: 0 }] })
+    send({ localPlayerCellId: 0, myTeam: [{ cellId: 0, championId: 0, championPickIntent: 103 }] })
+    send(null, "Delete")
+    handle(message("InProgress"))
+    send({ localPlayerCellId: 0, myTeam: [{ cellId: 0, championId: 22 }] })
+    expect(picks).toEqual([84, 22, null, 103, null])
+    expect(draft).toHaveBeenCalledTimes(4)
+    events.stop()
+  })
+
+  it("ignores deletion and non-event payloads for the end-of-game stats block", () => {
+    const events = new LcuEvents(credentials)
+    const end = vi.fn()
+    events.on("end-of-game", end)
+    const handle = (events as unknown as { handleMessage(raw: string): void }).handleMessage.bind(events)
+    handle(JSON.stringify([8, LCUEvents.EndOfGameStats, { eventType: "Delete", data: { gameId: 99 } }]))
+    handle(JSON.stringify([5, LCUEvents.EndOfGameStats, { data: { gameId: 99 } }]))
+    handle("null")
+    expect(end).not.toHaveBeenCalled()
+    events.stop()
+  })
+
   it("does not turn Reconnect into game end and deduplicates InProgress start", () => {
     const events = new LcuEvents(credentials)
     const start = vi.fn()
@@ -54,6 +89,19 @@ describe("LcuEvents gameflow semantics", () => {
     handle(message("InProgress"))
 
     expect(start).toHaveBeenCalledTimes(2)
+    events.stop()
+  })
+
+  it("retains the game identity when InProgress repeats for a different game", () => {
+    const events = new LcuEvents(credentials)
+    const phases: number[] = []
+    events.on("phase", (_phase, data) => phases.push(data.gameData.gameId))
+    const handle = (events as unknown as { handleMessage(raw: string): void }).handleMessage.bind(events)
+    handle(message("InProgress"))
+    handle(JSON.stringify([8, LCUEvents.GameSession, {
+      data: { phase: "InProgress", gameData: { gameId: 2 } },
+    }]))
+    expect(phases).toEqual([1, 2])
     events.stop()
   })
 

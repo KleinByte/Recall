@@ -78,6 +78,7 @@ export class RiotRateLimiter {
 
   async acquire(scope: string, signal?: AbortSignal) {
     while (true) {
+      signal?.throwIfAborted()
       const now = this.now()
       let delay = 0
 
@@ -142,7 +143,7 @@ export class RiotRateLimiter {
     limitHeader: string | null,
     countHeader: string | null,
   ) {
-    const limits = pairs(limitHeader)
+    const limits = pairs(limitHeader).filter((limit) => limit.count > 0)
     if (limits.length === 0) return
 
     const counts = new Map(

@@ -5,8 +5,11 @@ import { MatchesRepository } from "../electron/main/database/matches-repo.js"
 import { ParticipantsRepository } from "../electron/main/database/participants-repo.js"
 import { ChampSelectRepository } from "../electron/main/database/champ-select-repo.js"
 import { MatchSourceRepository } from "../electron/main/database/match-source-repo.js"
+import { TimelineRepository } from "../electron/main/database/timeline-repo.js"
 import { MatchSync } from "../electron/main/match-sync.js"
+import { LcuRequestError } from "../electron/main/lcu-client.js"
 import type { LcuGame, ParticipantRow } from "../electron/main/matches/types.js"
+import { mapTimeline, TIMELINE_MAPPER_VERSION } from "../electron/main/riot/timeline-mapper.js"
 
 const PUUID = "test-puuid"
 
@@ -181,6 +184,70 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks())
 
 describe("MatchSync", () => {
+  it("announces the just-finished match once without treating old imports as live records", async () => {
+    const client = new FakeClient([aramGame(1)])
+    const sync = new MatchSync(client as never, repo, PUUID)
+    expect((await sync.syncNow()).postGameId).toBeUndefined()
+    const recent = { ...aramGame(2), gameCreation: Date.now() - 1_210_000 }
+    client.setGames([aramGame(1), recent])
+    expect((await sync.syncNow()).postGameId).toBe(2)
+    client.setGames([recent, aramGame(3)])
+    expect(await sync.syncNow()).toMatchObject({ inserted: 1, postGameId: undefined })
+  })
+
+  it("does not store a stale history response after the session is closed", async () => {
+    const client = new FakeClient([aramGame(1)])
+    let current = true
+    const sync = new MatchSync(client as never, repo, PUUID, participants, undefined, undefined,
+      new MatchSourceRepository(db), undefined, () => current)
+    const pending = sync.syncNow()
+    current = false
+    expect((await pending).inserted).toBe(0)
+    expect(repo.getMatch(1, PUUID)).toBeUndefined()
+  })
+
+  it("uses the current-summoner route only when it can confirm ownership", async () => {
+    let owner = PUUID
+    const request = vi.fn(async (path: string) => {
+      if (path.includes("game-queues")) return []
+      if (!path.includes("/current-summoner/")) throw new LcuRequestError(404, path)
+      const game = aramGame(1)
+      game.participants[0].participantId = 7
+      game.participantIdentities = [{ participantId: 7, player: { puuid: owner } }]
+      return { games: { games: [game] } }
+    })
+    const sources = new MatchSourceRepository(db)
+    const sync = new MatchSync({ request } as never, repo, PUUID, undefined, undefined, undefined, sources)
+    expect(await sync.syncNow()).toMatchObject({ inserted: 1, fetched: 1 })
+    expect(request).toHaveBeenCalledWith(
+      "/lol-match-history/v1/products/lol/current-summoner/matches?begIndex=0&endIndex=19",
+    )
+    owner = "different-player"
+    vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    expect(await sync.syncNow()).toMatchObject({ inserted: 0, historyUnavailable: true })
+    expect(db.prepare("SELECT count(*) AS n FROM match_source_payloads WHERE kind = 'history_page'").get())
+      .toEqual({ n: 1 })
+  })
+
+  it("coalesces overlapping polls, skips a missing detail and retries it on the next sync", async () => {
+    const client = new FakeClient([aramGame(1), aramGame(2)])
+    let skip = true
+    client.buildDetail = (gameId) => {
+      if (skip) {
+        skip = false
+        throw new LcuRequestError(404, "unavailable")
+      }
+      return buildLobby(gameId)
+    }
+    vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    const sync = new MatchSync(client as never, repo, PUUID, participants)
+    const pending = sync.syncNow()
+    expect(sync.syncNow()).toBe(pending)
+    expect(await pending).toMatchObject({ inserted: 2, lobbies: 1 })
+    expect(await sync.syncNow()).toMatchObject({ inserted: 0, lobbies: 1 })
+    expect(countStoredLobbies(PUUID)).toBe(2)
+  })
+
   it("stores every mode without losing Arena or rotating games", () => {
     const games = [
       ...[1, 2, 3, 4].map((id) => aramGame(id)),
@@ -256,6 +323,7 @@ describe("MatchSync", () => {
     const sync = new MatchSync(failing as never, repo, PUUID)
 
     await expect(sync.syncNow()).resolves.toEqual({
+      historyUnavailable: true,
       fetched: 0,
       inserted: 0,
       graded: 0,
@@ -296,6 +364,43 @@ describe("MatchSync", () => {
 
     expect(second.graded).toBe(0)
     expect(gradeStoredMatch).toHaveBeenCalledOnce()
+  })
+
+  it("does not abandon later lobbies or their labels after a grade transaction fails", async () => {
+    const client = new FakeClient([aramGame(1), aramGame(2)])
+    const gradeStoredMatch = vi.fn((gameId: number) => {
+      if (gameId === 1) throw new Error("simulated interruption")
+      return "ready"
+    })
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    const sync = new MatchSync(client as never, repo, PUUID, participants,
+      undefined, undefined, new MatchSourceRepository(db), { gradeStoredMatch } as never)
+    expect(await sync.syncNow()).toMatchObject({ inserted: 2, graded: 1, lobbies: 2 })
+    expect(warning).toHaveBeenCalledWith("Could not grade stored game 1: simulated interruption")
+    expect(gradeStoredMatch).toHaveBeenCalledWith(2, PUUID)
+    expect(repo.needsLabelEvaluation(1, PUUID)).toBe(false)
+    expect(db.prepare(`
+      SELECT COUNT(*) AS n FROM match_source_payloads
+      WHERE kind = 'scoreboard_detail' AND mapping_status = 'mapped'
+    `).get()).toEqual({ n: 2 })
+  })
+
+  it("retries an owner-only scoreboard while leaving complete lobbies untouched", async () => {
+    const client = new FakeClient([aramGame(1), riftGame(2)])
+    client.buildDetail = (gameId) => {
+      const detail = buildLobby(gameId)
+      if (gameId === 1) detail.participants = detail.participants.slice(0, 1)
+      return detail
+    }
+    const sync = new MatchSync(client as never, repo, PUUID, participants)
+    await sync.syncNow()
+    expect(participants.getMatchDetail(1, PUUID).participants).toHaveLength(1)
+    client.buildDetail = buildLobby
+    await sync.syncNow()
+    expect(participants.getMatchDetail(1, PUUID).participants).toHaveLength(10)
+    await sync.syncNow()
+    expect(client.requests.filter((path) => path.endsWith("/games/1"))).toHaveLength(2)
+    expect(client.requests.filter((path) => path.endsWith("/games/2"))).toHaveLength(1)
   })
 
   it("still records matches when grading fails", async () => {
@@ -378,6 +483,39 @@ describe("MatchSync", () => {
     await sync.syncNow()
 
     expect(countStoredLobbies(PUUID)).toBe(2)
+  })
+
+  it("re-evaluates local detail with the selected timeline and retained Match-V5 evidence", async () => {
+    const client = new FakeClient([riftGame(1)])
+    const sync = new MatchSync(client as never, repo, PUUID, participants)
+    await sync.syncNow()
+    const lobby = participants.getMatchDetail(1, PUUID).participants
+    const teams = new Map(lobby.map((row) => [row.participantId, row.teamId]))
+    const timeline = mapTimeline([{
+      timestamp: 1_200_000,
+      participantFrames: Object.fromEntries(lobby.map(({ participantId }) => [
+        participantId, { participantId, totalGold: 12_000 },
+      ])),
+      events: [{
+        type: "CHAMPION_KILL", timestamp: 90_000, killerId: 2, victimId: 6, assistingParticipantIds: [1],
+      }],
+    }], 1, teams)
+    new TimelineRepository(db).persistReady({
+      gameId: 1, puuid: PUUID, source: "league_client", sourceMatchId: "1",
+      mapperVersion: TIMELINE_MAPPER_VERSION, timeline, capturedAt: Date.now(),
+    })
+    db.prepare(`
+      UPDATE match_participants SET detail_version = 1, extended_metrics_json = '{"objectivesStolen":1}'
+      WHERE game_id = 1 AND is_player = 1
+    `).run()
+    await sync.syncNow()
+    const labels = repo.getPerformanceLabels(1, PUUID)
+    expect(labels.find((label) => label.id === "first_blood_assist")).toMatchObject({
+      source: "timeline", evidence: { timestamp: 90_000 },
+    })
+    expect(labels.find((label) => label.id === "objective_thief")).toMatchObject({
+      source: "match_v5", evidence: { objectivesStolen: 1 },
+    })
   })
 
   it("does not fetch a game twice to store its lobby", async () => {

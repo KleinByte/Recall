@@ -43,6 +43,8 @@ import {
   isGradeCoreSource,
 } from "../matches/grade-core-facts.js"
 import { sessionize } from "../matches/analytics.js"
+import { optionalMetric, parseExtendedMetrics } from "../matches/rvi-summary.js"
+import { MAX_ANALYTIC_MATCH_DURATION_SECS } from "../../../src/helpers/time-contract-core.js"
 
 export interface BucketRow {
   label: string
@@ -90,10 +92,10 @@ export interface BuiltItem {
 export interface InsightMetrics {
   kda: number
   deaths: number
-  damagePerMinute: number
-  damageTakenPerMinute: number
-  goldPerMinute: number
-  csPerMinute: number
+  damagePerMinute?: number
+  damageTakenPerMinute?: number
+  goldPerMinute?: number
+  csPerMinute?: number
   visionPerMinute?: number
   objectiveDamagePerMinute?: number
   ccPerMinute?: number
@@ -304,6 +306,22 @@ function lobbyScope(filter: StatsFilter) {
   return { conditions, params }
 }
 
+/** One shape check for both per-game evidence and aggregate team shares. */
+function lobbyShape(conditions: string[]) {
+  return `WITH game_stats AS (
+    SELECT p.game_id,
+           COUNT(*) AS total_participants,
+           COUNT(DISTINCT p.team_id) AS team_count,
+           COUNT(DISTINCT CASE WHEN p.participant_id > 0 AND p.team_id > 0
+                               THEN p.participant_id END) AS valid_participants,
+           SUM(p.is_player) AS owner_count
+    FROM match_participants p
+    LEFT JOIN matches m ON m.game_id = p.game_id AND m.puuid = p.puuid
+    WHERE ${conditions.join(" AND ")}
+    GROUP BY p.game_id
+  )`
+}
+
 const rate = (wins: number, games: number) => (games === 0 ? 0 : wins / games)
 
 const finiteInRange = (value: unknown, minimum: number, maximum: number): value is number =>
@@ -379,7 +397,8 @@ function selectedGradeResults(
 function accountSessionContexts(db: Database, puuid: string): Map<number, AccountSessionContext> {
   const rows = db.prepare(
     `SELECT game_id AS gameId, played_at AS startedAt,
-            duration_secs AS durationSecs, win, champion_id AS championId
+            CASE WHEN duration_quality IN ('invalid', 'inconsistent') THEN 0
+                 ELSE duration_secs END AS durationSecs, win, champion_id AS championId
      FROM matches
      WHERE puuid = ? AND is_matched = 1
      ORDER BY played_at ASC, game_id ASC`,
@@ -884,7 +903,8 @@ export class InsightsRepository {
 
     const row = this.db
       .prepare(
-        `SELECT COUNT(*) AS games,
+        `${lobbyShape(conditions)}
+         SELECT COUNT(*) AS games,
                 AVG(damageShare) AS damageShare,
                 AVG(goldShare)   AS goldShare,
                 AVG(killShare)   AS killShare
@@ -899,12 +919,16 @@ export class InsightsRepository {
            FROM match_participants p
            LEFT JOIN matches m
              ON m.game_id = p.game_id AND m.puuid = p.puuid
+           JOIN game_stats gs ON gs.game_id = p.game_id
            WHERE ${conditions.join(" AND ")}
            GROUP BY p.game_id, p.team_id
-           HAVING SUM(p.is_player) = 1
+           HAVING SUM(p.is_player) = 1 AND gs.owner_count = 1
+             AND (COALESCE(m.mode_family, 'other') NOT IN ('sr', 'aram', 'classic')
+                  OR (COUNT(*) = 5 AND gs.team_count = 2
+                      AND gs.total_participants = 10 AND gs.valid_participants = 10))
          )`,
       )
-      .get(...params) as {
+      .get(...params, ...params) as {
       games: number
       damageShare: number | null
       goldShare: number | null
@@ -1010,7 +1034,7 @@ export class InsightsRepository {
       .prepare(
         `SELECT game_id, played_at, mode, mode_family, queue_id, win,
                 grade, grade_score, role_fit_score, champion_id,
-                ${normalizedRole()} AS resolved_role, duration_secs,
+                ${normalizedRole()} AS resolved_role, duration_secs, duration_quality,
                 kills, deaths, assists,
                 damage_to_champions, damage_taken, damage_self_mitigated,
                 total_heal, gold_earned,
@@ -1032,6 +1056,7 @@ export class InsightsRepository {
       champion_id: number
       resolved_role: string | null
       duration_secs: number
+      duration_quality: string | null
       kills: number
       deaths: number
       assists: number
@@ -1054,16 +1079,7 @@ export class InsightsRepository {
     const { conditions, params: lobbyParams } = lobbyScope(filter)
     const lobbyRows = this.db
       .prepare(
-        `WITH game_stats AS (
-           SELECT p.game_id,
-                  COUNT(*) AS total_participants,
-                  COUNT(DISTINCT p.team_id) AS team_count
-           FROM match_participants p
-           LEFT JOIN matches m
-             ON m.game_id = p.game_id AND m.puuid = p.puuid
-           WHERE ${conditions.join(" AND ")}
-           GROUP BY p.game_id
-         )
+        `${lobbyShape(conditions)}
          SELECT p.game_id,
                 SUM(CASE WHEN p.is_player = 1 THEN p.kills ELSE 0 END) AS player_kills,
                 SUM(CASE WHEN p.is_player = 1 THEN p.assists ELSE 0 END) AS player_assists,
@@ -1071,13 +1087,16 @@ export class InsightsRepository {
                 SUM(p.kills) AS team_kills,
                 SUM(p.damage_to_champions) AS team_damage,
                 COUNT(*) AS participant_count,
+                MAX(CASE WHEN p.is_player = 1 THEN p.total_heals_on_teammates END) AS player_heals,
+                MAX(CASE WHEN p.is_player = 1 THEN p.total_damage_shielded_on_teammates END) AS player_shields,
                 MAX(CASE WHEN p.is_player = 1 THEN p.extended_metrics_json ELSE NULL END) AS player_extended_json,
                 MAX(CASE WHEN p.is_player = 1 THEN p.grade_core_complete ELSE NULL END) AS player_grade_core_complete,
                 MAX(CASE WHEN p.is_player = 1 THEN p.grade_core_source ELSE NULL END) AS player_grade_core_source,
                 MAX(CASE WHEN p.is_player = 1 THEN p.grade_core_missing_fields_json ELSE NULL END) AS player_grade_core_missing_fields_json,
                 MAX(CASE WHEN p.is_player = 1 THEN p.grade_core_contract_version ELSE NULL END) AS player_grade_core_contract_version,
                 gs.total_participants,
-                gs.team_count
+                gs.team_count,
+                gs.valid_participants
          FROM match_participants p
          LEFT JOIN matches m
            ON m.game_id = p.game_id AND m.puuid = p.puuid
@@ -1085,7 +1104,7 @@ export class InsightsRepository {
            ON gs.game_id = p.game_id
          WHERE ${conditions.join(" AND ")}
          GROUP BY p.game_id, p.team_id
-         HAVING SUM(p.is_player) = 1`,
+         HAVING SUM(p.is_player) = 1 AND gs.owner_count = 1`,
       )
       .all(...lobbyParams, ...lobbyParams) as {
       game_id: number
@@ -1095,12 +1114,15 @@ export class InsightsRepository {
       team_kills: number
       team_damage: number
       participant_count: number
+      player_heals: number | null
+      player_shields: number | null
       player_extended_json: string | null
       player_grade_core_complete: number | null
       player_grade_core_source: string | null
       player_grade_core_missing_fields_json: string | null
       player_grade_core_contract_version: number | null
       total_participants: number
+      valid_participants: number
       team_count: number
     }[]
 
@@ -1110,8 +1132,13 @@ export class InsightsRepository {
       const lobby = lobbyMap.get(m.game_id)
       const activeGrade = activeGrades.get(m.game_id)
       const sessionContext = sessionContexts.get(m.game_id)
-      const completeLobby = !!lobby && lobby.total_participants >= 10 && lobby.team_count >= 2
-      const durationMins = Math.max(1, m.duration_secs) / 60
+      const completeLobby = !!lobby && lobby.total_participants === 10 &&
+        lobby.valid_participants === 10 && lobby.team_count === 2 && lobby.participant_count === 5
+      const durationMins = Number.isSafeInteger(m.duration_secs) && m.duration_secs > 0 &&
+          m.duration_secs <= MAX_ANALYTIC_MATCH_DURATION_SECS &&
+          m.duration_quality !== "invalid" && m.duration_quality !== "inconsistent"
+        ? m.duration_secs / 60 : undefined
+      const pace = (value: number) => durationMins === undefined ? undefined : value / durationMins
 
       let gradeCoreMissingFields: unknown = null
       try {
@@ -1125,35 +1152,17 @@ export class InsightsRepository {
         isGradeCoreSource(gradeCoreSource) && gradeCoreSource !== "legacy_unknown" &&
         Array.isArray(gradeCoreMissingFields) && gradeCoreMissingFields.length === 0
 
-      let extendedMetrics: Record<string, number | boolean | string> = {}
-      if (lobby?.player_extended_json) {
-        try {
-          extendedMetrics = JSON.parse(lobby.player_extended_json)
-        } catch {
-          // Defensive: leave empty if parse fails
-        }
-      }
-
-      const healValue =
-        typeof extendedMetrics.totalHealsOnTeammates === "number"
-          ? extendedMetrics.totalHealsOnTeammates
-          : undefined
-      const shieldValue =
-        typeof extendedMetrics.totalDamageShieldedOnTeammates === "number"
-          ? extendedMetrics.totalDamageShieldedOnTeammates
-          : undefined
-
-      const allyHealShieldPerMinute =
-        healValue !== undefined || shieldValue !== undefined
-          ? ((healValue ?? 0) + (shieldValue ?? 0)) / durationMins
-          : undefined
-
-      const csPerMin = (m.total_minions_killed + m.neutral_minions) / durationMins
+      const extended = parseExtendedMetrics(lobby?.player_extended_json)
+      const heal = optionalMetric(lobby?.player_heals, extended, "totalHealsOnTeammates")
+      const shield = optionalMetric(lobby?.player_shields, extended, "totalDamageShieldedOnTeammates")
+      const allyHealShieldPerMinute = heal !== undefined && shield !== undefined
+        ? pace(heal + shield) : undefined
+      const csPerMin = pace(m.total_minions_killed + m.neutral_minions)
 
       return {
         gameId: m.game_id,
         playedAt: m.played_at,
-        endedAt: m.duration_secs > 0
+        endedAt: durationMins !== undefined
           ? m.played_at + m.duration_secs * 1_000
           : undefined,
         mode: m.mode,
@@ -1171,25 +1180,26 @@ export class InsightsRepository {
         metrics: {
           kda: m.deaths === 0 ? m.kills + m.assists : (m.kills + m.assists) / m.deaths,
           deaths: m.deaths,
-          damagePerMinute: m.damage_to_champions / durationMins,
-          damageTakenPerMinute: m.damage_taken / durationMins,
-          goldPerMinute: m.gold_earned / durationMins,
+          damagePerMinute: pace(m.damage_to_champions),
+          damageTakenPerMinute: pace(m.damage_taken),
+          goldPerMinute: pace(m.gold_earned),
           csPerMinute: csPerMin,
-          visionPerMinute: coreFactsObserved ? m.vision_score / durationMins : undefined,
+          visionPerMinute: coreFactsObserved ? pace(m.vision_score) : undefined,
           objectiveDamagePerMinute: coreFactsObserved
-            ? m.damage_objectives / durationMins
+            ? pace(m.damage_objectives)
             : undefined,
-          ccPerMinute: coreFactsObserved ? m.time_ccing_others / durationMins : undefined,
+          ccPerMinute: coreFactsObserved ? pace(m.time_ccing_others) : undefined,
           killParticipation:
             completeLobby && lobby.team_kills > 0
-              ? (lobby.player_kills + lobby.player_assists) / lobby.team_kills
+              ? Math.min(1, (lobby.player_kills + lobby.player_assists) / lobby.team_kills)
               : undefined,
           teamDamageShare:
             completeLobby && lobby.team_damage > 0 ? lobby.player_damage / lobby.team_damage : undefined,
           allyHealShieldPerMinute:
             completeLobby ? allyHealShieldPerMinute : undefined,
         },
-        styleAxes: coreFactsObserved ? computePerGameAxes({
+        styleAxes: coreFactsObserved && durationMins !== undefined && csPerMin !== undefined
+          ? computePerGameAxes({
           kills: m.kills,
           assists: m.assists,
           damageToChampions: m.damage_to_champions,
@@ -1262,7 +1272,7 @@ export class InsightsRepository {
    * non-legacy recipe, its ready owner attempt, result, and immutable versioned
   * breakdown all agree on the exact recipe identity.
   */
-  getRviObservations(filter: StatsFilter, limit?: number): RviObservationSet | undefined {
+  getRviObservations(filter: StatsFilter & { gameId?: number }, limit?: number): RviObservationSet | undefined {
     const selected = getCompatibleGradeRecipeSelection(this.db)
     if (!selected) return undefined
     const metricRepository = new MetricObservationsRepository(this.db)
@@ -1294,6 +1304,11 @@ export class InsightsRepository {
       selected.recipeId,
     ]
 
+    // Match review needs this game alone. Rounded import times can collide.
+    if (filter.gameId !== undefined) {
+      conditions.push("m.game_id = ?")
+      params.push(filter.gameId)
+    }
     if (filter.mode) {
       conditions.push("m.mode = ?")
       params.push(filter.mode)
@@ -1364,6 +1379,7 @@ export class InsightsRepository {
         filter.puuid,
         CANONICAL_RVI_STORAGE_PARTITION,
         selectedRvi.recipeId,
+        rows.map((row) => row.gameId),
       )) {
         const key = `${metric.gameId}:${metric.participantId}`
         const group = storedMetricsByMatch.get(key) ?? []

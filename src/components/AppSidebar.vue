@@ -13,6 +13,7 @@ import RecallMark from "./RecallMark.vue"
 defineProps<{
   page: PageId
   connected: boolean
+  clientVersion?: string
   summoner: Summoner | null
   refreshing: boolean
   refreshMessage: string | null
@@ -158,11 +159,15 @@ const navSections: NavigationSection[] = [
       {{ refreshMessage }}
     </p>
 
-    <div class="status">
+    <div
+      class="status"
+      role="status"
+      :title="connected ? (clientVersion ? 'League client ' + clientVersion + ' connected' : 'Client connected') : 'Client not detected'"
+    >
       <div class="status-row">
         <span class="dot" :class="{ online: connected }" />
         <span v-if="!collapsed" class="status-text">
-          {{ connected ? "Client connected" : "Client not detected" }}
+          {{ connected ? (clientVersion ? 'Connected · ' + clientVersion : 'Client connected') : 'Client not detected' }}
         </span>
       </div>
       <div v-if="summoner && !collapsed" class="summoner">

@@ -10,6 +10,7 @@ import {
 import { evaluateMinimapVisualCv, OpenCvMinimapLocator } from
   "../electron/main/vision/opencv-calibration.js"
 import { loadOpenCv } from "../electron/main/vision/opencv-runtime.js"
+import { VisionPipeline } from "../electron/main/vision/vision-pipeline.js"
 import {
   calibrationHintsFromLeagueSettings,
   parseLeagueGameConfig,
@@ -27,9 +28,9 @@ function pixel(target: RgbaFrame, x: number, y: number, rgba: readonly number[])
   target.data.set(rgba, (y * target.width + x) * 4)
 }
 
-function drawMap(target: RgbaFrame, placement: "left" | "right", size: number) {
-  const originX = placement === "left" ? 0 : target.width - size
-  const originY = target.height - size
+function drawMap(target: RgbaFrame, placement: "left" | "right", size: number, margin = 0) {
+  const originX = placement === "left" ? margin : target.width - size - margin
+  const originY = target.height - size - margin
   const palette = [
     [15, 23, 25, 255],
     [27, 54, 47, 255],
@@ -69,6 +70,20 @@ function drawMap(target: RgbaFrame, placement: "left" | "right", size: number) {
       for (let x = -7; x <= 7; x += 1) {
         if (Math.hypot(x, y) <= 7) pixel(target, centerX + x, centerY + y, color)
       }
+    }
+  }
+}
+
+function drawTrim(target: RgbaFrame, placement: "left" | "right", size: number, margin = 0) {
+  const originX = placement === "left" ? margin : target.width - size - margin
+  const originY = target.height - size - margin
+  for (let d = 0; d < 5; d++) {
+    const color = d === 1 || d === 2 ? [136, 113, 74, 255] : [10, 14, 17, 255]
+    for (let i = d; i < size - d; i++) {
+      pixel(target, originX + i, originY + d, color)
+      pixel(target, originX + i, originY + size - 1 - d, color)
+      pixel(target, originX + d, originY + i, color)
+      pixel(target, originX + size - 1 - d, originY + i, color)
     }
   }
 }
@@ -131,6 +146,95 @@ describe("minimap calibration", () => {
     const panel = frame(160, 160, [10, 15, 18, 255])
     drawHudPanel(panel, "right", 160)
     expect(evaluateMinimapVisualCv(cv, panel).valid).toBe(false)
+  })
+
+  it.each(["left", "right"] as const)("measures a framed %s map when the HUD scale is missing", async (placement) => {
+    const screenshot = frame(1_920, 1_080, [11, 13, 16, 255])
+    drawMap(screenshot, placement, 308, 9)
+    drawTrim(screenshot, placement, 308, 9)
+    const result = new OpenCvMinimapLocator(await loadOpenCv()).locate(screenshot)
+    expect(result.visual?.valid).toBe(true)
+    expect(result.calibration?.placement).toBe(placement)
+    const bounds = result.calibration!.innerMapRect
+    expect(Math.abs(bounds.width - 282)).toBeLessThan(4)
+    expect(Math.abs(bounds.y - (1_080 - 9 - 308 + 13))).toBeLessThan(3)
+    expect(Math.abs(bounds.x - (placement === "left" ? 22 : 1_920 - 9 - 308 + 13))).toBeLessThan(3)
+  })
+
+  it("corrects a still-textured cached crop after a same-side HUD resize", async () => {
+    const pipeline = new VisionPipeline(await loadOpenCv(), 320)
+    const input = { sessionId: "session", hints: { placement: "right" as const, minimapScale: 1 } }
+    const screenshot = frame(1_920, 1_080, [11, 13, 16, 255])
+    try {
+      drawMap(screenshot, "right", 270)
+      drawTrim(screenshot, "right", 270)
+      const before = pipeline.calibrate({ ...input, frame: screenshot })
+      expect(before.calibration?.minimapRect.width).toBe(270)
+      drawMap(screenshot, "right", 308)
+      drawTrim(screenshot, "right", 308)
+      const resized = pipeline.calibrate({ ...input, frame: screenshot, calibration: before.calibration })
+      expect(resized.calibration?.minimapRect.width).toBe(308)
+      expect(resized.diagnostics.evaluatedCandidates).toBeGreaterThan(0)
+      const repeated = pipeline.calibrate({ ...input, frame: screenshot, calibration: resized.calibration })
+      expect(repeated.calibration).toEqual(resized.calibration)
+      expect(repeated.diagnostics.evaluatedCandidates).toBe(0)
+    } finally {
+      pipeline.close()
+    }
+  })
+
+  it("does not inset the map twice when its only trim follows the inner edge", async () => {
+    const screenshot = frame(1_920, 1_080, [11, 13, 16, 255])
+    drawMap(screenshot, "left", 308)
+    drawTrim(screenshot, "left", 288, 10)
+    const locator = new OpenCvMinimapLocator(await loadOpenCv())
+    const { calibration } = locator.locate(screenshot, { placement: "left", minimapScale: 1.5 })
+    expect(calibration?.minimapRect).toEqual({ x: 0, y: 772, width: 308, height: 308 })
+    expect(calibration?.innerMapRect.width).toBeCloseTo(282.128)
+  })
+
+  it("requires map evidence inside a frame and rejects conflicting corners", async () => {
+    const screenshot = frame(1_280, 720, [10, 14, 17, 255])
+    const locator = new OpenCvMinimapLocator(await loadOpenCv())
+    drawHudPanel(screenshot, "left", 205)
+    drawTrim(screenshot, "left", 205)
+    expect(locator.locate(screenshot, { placement: "left" }).calibration).toBeUndefined()
+    drawMap(screenshot, "right", 205)
+    drawTrim(screenshot, "right", 205)
+    expect(locator.locate(screenshot, { placement: "left" }).calibration).toBeUndefined()
+    expect(locator.getDiagnostics().failureReason).toBe("hint_mismatch")
+    expect(locator.locate(screenshot, { placement: "right", minimapScale: 3 }).calibration).toBeUndefined()
+    expect(locator.getDiagnostics().failureReason).toBe("hint_mismatch")
+    drawMap(screenshot, "left", 205)
+    drawTrim(screenshot, "left", 205)
+    expect(locator.locate(screenshot).calibration).toBeUndefined()
+    expect(locator.getDiagnostics().failureReason).toBe("ambiguous_corner")
+    expect(locator.locate(screenshot, { placement: "right" }).calibration?.placement).toBe("right")
+  })
+
+  it("relocates a visually stale cached crop and reuses only a verified crop", async () => {
+    const pipeline = new VisionPipeline(await loadOpenCv(), 320)
+    const screenshot = frame(1_280, 720, [8, 10, 12, 255])
+    const cached = createCalibration({
+      sourceWidth: 1_280,
+      sourceHeight: 720,
+      minimapRect: { x: 1_075, y: 515, width: 205, height: 205 },
+      placement: "right",
+    })
+    const input = { sessionId: "session", frame: screenshot, hints: { minimapScale: 1.5 } }
+    try {
+      expect(pipeline.calibrate({ ...input, calibration: cached }).calibration).toBeUndefined()
+      drawMap(screenshot, "left", 205)
+      const recovered = pipeline.calibrate({ ...input, calibration: cached })
+      expect(recovered.calibration?.placement).toBe("left")
+      expect(recovered.diagnostics.evaluatedCandidates).toBeGreaterThan(0)
+      expect(recovered.visual?.valid).toBe(true)
+      const verified = pipeline.calibrate({ ...input, calibration: recovered.calibration })
+      expect(verified.diagnostics.evaluatedCandidates).toBe(0)
+      expect(verified.visual?.valid).toBe(true)
+    } finally {
+      pipeline.close()
+    }
   })
 
   it("invalidates old versions and cached crops that disagree with League HUD scale", () => {

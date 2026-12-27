@@ -13,7 +13,7 @@ import { restoreDatabaseFromSelectedBackup } from
   "../electron/main/database/recovery.js"
 import { listRecoveryBackups } from
   "../electron/main/database/startup-recovery.js"
-import { latestSchemaVersion } from "../electron/main/database/migrations.js"
+import { latestSchemaVersion, migrations } from "../electron/main/database/migrations.js"
 
 const configuredRoot = process.env.RECALL_TEST_DATABASE_ROOT?.trim()
 const root = configuredRoot
@@ -26,7 +26,7 @@ const activePath = path.join(userData, "stats.db")
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 
 describe("Docker-volume database recovery", () => {
-  it("opens without v38, chooses a healthy backup, migrates it, and preserves v38", async () => {
+  it("migrates a healthy Recall backup and preserves the incompatible newer history", async () => {
     mkdirSync(userData, { recursive: true })
     mkdirSync(backupDir, { recursive: true })
 
@@ -39,7 +39,8 @@ describe("Docker-volume database recovery", () => {
 
     const healthyPath = path.join(backupDir, "stats-1700000000000.db")
     const healthy = new Database(healthyPath)
-    healthy.pragma("user_version = 0")
+    healthy.exec(migrations[0].up)
+    healthy.pragma("user_version = 1")
     healthy.close()
     writeFileSync(path.join(backupDir, "stats-1800000000000.db"), "damaged")
 

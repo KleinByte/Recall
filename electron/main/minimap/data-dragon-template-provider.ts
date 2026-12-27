@@ -152,6 +152,11 @@ export class DataDragonTemplateProvider {
           }
           return manifest
         })
+        .catch((error) => {
+          // Let the integration's bounded retry reread a temporarily unavailable manifest.
+          this.manifest = undefined
+          throw error
+        })
     }
     return this.manifest
   }

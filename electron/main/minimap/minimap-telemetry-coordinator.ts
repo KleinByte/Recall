@@ -209,6 +209,7 @@ export class MinimapTelemetryCoordinator {
   private loopTask?: Promise<void>
   private evidenceTask?: Promise<void>
   private stopping?: Promise<void>
+  private terminalStopRequested = false
   private captureSessionId?: string
   private startInFlight?: Promise<void>
   private startupGameId?: number
@@ -358,7 +359,7 @@ export class MinimapTelemetryCoordinator {
 
   private async performStart() {
     const context = this.context
-    if (context?.gameId === undefined ||
+    if (this.terminalStopRequested || context?.gameId === undefined ||
         this.captureEligibilityReason(context) !== "eligible" || this.abort) return
     const gameId = context.gameId
     if (this.startupGameId !== gameId || this.needsSessionReset) {
@@ -389,13 +390,22 @@ export class MinimapTelemetryCoordinator {
       await this.backend.start()
       // The integration serializes updates, but retain a defensive context
       // check so a direct caller cannot attach a late stream to another game.
-      if (this.context?.gameId !== gameId ||
+      if (this.terminalStopRequested || this.context?.gameId !== gameId ||
           this.captureEligibilityReason(this.context) !== "eligible") {
         await this.backend.stop().catch(() => undefined)
         return
       }
       this.clearStartupRetryTimer()
       this.nextStartAttemptAt = 0
+      // Reacquiring a window, re-enabling telemetry or restarting Recall
+      // creates a new stream for the same route. Only load this owner's game.
+      const previousClears = this.repository.listCampClears(gameId, context.puuid)
+      this.localClearCount = 0
+      for (const event of previousClears) {
+        this.lastRecordedClearAt.set(event.campKey, event.clearedAtMs)
+        this.liveCampInference.markObservedClear(event.campKey, event.clearedAtMs)
+        if (event.attribution === "local") this.localClearCount++
+      }
       this.abort = new AbortController()
       this.sessionStartedMonotonicMs = performance.now()
       this.captureSessionId = this.repository.startCaptureSession({
@@ -409,6 +419,7 @@ export class MinimapTelemetryCoordinator {
       const runtime = await this.vision.initialize(this.options.canonicalSize)
       await this.vision.setCampTemplates(this.campTemplates.snapshot())
       await this.vision.setRoster(captureSessionId, gameId, this.templates)
+      if (this.terminalStopRequested) return
       this.health.visionEngine = runtime.engine
       this.health.opencvVersion = runtime.opencvVersion
       if (context.debugEnabled) {
@@ -461,23 +472,30 @@ export class MinimapTelemetryCoordinator {
   }
 
   stop(status: "complete" | "capture_unavailable" | "calibration_required" | "failed" | "aborted") {
+    // A game can end or telemetry can be disabled while stream failure
+    // cleanup is already in progress. The terminal request must win.
+    if (status === "complete" || status === "aborted") {
+      this.terminalStopRequested = true
+      this.clearStartupRetryTimer()
+    }
     if (this.stopping) return this.stopping
     this.stopping = (async () => {
       await this.startInFlight?.catch(() => undefined)
       if (!this.abort && !this.loopTask && !this.evidenceTask &&
           !this.captureSessionId && !this.debugSamplingActive) {
-        if (status === "complete" || status === "aborted") {
-          this.resetStartupRetry()
-          this.health = {
-            ...this.health,
-            state: "idle",
-            nextRetryAt: undefined,
-          }
-        }
         return
       }
       await this.performStop(status)
-    })().finally(() => {
+    })().finally(async () => {
+      // The application may retain this coordinator between games or discard
+      // it on an account switch. Neither case needs a resident ONNX session.
+      if (this.terminalStopRequested) {
+        this.resetStartupRetry()
+        this.context = undefined
+        this.health = { ...this.health, state: "idle", lastErrorCode: undefined }
+        await this.vision.release?.().catch(() => undefined)
+        this.terminalStopRequested = false
+      }
       this.stopping = undefined
     })
     return this.stopping
@@ -509,7 +527,7 @@ export class MinimapTelemetryCoordinator {
       rendererFrameSerial: backend.rendererFrameSerial,
       lastErrorDetail: backend.lastErrorDetail,
       clockSampleCount: this.clock.sampleCount,
-      clockReady: this.clock.sampleCount > 0,
+      clockReady: this.abort !== undefined && this.clock.estimate(performance.now()) !== undefined,
       visionEngine: this.vision.runtime?.engine,
       opencvVersion: this.vision.runtime?.opencvVersion,
       visionWorkerState: this.vision.state,
@@ -519,11 +537,6 @@ export class MinimapTelemetryCoordinator {
         debugErrorCode: debug.lastError,
       } : {}),
     }
-  }
-
-  /** Clears startup backoff after an explicit telemetry disable/enable cycle. */
-  resetFailedStart() {
-    this.resetStartupRetry()
   }
 
   private resetStartupRetry() {
@@ -561,7 +574,8 @@ export class MinimapTelemetryCoordinator {
     context: MinimapTelemetryContext,
   ): NonNullable<MinimapTelemetryHealth["eligibilityReason"]> {
     if (context.phase !== "InProgress") return "phase_not_in_progress"
-    if (context.gameId === undefined) return "game_id_unavailable"
+    if (context.gameId === undefined || !Number.isSafeInteger(context.gameId) ||
+        context.gameId <= 0) return "game_id_unavailable"
     if (context.mapNumber !== 11) return "map_not_summoners_rift"
     if (context.captureClassificationReady === false) return "classification_pending"
     return "eligible"
@@ -600,10 +614,8 @@ export class MinimapTelemetryCoordinator {
     this.calibration = undefined
     this.activeSourceFingerprint = undefined
     this.persistedCalibrationId = undefined
-    const terminal = status === "complete" || status === "aborted"
-    if (terminal) {
-      this.resetStartupRetry()
-    } else {
+    const terminal = this.terminalStopRequested
+    if (!terminal) {
       this.needsSessionReset = true
       this.nextStartAttemptAt = Date.now() + this.options.startupRetryBaseMs
       const gameId = this.context?.gameId
@@ -653,7 +665,8 @@ export class MinimapTelemetryCoordinator {
       const startedAt = performance.now()
       this.health.captureAttempts += 1
       try {
-        await this.processFrame()
+        await this.processFrame(signal)
+        if (signal.aborted) return
         this.consecutiveFailures = 0
         this.health.state = "capturing"
         this.health.lastErrorCode = undefined
@@ -697,6 +710,7 @@ export class MinimapTelemetryCoordinator {
           requestStarted,
           this.context?.localRiotId,
         )
+        if (signal.aborted) return
         const requestEnded = performance.now()
         const midpoint = (requestStarted + requestEnded) / 2
         this.clock.addSample(midpoint, sample.gameTimeMs / 1_000)
@@ -722,7 +736,7 @@ export class MinimapTelemetryCoordinator {
     }
   }
 
-  private async processFrame() {
+  private async processFrame(signal?: AbortSignal) {
     const context = this.context
     if (context?.gameId === undefined || context.phase !== "InProgress" ||
         context.captureClassificationReady === false) return
@@ -732,7 +746,7 @@ export class MinimapTelemetryCoordinator {
 
     let calibration = this.calibration
     let sourceFingerprint = this.activeSourceFingerprint
-    let minimap: RgbaFrame
+    let minimap: RgbaFrame | undefined
 
     const captureRegion = this.backend.captureRegion?.bind(this.backend)
     const regionEligible = Boolean(
@@ -751,6 +765,11 @@ export class MinimapTelemetryCoordinator {
           outputWidth: this.options.canonicalSize,
           outputHeight: this.options.canonicalSize,
         })
+        // The backend can reacquire a different HWND while reading the ROI.
+        // A changed source needs its own full-frame calibration immediately.
+        if (sourceFingerprint !== this.sourceFingerprint(
+          calibration.sourceWidth, calibration.sourceHeight,
+        )) minimap = undefined
       } catch (error) {
         // A window recreation or resolution change can invalidate a previously
         // correct ROI. Force a full-frame OpenCV calibration pass next time.
@@ -759,8 +778,11 @@ export class MinimapTelemetryCoordinator {
         this.lastFullFrameCaptureMs = Number.NEGATIVE_INFINITY
         throw error
       }
-    } else {
+    }
+    if (signal?.aborted) return
+    if (!minimap) {
       const frame = await this.backend.captureFrame()
+      if (signal?.aborted) return
       const sourceWidth = frame.width
       const sourceHeight = frame.height
       this.lastFullFrameCaptureMs = frame.capturedMonotonicMs
@@ -794,6 +816,7 @@ export class MinimapTelemetryCoordinator {
         hints: this.calibrationHints,
         calibration,
       })
+      if (signal?.aborted) return
       const diagnostics = located.diagnostics
       this.health.calibrationCandidatesEvaluated = diagnostics.evaluatedCandidates
       this.health.calibrationCandidatesValid = diagnostics.visuallyValidCandidates
@@ -804,8 +827,15 @@ export class MinimapTelemetryCoordinator {
       this.health.calibrationColoredRatio = diagnostics.bestVisual?.coloredRatio ?? located.visual?.coloredRatio
 
       calibration = located.calibration
-      minimap = located.minimap as RgbaFrame
-      if (!calibration || !minimap) throw new Error("minimap_calibration_required")
+      minimap = located.minimap
+      if (!calibration || !minimap || !located.visual?.valid) {
+        this.calibration = undefined
+        this.health.calibrationFailures += 1
+        this.health.calibrationFailureReason ??= "full_frame_visual_validation"
+        throw new Error("minimap_calibration_required")
+      }
+      this.lastCalibrationValidationMs = minimap.capturedMonotonicMs
+      this.calibrationValidationFailures = 0
       this.calibration = calibration
       this.persistCalibration(sourceFingerprint, calibration)
     }
@@ -832,7 +862,7 @@ export class MinimapTelemetryCoordinator {
 
     // A worker result can arrive after a match/window transition. Never allow
     // pixels from the old session to update tracking or persistence for the new one.
-    if (this.captureSessionId !== vision.sessionId ||
+    if (signal?.aborted || this.captureSessionId !== vision.sessionId ||
         this.context?.gameId !== vision.gameId || vision.gameId !== gameId) return
 
     minimap = vision.frame
@@ -908,7 +938,7 @@ export class MinimapTelemetryCoordinator {
       campStates: this.lastCampObservations,
     }
     if (this.debugSamplingActive) this.debugSampler?.sample(minimap, debugSample)
-    if (context.debugOverlayEnabled) {
+    if (this.context?.debugOverlayEnabled) {
       this.onDebugFrame?.({
         gameId,
         frame: minimap,
