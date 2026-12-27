@@ -28,6 +28,7 @@ export const patchNotes: readonly PatchNoteRelease[] = [
     "Updates champion, item and rune data, including League Classic, and reads item and augment information from the connected client.",
     "Adds page controls to Sessions and Bookmarks and keeps playback on the selected match during a refresh.",
     "Recovers minimap tracking after layout changes and rebuilds interrupted recordings when completed match history is available.",
+    "Opens saved Practice Tool routes and camp clears in Review → Practice. These runs stay out of grades and match stats.",
     "Checks older live recordings against the match clock. Repairing incorrect events can update a score or letter grade.",
     "Checks champion and queue eligibility for pinned challenges and refreshes progress from Settings.",
     "Corrects per-minute stats, ranked progress and comparisons across play sessions. Existing match grades keep their original reference.",

@@ -34,6 +34,14 @@ The gameflow test starts with a saved session, withholds the current game ID, th
 
 The tracker detects champion portraits and HUD features with OpenCV and ONNX. A process restart must confirm the owner and game ID through League before using a saved session. A completed game can recover saved minimap observations after an interrupted finalization. Path reconstruction stays disabled during active play. Recordings can supply death and respawn times even without a League timeline. Older minimap chunks lack a capture-session ID. Roster and elapsed-time checks can reject contradictions, but a reused key with a matching champion, side and plausible clock may be indistinguishable.
 
+### Practice Tool playback
+
+**Review → Practice** appears when the current account has a completed Summoner’s Rift Practice Tool recording with a verified local champion. The picker requires a continuous pair of observations meeting the 0.68 playback threshold or a separately confirmed local camp clear. Playback shows only the local champion and local clears. The strip under the scrubber marks observed movement. Use the position button to jump between sightings and the first-clear list to seek to a camp. Missing positions stay blank. Practice has no competitive scoreboard and stays out of grades, sessions and match statistics.
+
+On an isolated history copy, 13 runs opened with observed movement and one opened with a local camp clear only. One interrupted analysis was rebuilt from saved chunks. Six more practice games had insufficient evidence. All 20 remained outside competitive history. The Electron checks exercised selection, fractional-second seeking, expanding and closing the map, and reopening without a League connection.
+
+### Detector measurements
+
 The optional `pnpm minimap:vision:evaluate` run used the prepared spectator test split described in the [training guide](../minimap_training/README.md). A correct point matches the champion and lies within eight pixels on a 320-pixel map. Each label is matched at most once.
 
 | Observation | Result |
@@ -56,6 +64,6 @@ Separate desktop simulations varied HUD scale, placement and resolution from 720
 - Check the dependency graph with `pnpm audit` and `pnpm audit --prod`. Run `pnpm install --frozen-lockfile` when testing the native build from a fresh checkout.
 - Use `pnpm minimap:roster:check` and `pnpm minimap:roster:check-remote` to compare the local model roster and current portrait data.
 - To rehearse an upgrade, work on a database backup in a separate `RECALL_USER_DATA_DIR`. Check integrity and foreign keys before and after reopening, then compare grade and recipe identities, labels, timeline counts and review navigation.
-- For a live check, start Recall before a Summoner's Rift practice game, confirm capture in Settings, and change the minimap size and side. After the game, check the same moments in Review, including a visible camp clear with advanced jungle timers enabled. Repeat offline after closing League.
+- For a live check, start Recall before a Summoner's Rift practice game, confirm capture in Settings, and change the minimap size and side. After the game, check the same moments in Review → Practice, including a visible camp clear with advanced jungle timers enabled. Repeat offline after closing League.
 
 The connected-client checks used recorded games. No new Summoner's Rift game was played during this pass. The optional keyed Match-V5 import was exercised with fixtures.

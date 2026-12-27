@@ -17,15 +17,18 @@ import {
   bindMinimapParticipants,
   campClearName,
   clampMinimapPlaybackConfidence,
+  DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE,
   minimapCampMarkersAt,
   minimapPlaybackDuration,
+  practiceMapEvidence,
+  practiceMovementWindows,
   reliableMinimapSegments,
   unifiedPlaybackPositionsAt,
   unifiedPlaybackTrailSegments,
   type UnifiedPlaybackSource,
 } from "../helpers/unified-playback"
 import type { CampClearEvent } from "../shared/minimap/contracts"
-import type { MinimapPathingReview } from "../shared/minimap/review"
+import type { MinimapPathingReview, PracticeRecording } from "../shared/minimap/review"
 import type { MatchRow, ParticipantRow } from "../types/stats"
 import type {
   ParticipantLifeInterval,
@@ -33,8 +36,12 @@ import type {
   TimelineFrame,
 } from "../types/review"
 
+type MapParticipant = Pick<ParticipantRow, "participantId" | "championId" | "isPlayer" | "summonerName">
+  & Partial<Pick<ParticipantRow, "teamId">>
+
 const props = defineProps<{
-  match: MatchRow
+  match: PracticeRecording & Pick<MatchRow, "modeFamily"> & Partial<Pick<MatchRow, "mode" | "gameVersion">>
+  practice?: boolean
   participants: ParticipantRow[]
   frames: TimelineFrame[]
   events: TimelineEvent[]
@@ -51,7 +58,7 @@ const emit = defineEmits<{ "update:timestamp": [timestamp: number] }>()
 
 const speed = ref(1)
 const speedOptions = [1, 2, 4, 10] as const
-const focusedParticipantId = ref<number>()
+const focusedParticipantId = ref<number | undefined>(props.practice ? 1 : undefined)
 const expandedParticipantId = ref<number>()
 const expandedMap = ref(false)
 let lastEmittedTimestamp: number | undefined
@@ -64,42 +71,67 @@ const mapName = computed(() => mapId.value === 12
 const mapStyle = computed(() => ({
   backgroundImage: `url("${publicAssetUrl(`game-data/ui/map${mapId.value}.png`)}")`,
 }))
-const minimumCvConfidence = computed(() =>
-  clampMinimapPlaybackConfidence(props.minimumCvConfidence),
-)
+const minimumCvConfidence = computed(() => props.practice
+  ? DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE
+  : clampMinimapPlaybackConfidence(props.minimumCvConfidence))
 const minimapEnabledForMap = computed(() => mapId.value === 11)
-const minimapBindings = computed(() => minimapEnabledForMap.value
-  ? bindMinimapParticipants(props.minimapReview, props.participants)
-  : [],
+// Keep the route cache stable when the parent republishes the clock with a fresh match object.
+const practiceGameId = computed(() => props.practice && props.match.modeFamily === "sr"
+  ? props.match.gameId : undefined)
+const championId = computed(() => props.match.championId)
+const practiceEvidence = computed(() => practiceGameId.value === undefined ? undefined
+  : practiceMapEvidence({ gameId: practiceGameId.value, championId: championId.value }, props.minimapReview))
+const players = computed<MapParticipant[]>(() =>
+  props.practice ? practiceEvidence.value?.participants ?? [] : props.participants,
 )
-const reliableCvSegments = computed(() => minimapEnabledForMap.value
-  ? reliableMinimapSegments(props.minimapReview, minimumCvConfidence.value).filter((segment) =>
+const frames = computed(() => props.practice ? [] : props.frames)
+const events = computed(() => props.practice ? [] : props.events)
+const playbackReview = computed(() => props.practice
+  ? practiceEvidence.value?.review
+  : minimapEnabledForMap.value ? props.minimapReview : undefined)
+const minimapBindings = computed(() => props.practice
+  ? practiceEvidence.value?.bindings ?? []
+  : bindMinimapParticipants(playbackReview.value, props.participants))
+const reliableCvSegments = computed(() => props.practice
+  ? practiceEvidence.value?.review.segments ?? []
+  : reliableMinimapSegments(playbackReview.value, minimumCvConfidence.value).filter((segment) =>
     minimapBindings.value.some((binding) => binding.participantKey === segment.participantKey),
-  )
-  : [],
-)
+  ))
 const mappedCvParticipantIds = computed(() => {
   const segmentKeys = new Set(reliableCvSegments.value.map((segment) => segment.participantKey))
   return minimapBindings.value
     .filter((binding) => segmentKeys.has(binding.participantKey))
     .map((binding) => binding.participantId)
 })
-const campClears = computed(() => minimapEnabledForMap.value
-  ? [...(props.minimapReview?.campClears ?? [])].sort((left, right) =>
+const campClears = computed(() =>
+  [...(playbackReview.value?.campClears ?? [])].sort((left, right) =>
     left.clearedAtMs - right.clearedAtMs || left.campKey.localeCompare(right.campKey),
-  )
-  : [],
+  ),
 )
 const duration = computed(() => Math.max(
   0,
   (props.match.durationSecs ?? 0) * 1_000,
-  ...props.frames.map((frame) => frame.timestamp),
-  ...props.events.map((event) => event.timestamp),
-  minimapEnabledForMap.value ? minimapPlaybackDuration(props.minimapReview) : 0,
+  ...frames.value.map((frame) => frame.timestamp),
+  ...events.value.map((event) => event.timestamp),
+  minimapPlaybackDuration(playbackReview.value),
 ))
+const practiceWindows = computed(() => props.practice ? practiceMovementWindows({
+  frames: frames.value, events: events.value, lifeIntervals: props.lifeIntervals,
+  minimapReview: playbackReview.value, bindings: minimapBindings.value,
+}) : [])
+const practiceCoverage = computed(() => {
+  const scale = 1_000 / Math.max(1, duration.value)
+  const time = practiceWindows.value.reduce((sum, run) => sum + run.end - run.start, 0)
+  return {
+    label: time < 1_000 ? "<1s" : formatTime(time),
+    path: practiceWindows.value.map(({ start, end }) =>
+      `M${(start * scale).toFixed(2)} 2h${Math.max(1, (end - start) * scale).toFixed(2)}`,
+    ).join(""),
+  }
+})
 const firstTimelinePositionTimestamp = computed(() => Math.min(
-  ...props.frames.flatMap((frame) => frame.participants.some((participant) =>
-    props.participants.some((player) => player.participantId === participant.participantId) &&
+  ...frames.value.flatMap((frame) => frame.participants.some((participant) =>
+    players.value.some((player) => player.participantId === participant.participantId) &&
     isUsableMapPosition(participant.position, mapId.value),
   ) ? [frame.timestamp] : []),
 ))
@@ -109,8 +141,8 @@ const firstPositionTimestamp = computed(() => Math.min(
   campClears.value[0]?.clearedAtMs ?? Number.POSITIVE_INFINITY,
 ))
 const coverage = computed(() => playbackCoverage(
-  props.frames,
-  props.participants.map((participant) => participant.participantId),
+  frames.value,
+  players.value.map((participant) => participant.participantId),
   mapId.value,
 ))
 const timelineAvailable = computed(() =>
@@ -135,31 +167,40 @@ const playback = usePlaybackClock({
 })
 const playbackTime = playback.time
 const playing = playback.playing
+// Interpolate inside observed practice runs, never between disconnected sightings.
 const currentPositions = computed(() => new Map(
   unifiedPlaybackPositionsAt({
-    frames: props.frames,
-    events: props.events,
+    frames: frames.value,
+    events: events.value,
     lifeIntervals: props.lifeIntervals,
-    minimapReview: minimapEnabledForMap.value ? props.minimapReview : undefined,
+    minimapReview: playbackReview.value,
     bindings: minimapBindings.value,
-    participantIds: props.participants.map((participant) => participant.participantId),
+    participantIds: players.value.map((participant) => participant.participantId),
     timestamp: playbackTime.value,
     mapId: mapId.value,
     minimumConfidence: minimumCvConfidence.value,
-  }).map((position) => [position.participantId, position]),
+  }).filter((position) => !props.practice || position.source === "cv_observed")
+    .map((position) => [position.participantId, position]),
 ))
 const roster = computed(() => [...props.participants].sort((left, right) =>
   left.teamId - right.teamId || left.participantId - right.participantId,
 ))
-const focusedParticipant = computed(() => props.participants.find((participant) =>
+const focusedParticipant = computed(() => players.value.find((participant) =>
   participant.participantId === focusedParticipantId.value,
 ))
 const focusedPosition = computed(() => focusedParticipantId.value === undefined
   ? undefined
   : currentPositions.value.get(focusedParticipantId.value),
 )
+const practiceJump = computed(() => {
+  if (!practiceWindows.value.length) return undefined
+  // Avoid offering a series of sub-second skips while the owner is visible.
+  const after = playbackTime.value + (currentPositions.value.size ? 2_000 : 0)
+  const next = practiceWindows.value.find((run) => run.start > after)
+  return { time: (next ?? practiceWindows.value[0]).start, label: next ? "Next position" : "First position" }
+})
 const visibleTokens = computed(() => {
-  const tokens = props.participants.flatMap((participant) => {
+  const tokens = players.value.flatMap((participant) => {
     const current = currentPositions.value.get(participant.participantId)
     if (!current) return []
     return [{ participant, current, plotted: current.point }]
@@ -198,26 +239,22 @@ const expandedTokenLinks = computed(() => visibleTokens.value.filter((token) =>
     Math.abs(token.display.top - token.display.sourceTop) > .01),
 ))
 const trailSegments = computed(() => {
-  const participantId = focusedParticipantId.value
-  if (participantId === undefined || !props.participants.some((participant) =>
-    participant.participantId === participantId,
-  )) return []
-  const participant = props.participants.find((candidate) =>
-    candidate.participantId === participantId,
-  )!
+  const participant = focusedParticipant.value
+  if (!participant) return []
   return unifiedPlaybackTrailSegments({
-    frames: props.frames,
-    events: props.events,
+    frames: frames.value,
+    events: events.value,
     lifeIntervals: props.lifeIntervals,
-    minimapReview: minimapEnabledForMap.value ? props.minimapReview : undefined,
+    minimapReview: playbackReview.value,
     bindings: minimapBindings.value,
-    participantId,
+    participantId: participant.participantId,
     timestamp: playbackTime.value,
     mapId: mapId.value,
     minimumConfidence: minimumCvConfidence.value,
+    observedOnly: props.practice,
   }).map((segment) => ({ ...segment, participant }))
 })
-const currentEvents = computed(() => props.events.flatMap((event) => {
+const currentEvents = computed(() => events.value.flatMap((event) => {
   if (
     event.timestamp > playbackTime.value ||
     playbackTime.value - event.timestamp > 2_500 ||
@@ -230,8 +267,8 @@ const campMarkers = computed(() => minimapEnabledForMap.value && campClears.valu
   ? minimapCampMarkersAt(campClears.value, playbackTime.value)
   : [],
 )
-const worldMarkers = computed(() => playbackWorldMarkers(
-  props.events,
+const worldMarkers = computed(() => props.practice ? [] : playbackWorldMarkers(
+  events.value,
   playbackTime.value,
   mapId.value,
   props.match.mode,
@@ -246,8 +283,12 @@ function formatTime(timestamp: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
 }
 
-function participantName(participant: ParticipantRow) {
+function participantName(participant: MapParticipant) {
   return participant.summonerName || `Player ${participant.participantId}`
+}
+
+function participantColor(participant: MapParticipant) {
+  return props.practice ? "practice-owner" : participant.teamId === 100 ? "blue" : "red"
 }
 
 function focusParticipant(participantId: number) {
@@ -407,6 +448,14 @@ function seek(event: Event) {
   setTimestamp(Number((event.currentTarget as HTMLInputElement).value))
 }
 
+function scrubberKey(event: KeyboardEvent) {
+  // Keep one-second keyboard increments without rounding the thumb away
+  // from fractional-second camp clears and short recorded positions.
+  if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return
+  event.preventDefault()
+  skip(event.key === "ArrowLeft" || event.key === "ArrowDown" ? -1_000 : 1_000)
+}
+
 function stop() {
   playback.stop()
 }
@@ -441,19 +490,19 @@ function handleKeyboard(event: KeyboardEvent) {
   } else if (event.key === "ArrowRight") {
     event.preventDefault()
     skip(15_000)
-  } else if (event.key === "Escape" && focusedParticipantId.value !== undefined) {
+  } else if (event.key === "Escape" && !expandedMap.value && focusedParticipantId.value !== undefined) {
     event.preventDefault()
     event.stopPropagation()
     clearFocus()
   }
 }
 
-watch(() => props.match.gameId, () => {
+watch([() => props.match.gameId, () => props.practice], () => {
   stop()
   lastEmittedTimestamp = undefined
   playback.syncTime(props.timestamp)
   cancelStackCollapse()
-  focusedParticipantId.value = undefined
+  focusedParticipantId.value = props.practice ? 1 : undefined
   expandedParticipantId.value = undefined
   expandedMap.value = false
 })
@@ -484,7 +533,7 @@ onBeforeUnmount(() => {
 <template>
   <section
     class="playback-panel"
-    :class="{ compact }"
+    :class="{ compact, practice }"
     :aria-label="`${mapName} evidence-aware champion movement playback`"
     tabindex="0"
     @keydown="!expandedMap && handleKeyboard($event)"
@@ -524,7 +573,7 @@ onBeforeUnmount(() => {
             :data-segment-key="segment.key"
             :class="[
               'trail-segment',
-              segment.participant.teamId === 100 ? 'blue' : 'red',
+              participantColor(segment.participant),
               `origin-${segment.origin}`,
               `evidence-${segment.evidence}`,
               { owner: segment.participant.isPlayer === 1 },
@@ -538,7 +587,7 @@ onBeforeUnmount(() => {
             v-for="token in expandedTokenLinks"
             :key="`overlap:${token.participant.participantId}`"
             class="overlap-link"
-            :class="token.participant.teamId === 100 ? 'blue' : 'red'"
+            :class="participantColor(token.participant)"
             :x1="token.display.sourceLeft"
             :y1="token.display.sourceTop"
             :x2="token.display.left"
@@ -608,7 +657,7 @@ onBeforeUnmount(() => {
           type="button"
           class="champion-token"
           :class="[
-            token.participant.teamId === 100 ? 'blue' : 'red',
+            participantColor(token.participant),
             {
               owner: token.participant.isPlayer === 1,
               exact: token.current.exact,
@@ -644,6 +693,7 @@ onBeforeUnmount(() => {
           <span
             v-if="focusedParticipantId === token.participant.participantId"
             class="participant-label"
+            :class="{ above: token.display.top > 83, 'near-left': token.display.left < 15, 'near-right': token.display.left > 85 }"
           >{{ participantName(token.participant) }}</span>
         </button>
 
@@ -666,9 +716,9 @@ onBeforeUnmount(() => {
           <span v-if="marker.event.category === 'kill'" class="death-cross">×</span>
         </span>
 
-        <div class="map-clock" aria-hidden="true">{{ formatTime(playbackTime) }}</div>
-        <div v-if="focusedParticipant" class="focused-player">
-          <span :class="focusedParticipant.teamId === 100 ? 'blue' : 'red'" />
+        <div class="map-clock" :class="{ opposite: focusedPosition && focusedPosition.point.top < 20 && focusedPosition.point.left > 75 }" aria-hidden="true">{{ formatTime(playbackTime) }}</div>
+        <div v-if="focusedParticipant" class="focused-player" :class="{ opposite: focusedPosition && focusedPosition.point.top > 78 }">
+          <span :class="participantColor(focusedParticipant)" />
           <b>{{ participantName(focusedParticipant) }}</b>
           <small v-if="focusedPosition">
             {{ playbackSourceLabel(focusedPosition.source, focusedPosition.origin) }}
@@ -678,7 +728,8 @@ onBeforeUnmount(() => {
 
         <div v-if="!available" class="map-empty">
           <strong>Playback unavailable</strong>
-          <span>This match has neither positioned Riot frames nor usable minimap CV tracks.</span>
+          <span v-if="practice">No verified positions or camp clears are available for this recording.</span>
+          <span v-else>This match has neither positioned Riot frames nor usable minimap CV tracks.</span>
         </div>
         <div v-else-if="visibleTokens.length === 0 && !campEvidenceAvailable" class="map-empty">
           <strong>No position at {{ formatTime(playbackTime) }}</strong>
@@ -719,19 +770,34 @@ onBeforeUnmount(() => {
             type="range"
             min="0"
             :max="duration"
-            step="1000"
+            step="1"
             :value="playbackTime"
             :disabled="!available"
             aria-label="Playback time"
             :aria-valuetext="formatTime(playbackTime)"
             @input="seek"
+            @keydown="scrubberKey"
           />
+          <template v-if="practiceJump">
+            <svg class="recorded-strip" viewBox="0 0 1000 4" preserveAspectRatio="none" aria-hidden="true">
+              <path :d="practiceCoverage.path" stroke="currentColor" stroke-width="4" fill="none" />
+            </svg>
+            <div class="recorded-caption">
+              <span>Recorded movement · {{ practiceCoverage.label }}</span>
+              <button type="button" @click="stop(); setTimestamp(practiceJump.time)">
+                {{ practiceJump.label }} · {{ formatTime(practiceJump.time) }}
+              </button>
+            </div>
+          </template>
+          <p v-else-if="practice && campEvidenceAvailable" class="minimap-status">
+            Only local camp clears met the recording threshold.
+          </p>
         </div>
 
         <p v-if="minimapLoading" class="minimap-status">Loading minimap telemetry…</p>
         <p v-else-if="minimapError" class="minimap-status error">{{ minimapError }}</p>
 
-        <div class="playback-roster" aria-label="Players in this match">
+        <div v-if="!practice" class="playback-roster" aria-label="Players in this match">
           <button
             v-for="player in roster"
             :key="player.participantId"
@@ -754,14 +820,22 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <details class="accuracy-note">
+        <details v-if="!practice || available" class="accuracy-note">
           <summary>About playback evidence</summary>
-          <p>
+          <p v-if="practice">
+            <template v-if="cvAvailable">
+              Select your champion to show or hide your recent path.
+              Gaps mark times when Recall couldn't confirm your position.
+            </template>
+            <template v-else>Select a camp to jump to its recorded clear time.</template>
+          </p>
+          <p v-else>
             Select a champion on the map or roster to see their recent path. Select them again or press Escape to clear it.
             Recall estimates movement between Riot snapshots and reliable minimap sightings.
             Camp clears and respawns follow the same clock as the gold chart and match events.
           </p>
         </details>
+        <slot name="practice-clears" />
       </aside>
     </div>
     </MapReviewPopout>
@@ -1157,6 +1231,9 @@ onBeforeUnmount(() => {
   font: var(--ui-text-micro) var(--ui-font-heading);
   white-space: nowrap;
 }
+.champion-token > .participant-label.above { top: auto; bottom: calc(100% + 5px); }
+.champion-token > .participant-label.near-left { left: 0; transform: none; }
+.champion-token > .participant-label.near-right { left: auto; right: 0; transform: none; }
 
 .playback-event {
   position: absolute;
@@ -1237,9 +1314,13 @@ onBeforeUnmount(() => {
   border-radius: 50%;
   background: var(--team);
 }
+.map-clock.opposite { right: auto; left: 10px; }
+.focused-player.opposite { top: 10px; bottom: auto; max-width: calc(100% - 85px); }
 
 .focused-player > span.blue { --team: var(--ui-team-blue); }
 .focused-player > span.red { --team: var(--ui-team-red); }
+.focused-player > span.practice-owner,
+.champion-token.practice-owner { --team: var(--ui-accent-strong); }
 .focused-player b { overflow: hidden; text-overflow: ellipsis; }
 .focused-player small { color: var(--ui-text-muted); font-size: var(--ui-text-micro); }
 
@@ -1385,6 +1466,34 @@ onBeforeUnmount(() => {
 .scrubber-shell {
   min-width: 0;
 }
+.recorded-strip {
+  display: block;
+  width: calc(100% - 15px);
+  height: 4px;
+  margin: 2px auto 6px;
+  background: var(--ui-divider);
+  color: var(--ui-positive);
+}
+.recorded-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  color: var(--ui-text-subtle);
+  font-size: var(--ui-text-label);
+  font-variant-numeric: tabular-nums;
+}
+.recorded-caption button {
+  padding: 5px 0;
+  border: 0;
+  background: transparent;
+  color: var(--ui-accent-strong);
+  cursor: pointer;
+  font: inherit;
+}
+.recorded-caption button:hover { text-decoration: underline; }
+.recorded-caption button:focus-visible { outline: 2px solid var(--ui-focus-ring); }
 
 .scrubber {
   display: block;
@@ -1554,6 +1663,14 @@ onBeforeUnmount(() => {
 @container recall-content (max-width: 900px) {
   .playback-layout { grid-template-columns: 1fr; }
   .playback-map { max-width: 620px; margin-inline: auto; }
+}
+
+/* Practice has the full review surface to itself. Keep transport and map
+   together at the minimum window size, including when there is no roster. */
+@container recall-content (min-width: 760px) {
+  .playback-panel.practice:not(.compact) .playback-layout:not(.expanded) {
+    grid-template-columns: minmax(330px, min(54%, clamp(330px, 100vh - 350px, 620px))) minmax(0, 1fr);
+  }
 }
 
 @container recall-content (max-width: 560px) {

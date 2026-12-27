@@ -30,6 +30,11 @@ const queue = (overrides: Partial<QueueInfo> = {}): QueueInfo => ({
 })
 
 describe("indexQueues", () => {
+  it("never treats a Practice Tool recording as a scored game if the source defaults to matched", () => {
+    expect(isEligibleMatch(game({ queueId: 3140, gameMode: "PRACTICETOOL" }))).toBe(false)
+    expect(isEligibleMatch(game({ queueId: 3140 }), queue({ id: 3140, gameMode: "PRACTICETOOL" }))).toBe(false)
+  })
+
   it("keys the client's queue list by id", () => {
     const queues = indexQueues([
       queue({ id: 420 }),

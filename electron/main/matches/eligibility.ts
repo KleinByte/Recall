@@ -199,6 +199,8 @@ export function isLeagueClassicQueue(
 export function isEligibleMatch(game: LcuGame, queue?: QueueInfo): boolean {
   return (
     game.gameType === "MATCHED_GAME" &&
+    game.gameMode?.toUpperCase() !== "PRACTICETOOL" &&
+    queue?.gameMode?.toUpperCase() !== "PRACTICETOOL" &&
     queue?.gameSelectCategory !== "kVersusAI" &&
     !isBotQueue(game.queueId, [queue?.name, queue?.description].filter(Boolean).join(" "))
   )

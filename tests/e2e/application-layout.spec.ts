@@ -314,6 +314,62 @@ test("a damaged database opens recovery without changing the original", async ()
   }
 })
 
+test("Practice Tool playback opens without a scored match and seeks to recorded clears", async () => {
+  const userData = await mkdtemp(path.join(os.tmpdir(), "recall-practice-e2e-"))
+  try {
+    await savePlaybackFixture(userData, "practice")
+    const application = await launchOffline(userData)
+    try {
+      const page = await application.firstWindow()
+      const errors: string[] = []
+      page.on("pageerror", (error) => errors.push(error.message))
+      await page.locator(".app-window").waitFor()
+      await page.locator(".update-recall").waitFor({ state: "detached" })
+      const notes = page.getByLabel("Close patch notes")
+      if (await notes.isVisible()) await notes.click()
+      await page.locator("nav .nav-item").filter({ hasText: "Review" }).click()
+      await expect(page.getByText("No match selected", { exact: true })).toBeVisible()
+      await page.getByRole("tab", { name: "Practice", exact: true }).click()
+      await expect(page.getByLabel("Practice recording")).toContainText("Nunu")
+      const time = page.getByLabel("Playback time", { exact: true })
+      await expect(time).toHaveValue("120000")
+      await time.fill("120275")
+      await time.press("ArrowRight")
+      await expect(time).toHaveValue("121275")
+      await time.press("ArrowLeft")
+      await expect(time).toHaveValue("120275")
+      await expect(page.locator(".champion-token")).toHaveCount(1)
+      const owner = page.locator(".champion-token.owner.cv-observed")
+      await expect(owner).toHaveAttribute("title", /You.*Observed CV.*2:00/)
+      await page.locator(".clear-splits button").click()
+      await expect(time).toHaveValue("125000")
+      await expect(owner).toBeVisible()
+      await page.getByLabel("Expand map playback").click()
+      const dialog = page.getByRole("dialog")
+      await dialog.getByLabel("Playback time", { exact: true }).fill("129000")
+      await expect(dialog.locator(".champion-token")).toHaveCount(1)
+      await expect(dialog.locator(".map-clock")).toHaveText("2:09")
+      // Escape should close an expanded map even with the player selected
+      // and keyboard focus on a playback button.
+      await dialog.getByLabel("Play playback").focus()
+      await page.keyboard.press("Escape")
+      await expect(time).toHaveValue("129000")
+      await time.fill("150000")
+      await expect(page.locator(".champion-token")).toHaveCount(0)
+      await page.getByRole("button", { name: /First position/ }).click()
+      await expect(time).toHaveValue("120000")
+      await expect(owner).toBeVisible()
+      await page.getByRole("tab", { name: "Sessions", exact: true }).click()
+      await expect(page.locator(".match-chip, .champion-token, .practice-panel")).toHaveCount(0)
+      expect(errors).toEqual([])
+    } finally {
+      await application.close()
+    }
+  } finally {
+    await rm(userData, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+  }
+})
+
 test("interrupted minimap paths recover and play offline without a League timeline", async () => {
   const userData = await mkdtemp(path.join(os.tmpdir(), "recall-minimap-e2e-"))
   try {

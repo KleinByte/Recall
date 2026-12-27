@@ -2991,14 +2991,23 @@ function registerIpc(win: BrowserWindow) {
     const scoreboard = await attachPlayerMasteries(puuid, overview.latest.scoreboard)
     return { ...overview, latest: { ...overview.latest, scoreboard } }
   })
+  const pathingContext = () => ({
+    livePhase: liveSession.phase,
+    gameActive: !!activeGame && activeGame.lifecycle.snapshot().stage !== "idle",
+    collectionDisabled: collectionDisabled(),
+  })
+  ipcMain.handle("review:practice-recordings", () =>
+    new MinimapTelemetryRepository(getDatabase()).listPracticeRecordings(withPuuid().puuid),
+  )
+  ipcMain.handle("review:practice-playback", (_event, rawGameId: unknown) => {
+    const gameId = integer(rawGameId, "Game id")
+    const service = new PostGamePathingAnalysisService(new MinimapTelemetryRepository(getDatabase()))
+    return service.reviewPractice(gameId, withPuuid().puuid, pathingContext(), getLiveGameCaptures())
+  })
   ipcMain.handle("review:jungle-pathing", (_event, rawGameId: unknown) => {
     const gameId = integer(rawGameId, "Game id")
     const service = new PostGamePathingAnalysisService(new MinimapTelemetryRepository(getDatabase()))
-    return service.reviewHistory(gameId, withPuuid().puuid, {
-      livePhase: liveSession.phase,
-      gameActive: !!activeGame && activeGame.lifecycle.snapshot().stage !== "idle",
-      collectionDisabled: collectionDisabled(),
-    })
+    return service.reviewHistory(gameId, withPuuid().puuid, pathingContext())
   })
   ipcMain.handle("stats:champion-jungle-clears", (_event, rawChampionId: unknown) => {
     const championId = integer(rawChampionId, "Champion id")

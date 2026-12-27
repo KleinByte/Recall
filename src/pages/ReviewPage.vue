@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue"
+import { computed, nextTick, onMounted, ref, shallowRef, watch } from "vue"
 import { api } from "../helpers/api"
 import { useApiEvents } from "../helpers/use-api-events"
 import { formatDisplayDateTime } from "../helpers/display-time"
@@ -38,6 +38,7 @@ import MatchPlaybackMap from "../components/MatchPlaybackMap.vue"
 import WinProbabilityChart from "../components/WinProbabilityChart.vue"
 import RviPerformanceProfile from "../components/skill/PerformanceProfile.vue"
 import MatchRviSummary from "../components/review/MatchRviSummary.vue"
+import PracticePlaybackPanel from "../components/review/PracticePlaybackPanel.vue"
 import JungleClearTimelineSummary from "../features/minimap-telemetry/JungleClearTimelineSummary.vue"
 import PageHeader from "../components/ui/PageHeader.vue"
 import Tabs from "../components/ui/Tabs.vue"
@@ -58,12 +59,12 @@ import type {
   TimelineFrame,
 } from "../types/review"
 import type { CampClearEvent } from "../shared/minimap/contracts"
-import type { MinimapPathingReview } from "../shared/minimap/review"
+import type { MinimapPathingReview, PracticeRecording } from "../shared/minimap/review"
 import { reviewChange } from "../shared/performance-vocabulary"
 
 defineProps<{ champions: Champion[] | null }>()
 const events = useApiEvents()
-type Tab = "review" | "sessions" | "bookmarks"
+type Tab = "review" | "sessions" | "bookmarks" | "practice"
 type MatchTab = "overview" | "stats" | "timeline" | "probability"
 type InsightTab = "rvi" | "performance"
 const tab = ref<Tab>("review")
@@ -308,11 +309,25 @@ const matchTabs = computed<{ id: MatchTab; label: string }[]>(() => [
 watch(completeSides, (complete) => {
   if (!complete && matchTab.value === "probability") matchTab.value = "timeline"
 })
-const pageTabs = [
+const practiceRecordings = shallowRef<PracticeRecording[]>([])
+let practiceSequence = 0
+async function refreshPracticeRecordings() {
+  const sequence = ++practiceSequence
+  try {
+    const rows = await api.getPracticeRecordings()
+    if (sequence !== practiceSequence) return
+    practiceRecordings.value = rows
+    if (!rows.length && tab.value === "practice") tab.value = "review"
+  } catch (cause) {
+    if (sequence === practiceSequence) console.warn("Could not refresh practice recordings", cause)
+  }
+}
+const pageTabs = computed(() => [
   { value: "review", label: "Current match" },
   { value: "sessions", label: "Sessions" },
   { value: "bookmarks", label: "Bookmarks" },
-]
+  ...(practiceRecordings.value.length ? [{ value: "practice", label: "Practice" }] : []),
+])
 const history = computed(() => {
   if (tab.value === "sessions") return { data: sessionPage, load: loadSessions }
   if (tab.value === "bookmarks") return { data: bookmarkPage, load: loadBookmarks }
@@ -459,6 +474,7 @@ watch(focusReviewGameId, (gameId) => {
 
 onMounted(() => {
   void load()
+  void refreshPracticeRecordings()
   void loadGameAssets().then((catalog) => {
     assets.value = catalog
     const entries = Object.entries(catalog.augments).flatMap(([id, augment]) => {
@@ -478,6 +494,7 @@ onMounted(() => {
   events.on("stats:updated", (change?: { inserted?: number; source?: string }) => {
     // New League matches can change session boundaries while an older review is open.
     // Riot imports already send an unscoped review refresh.
+    if ((change?.inserted ?? 0) > 0) void refreshPracticeRecordings()
     if ((change?.inserted ?? 0) > 0 && change?.source !== "riot-api" && review.value) void loadSessions()
   })
   events.on("review:updated", (updatedGameId?: number) => {
@@ -491,6 +508,7 @@ onMounted(() => {
     if (review.value?.match.gameId === gameId) void loadMinimapReview(gameId)
   })
   events.on("minimap:pathing-updated", (gameId: number) => {
+    void refreshPracticeRecordings()
     if (review.value?.match.gameId === gameId) void loadMinimapReview(gameId)
   })
 })
@@ -522,14 +540,14 @@ onMounted(() => {
     </template>
 
     <EmptyState
-      v-if="error"
+      v-if="error && tab !== 'practice'"
       compact
       tone="danger"
       title="Review unavailable"
       :description="error"
     />
     <EmptyState
-      v-else-if="busy && !review"
+      v-else-if="busy && !review && tab !== 'practice'"
       compact
       title="Loading your review"
       description="Recall is assembling the match evidence and timeline."
@@ -1022,6 +1040,12 @@ onMounted(() => {
       </section>
     </template>
 
+    <PracticePlaybackPanel
+      v-else-if="tab === 'practice'"
+      :recordings="practiceRecordings"
+      :champions="champions"
+    />
+
     <section v-else-if="tab === 'sessions'" class="session-list" :aria-busy="sessionPage.loading || boundaryBusy">
       <p v-if="boundaryError" role="alert">{{ boundaryError }}</p>
       <p v-if="!sessionPage.rows.length && !sessionPage.loading && !sessionPage.error" class="muted">
@@ -1070,7 +1094,6 @@ onMounted(() => {
       </p>
     </section>
 
-    <div v-else-if="!busy" class="card muted">Play or import a match to begin reviewing.</div>
     <Pagination v-if="history && history.data.total > 25 && history.data.rows.length > 10"
       :page="history.data.page" :page-size="history.data.pageSize" :total="history.data.total"
       @update:page="history.load" @update:page-size="history.load(1, $event)" />

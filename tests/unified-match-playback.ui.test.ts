@@ -99,6 +99,98 @@ const minimapReview: MinimapPathingReview = {
   }],
 }
 
+describe("Practice Tool recording playback", () => {
+  const recording = {
+    gameId: 42, playedAt: match.playedAt, durationSecs: 600, championId: 20, modeFamily: "sr" as const,
+  }
+  const props = {
+    practice: true, compact: true, match: recording, timestamp: 60_000,
+    participants: [], events: [], frames: [], minimapReview,
+  }
+
+  it("uses one neutral You marker and plays the local trail and camp clears in both layouts", async () => {
+    const wrapper = mount(MatchPlaybackMap, { props })
+    const token = wrapper.get(".champion-token")
+    expect(wrapper.findAll(".champion-token")).toHaveLength(1)
+    expect(token.get(".participant-label").text()).toBe("You")
+    expect(token.get("img").attributes("src")).toContain("/20.png")
+    expect(token.classes()).toEqual(expect.arrayContaining(["owner", "practice-owner", "cv-observed"]))
+    expect(token.classes()).not.toContain("red")
+    expect(token.classes()).not.toContain("blue")
+    expect(wrapper.find(".trail-segment.evidence-observed").exists()).toBe(true)
+    expect(wrapper.find(".world-marker, .playback-event, .playback-roster").exists()).toBe(false)
+    expect(wrapper.get(".scrubber").attributes("max")).toBe("600000")
+    await wrapper.get(".camp-state-marker.local").trigger("click")
+    expect(wrapper.emitted("update:timestamp")?.at(-1)).toEqual([45_000])
+    await wrapper.get(".play-button").trigger("click")
+    expect(wrapper.get(".play-button").attributes("aria-label")).toBe("Pause playback")
+    await wrapper.get(".scrubber").setValue("60000")
+    expect(wrapper.get(".play-button").attributes("aria-label")).toBe("Play playback")
+    await wrapper.get('[aria-label="Expand map playback"]').trigger("click")
+    await nextTick()
+    const dialog = document.body.querySelector('[role="dialog"]')!
+    expect(dialog.querySelector(".participant-label")?.textContent).toBe("You")
+    expect(dialog.querySelector(".trail-segment.evidence-observed")).toBeTruthy()
+    expect(dialog.querySelector(".scrubber")?.getAttribute("aria-valuetext")).toBe("1:00")
+    wrapper.unmount()
+  })
+
+  it("respects local deaths and leaves unsupported gaps between observed runs empty", async () => {
+    const wrapper = mount(MatchPlaybackMap, { props: {
+      ...props,
+      lifeIntervals: [{ participantId: 1, diedAtMs: 59_800, respawnAtMs: 60_500 }],
+      minimapReview: {
+        ...minimapReview,
+        segments: [...minimapReview.segments, {
+          ...minimapReview.segments[0], startTimeMs: 119_000, endTimeMs: 121_000,
+        }],
+      },
+    } })
+    expect(wrapper.find(".champion-token").exists()).toBe(false)
+    await wrapper.setProps({ timestamp: 61_000 })
+    expect(wrapper.find(".champion-token").exists()).toBe(true)
+    await wrapper.setProps({ timestamp: 90_000 })
+    expect(wrapper.find(".champion-token, .trail-segment").exists()).toBe(false)
+    const jump = wrapper.get(".recorded-caption button")
+    expect(jump.text()).toContain("Next position")
+    await jump.trigger("click")
+    expect(wrapper.emitted("update:timestamp")?.at(-1)).toEqual([119_000])
+    expect(wrapper.find(".champion-token").exists()).toBe(true)
+    await wrapper.setProps({ timestamp: 120_000 })
+    expect(wrapper.find(".champion-token").exists()).toBe(true)
+    expect(wrapper.find(".trail-segment.evidence-estimated").exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it("allows camp-only playback and drops stale evidence when switching recordings", async () => {
+    const wrapper = mount(MatchPlaybackMap, { props: {
+      ...props, minimapReview: { ...minimapReview, segments: [] },
+    } })
+    expect(wrapper.find(".champion-token, .focused-player").exists()).toBe(false)
+    expect(wrapper.get(".play-button").attributes("disabled")).toBeUndefined()
+    expect(wrapper.find(".camp-state-marker.local").exists()).toBe(true)
+    await wrapper.setProps({ match: { ...recording, gameId: 43 }, minimapReview })
+    expect(wrapper.find(".camp-state-marker, .champion-token").exists()).toBe(false)
+    expect(wrapper.get(".play-button").attributes("disabled")).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it("keeps the practice list's .68 confidence threshold regardless of match settings", async () => {
+    const evidence = (confidence: number) => ({
+      ...minimapReview, campClears: [], segments: [{ ...minimapReview.segments[0], confidence }],
+    })
+    const wrapper = mount(MatchPlaybackMap, { props: {
+      ...props, minimapReview: evidence(.67), minimumCvConfidence: .5,
+    } })
+    expect(wrapper.find(".champion-token").exists()).toBe(false)
+    expect(wrapper.get(".play-button").attributes("disabled")).toBeDefined()
+    await wrapper.setProps({ minimapReview: evidence(.68), minimumCvConfidence: .95 })
+    expect(wrapper.find(".champion-token").exists()).toBe(true)
+    expect(wrapper.get(".play-button").attributes("disabled")).toBeUndefined()
+    wrapper.unmount()
+  })
+})
+
 describe("unified match timeline playback", () => {
   it("keeps minimap-only matches seekable and stops when the timeline selects a time", async () => {
     const wrapper = mount(MatchPlaybackMap, {

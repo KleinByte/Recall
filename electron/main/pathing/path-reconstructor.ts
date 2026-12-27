@@ -48,6 +48,22 @@ function endpointConfidence(observation: ChampionPositionObservation) {
   return clamp(observation.identityConfidence * observation.positionConfidence)
 }
 
+/** Use the same continuity checks when deciding if a saved run can show movement. */
+export function continuousObservationPair(
+  start: ChampionPositionObservation,
+  end: ChampionPositionObservation,
+  minimumConfidence = DEFAULT_OPTIONS.minimumEndpointConfidence,
+  options = DEFAULT_OPTIONS,
+) {
+  const elapsedMs = end.gameTimeMs - start.gameTimeMs
+  const frameGap = end.frameSequence - start.frameSequence
+  return elapsedMs > 0 && elapsedMs <= options.maximumObservedGapMs &&
+    frameGap > 0 && frameGap <= options.maximumFrameSequenceGap &&
+    end.continuity === "continuous" &&
+    endpointConfidence(start) >= minimumConfidence &&
+    endpointConfidence(end) >= minimumConfidence
+}
+
 /**
  * Builds an evidence-first post-game path. Consecutive rendered observations
  * are never speed-limited, so real dashes and teleports remain intact. Across
@@ -107,13 +123,7 @@ export class PathReconstructor {
     start: ChampionPositionObservation,
     end: ChampionPositionObservation,
   ) {
-    const elapsedMs = end.gameTimeMs - start.gameTimeMs
-    const frameGap = end.frameSequence - start.frameSequence
-    return elapsedMs > 0 && elapsedMs <= this.options.maximumObservedGapMs &&
-      frameGap > 0 && frameGap <= this.options.maximumFrameSequenceGap &&
-      end.continuity === "continuous" &&
-      endpointConfidence(start) >= this.options.minimumEndpointConfidence &&
-      endpointConfidence(end) >= this.options.minimumEndpointConfidence
+    return continuousObservationPair(start, end, this.options.minimumEndpointConfidence, this.options)
   }
 
   private observed(input: {

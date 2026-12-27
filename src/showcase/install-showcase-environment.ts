@@ -1119,6 +1119,7 @@ function channelValue(channel: string, args: unknown[]) {
     case "review:overview": return { latest: review, recentSession: undefined, bookmarkCount: 1 }
     case "review:match": return review
     case "review:jungle-pathing": return minimapReview
+    case "review:practice-recordings": return []
     case "stats:champion-jungle-clears": {
       const championId = Number(args[0])
       const samples = championId === 20 ? clearSamples : []

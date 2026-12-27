@@ -65,18 +65,27 @@ function saveMinimapPaths(telemetry: MinimapTelemetryRepository, gameId: number,
 }
 
 /** Write through the same repositories as a sync, then close the file before Electron reopens it. */
-export async function savePlaybackFixture(directory: string, source: "league" | "minimap" = "league") {
+export async function savePlaybackFixture(directory: string, source: "league" | "minimap" | "practice" = "league") {
   const db = new Database(path.join(directory, "stats.db"))
   const puuid = "offline-review-owner"
   const gameId = 77
-  const ownerChampion = source === "minimap" ? 20 : 84
+  const ownerChampion = source === "league" ? 84 : 20
   try {
     applyMigrations(db)
     new MatchesRepository(db).insertMany([buildMatchRow({
       gameId, puuid, playedAt: Date.now() - 2_000_000, gameVersion: "16.24",
       championId: ownerChampion, durationSecs: 1_200,
       queueId: 400, mapId: 11, gameMode: "CLASSIC", mode: "sr_normal", modeFamily: "sr",
+      ...(source === "practice" && {
+        gameMode: "PRACTICETOOL", gameType: "CUSTOM_GAME", queueId: 3140, isMatched: 0,
+      }),
     })])
+    await writeFile(path.join(directory, "config.json"), JSON.stringify({ "last-puuid": puuid }))
+    if (source === "practice") {
+      // Practice Tool has no competitive scoreboard or League timeline.
+      saveMinimapPaths(new MinimapTelemetryRepository(db), gameId, puuid)
+      return
+    }
     const participants = [ownerChampion, 1, 22, 32, 103, 266, 12, 34, 18, 55].map((championId, index) => ({
       participantId: index + 1, championId, teamId: index < 5 ? 100 : 200,
       spell1Id: source === "minimap" && index === 0 ? 11 : 4,
@@ -91,7 +100,6 @@ export async function savePlaybackFixture(directory: string, source: "league" | 
         },
       })),
     }, puuid))
-    await writeFile(path.join(directory, "config.json"), JSON.stringify({ "last-puuid": puuid }))
     if (source === "minimap") {
       // Simulate a crash after raw chunks landed, before the route was built.
       const captures = new LiveGameCaptureRepository(db)

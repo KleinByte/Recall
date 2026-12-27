@@ -14,6 +14,16 @@ import {
 } from "./path-reconstructor.js"
 import { PathingPolicyGate, type PathingPolicyContext } from "./pathing-policy-gate.js"
 import { SUMMONERS_RIFT_GRAPH } from "./summoners-rift-graph.js"
+import { verifiedPracticeClear, type PracticePlayback } from "../../../src/shared/minimap/review.js"
+import { DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE } from "../../../src/shared/minimap/path-processing.js"
+import type { LiveGameCaptureRepository } from "../database/live-game-capture-repo.js"
+import { deriveParticipantLifeIntervals } from "../matches/participant-life-intervals.js"
+
+interface HistoryContext {
+  livePhase: PathingPolicyContext["livePhase"]
+  gameActive: boolean
+  collectionDisabled: boolean
+}
 
 export interface PathingCoverage {
   participantCount: number
@@ -161,11 +171,7 @@ export class PostGamePathingAnalysisService {
   }
 
   /** Recover flushed tracks when capture stopped before post-game analysis. */
-  reviewHistory(gameId: number, puuid: string, context: {
-    livePhase: PathingPolicyContext["livePhase"]
-    gameActive: boolean
-    collectionDisabled: boolean
-  }): PathingReviewData {
+  reviewHistory(gameId: number, puuid: string, context: HistoryContext): PathingReviewData {
     const saved = this.review(gameId, puuid)
     // Participants are read from this owner's persisted track chunks. Skip
     // decoding entirely on normal reviews, or when only camp events exist.
@@ -184,5 +190,35 @@ export class PostGamePathingAnalysisService {
       this.repository.deferPathingRepair(gameId, puuid)
       return saved
     }
+  }
+
+  /** Practice has no competitive roster. Only the verified local track can
+   * supply a marker. The render-only participant ID never enters grading. */
+  reviewPractice(
+    gameId: number,
+    puuid: string,
+    context: HistoryContext,
+    captures: Pick<LiveGameCaptureRepository, "listSnapshots">,
+  ): PracticePlayback {
+    if (context.gameActive || !["Idle", "PostGame"].includes(context.livePhase)) {
+      throw new Error("Finish the current game before opening a practice recording.")
+    }
+    if (context.collectionDisabled) throw new Error("Practice playback is paused during database maintenance.")
+    const [recording] = this.repository.listPracticeRecordings(puuid, gameId)
+    if (!recording) throw new Error("This practice recording is no longer available.")
+    const review = this.reviewHistory(gameId, puuid, context)
+    const participants = review.participants.filter((player) => player.isLocal && player.team === "ally")
+    if (participants.length !== 1) throw new Error("The local champion could not be verified.")
+    const segments = review.segments.filter((entry) =>
+      entry.participantKey === participants[0].participantKey && entry.kind === "observed" &&
+      entry.modelVersion >= 2 && entry.confidence >= DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE)
+    const campClears = review.campClears.filter(verifiedPracticeClear)
+    if (!segments.length && !campClears.length) {
+      throw new Error("This recording has too little tracking data to replay.")
+    }
+    const lifeIntervals = deriveParticipantLifeIntervals(captures.listSnapshots(gameId, puuid), [
+      { participantId: 1, isPlayer: 1 },
+    ])
+    return { recording, participants, segments, campClears, lifeIntervals }
   }
 }

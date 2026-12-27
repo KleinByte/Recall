@@ -20,7 +20,7 @@ import {
   timedPathPoints,
   type TimedPathPoint,
 } from "../shared/minimap/path-processing"
-import type { MinimapPathingReview } from "../shared/minimap/review"
+import { verifiedPracticeClear, type MinimapPathingReview, type PracticeRecording } from "../shared/minimap/review"
 import type {
   ParticipantLifeInterval,
   TimelineEvent,
@@ -1065,6 +1065,44 @@ export function unifiedPlaybackPositionsAt(input: Omit<
   })
 }
 
+/** Use the map's accepted controls, including its death/respawn cutoffs, for
+ * navigation. A raw observation can have been rejected as a misplaced icon. */
+export function practiceMovementWindows(input: {
+  frames: TimelineFrame[]
+  events: TimelineEvent[]
+  lifeIntervals?: ParticipantLifeInterval[]
+  minimapReview?: MinimapPathingReview
+  bindings: MinimapParticipantBinding[]
+}) {
+  const windows: { start: number; end: number }[] = []
+  const owner = input.bindings[0]
+  if (!owner) return windows
+  const route = cachedUnifiedParticipantRoute({
+    ...input, ...owner, mapId: 11, minimumConfidence: DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE,
+  })
+  const life = participantLifeWindows({
+    route, events: input.events, lifeIntervals: input.lifeIntervals,
+    participantId: owner.participantId, mapId: 11,
+  })
+  let runKey: string | undefined
+  for (const control of route.controls) {
+    const time = control.timestamp
+    const death = latestLifeWindowAt(life, time)
+    if (control.source !== "cv_observed" || (death && time < (death.renderableRespawnAtMs ?? Infinity))) {
+      runKey = undefined
+      continue
+    }
+    const last = windows.at(-1)
+    if (last && runKey && control.runKey === runKey && !intervalOverlapsLifeGap(life, last.end, time)) {
+      last.end = time
+    } else {
+      windows.push({ start: time, end: time })
+    }
+    runKey = control.runKey
+  }
+  return windows
+}
+
 function positiveMilliseconds(value: number | undefined, fallback: number) {
   return Number.isFinite(value) && (value as number) > 0
     ? Math.max(1, Math.round(value as number))
@@ -1123,6 +1161,7 @@ export function unifiedPlaybackTrailSegments(input: {
   windowMs?: number
   stepMs?: number
   minimumConfidence?: number
+  observedOnly?: boolean
 }): UnifiedPlaybackTrailSegment[] {
   const minimumConfidence = clampMinimapPlaybackConfidence(input.minimumConfidence)
   const stepMs = positiveMilliseconds(input.stepMs, DEFAULT_PLAYBACK_TRAIL_STEP_MS)
@@ -1202,6 +1241,13 @@ export function unifiedPlaybackTrailSegments(input: {
     if (!from || !midpoint || !to) continue
 
     const positions = [from, midpoint, to]
+    const observed = positions.every((position) => position.source === "cv_observed")
+    if (input.observedOnly) {
+      // A brief loss of tracking can fall entirely between the three trail samples.
+      const first = route.controls[upperBound(route.timestamps, fromTimestamp) - 1]
+      const last = route.controls[lowerBound(route.timestamps, toTimestamp)]
+      if (!observed || !first?.runKey || first.runKey !== last?.runKey) continue
+    }
     segments.push({
       key: `trail:${input.participantId}:${fromTimestamp}:${toTimestamp}`,
       participantId: input.participantId,
@@ -1209,9 +1255,7 @@ export function unifiedPlaybackTrailSegments(input: {
       toTimestamp,
       from: from.point,
       to: to.point,
-      evidence: positions.every((position) => position.source === "cv_observed")
-        ? "observed"
-        : "estimated",
+      evidence: observed ? "observed" : "estimated",
       origin: positions.some((position) => position.origin === "minimap_cv")
         ? "minimap_cv"
         : "riot_timeline",
@@ -1447,6 +1491,46 @@ export function reliableMinimapSegments(
 ) {
   const threshold = clampMinimapPlaybackConfidence(minimumConfidence)
   return (review?.segments ?? []).filter((segment) => usableRouteSegment(segment, threshold))
+}
+
+/** Practice Tool has no scoreboard. ID 1 exists only on the map and its local life intervals. */
+export function practiceMapEvidence(
+  recording: Pick<PracticeRecording, "gameId" | "championId">,
+  review: MinimapPathingReview | undefined,
+) {
+  if (!review || (review.analysis && (
+    review.analysis.gameId !== recording.gameId || review.analysis.status !== "complete"
+  ))) return undefined
+
+  const campClears = review.campClears.filter((clear) =>
+    clear.gameId === recording.gameId && verifiedPracticeClear(clear))
+  const locals = review.participants?.filter((participant) => participant.isLocal) ?? []
+  const local = locals.length === 1 ? locals[0] : undefined
+  const key = local && participantKeyMetadata(local.participantKey)
+  const champion = normalizeChampionName(championNameById(null, recording.championId))
+  const verified = local && local.team === "ally" && local.participantKey.trim().length > 0 &&
+    !/^enemy:/i.test(local.participantKey) &&
+    knownChampionNames.has(champion) && normalizeChampionName(local.championName) === champion &&
+    (!key?.championName || normalizeChampionName(key.championName) === champion) &&
+    !review.participants?.some((other) => other !== local && other.participantKey === local.participantKey)
+  const segments = verified ? reliableMinimapSegments(review).filter((segment) =>
+    segment.gameId === recording.gameId && segment.participantKey === local.participantKey &&
+    segment.kind === "observed" && segment.startTimeMs >= 0 &&
+    Number.isFinite(segment.endTimeMs) && segment.endTimeMs >= segment.startTimeMs,
+  ) : []
+  const binding: MinimapParticipantBinding | undefined = local && segments.length
+    ? { participantId: 1, participantKey: local.participantKey, reason: "local" }
+    : undefined
+  return {
+    review: { segments, campClears },
+    bindings: binding ? [binding] : [],
+    participants: binding ? [{
+      participantId: binding.participantId,
+      championId: recording.championId,
+      isPlayer: 1,
+      summonerName: "You",
+    }] : [],
+  }
 }
 
 export function minimapPlaybackDuration(review: MinimapPathingReview | undefined) {

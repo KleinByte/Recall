@@ -13,6 +13,8 @@ const apiMocks = vi.hoisted(() => ({
   getReviewOverview: vi.fn(),
   getMatchReview: vi.fn(),
   getJunglePathingReview: vi.fn(),
+  getPracticeRecordings: vi.fn(),
+  getPracticePlayback: vi.fn(),
   getOwnerAugmentSummaries: vi.fn(),
   getRviProfile: vi.fn(),
   getReviewSessions: vi.fn(),
@@ -169,6 +171,7 @@ describe("ReviewPage wiring", () => {
     const review = reviewFixture()
     apiMocks.getReviewOverview.mockResolvedValue({ latest: review })
     apiMocks.getMatchReview.mockResolvedValue(review)
+    apiMocks.getPracticeRecordings.mockResolvedValue([])
     apiMocks.getJunglePathingReview.mockResolvedValue({
       participants: [],
       segments: [],
@@ -194,6 +197,61 @@ describe("ReviewPage wiring", () => {
       augments: {},
       abilities: {},
     })
+  })
+
+  it("offers practice playback on demand and ignores stale recordings after a switch", async () => {
+    apiMocks.getReviewOverview.mockResolvedValue({ latest: undefined })
+    const recording = (gameId: number) => ({
+      gameId, playedAt: 1_725_000_000_000 + gameId * 600_000, championId: 22, durationSecs: 320,
+    })
+    const response = (gameId: number) => ({
+      recording: recording(gameId), lifeIntervals: [], campClears: [],
+      participants: [{ participantKey: "ally:slot:0:ashe", team: "ally", championName: "Ashe", isLocal: true }],
+      segments: [{
+        participantKey: "ally:slot:0:ashe", gameId, kind: "observed", confidence: .94, modelVersion: 4,
+        startTimeMs: gameId * 1_000, endTimeMs: gameId * 1_000 + 500,
+        points: [{ x: .3, y: .6 }, { x: .31, y: .6 }],
+      }],
+    })
+    const wrapper = mount(ReviewPage, { props: { champions }, global: {
+      stubs: { MatchPlaybackMap: MatchPlaybackMapStub },
+    } })
+    await flushPromises()
+    const tabs = () => wrapper.findAll(".review-area-tabs button")
+    expect(tabs().map((button) => button.text())).not.toContain("Practice")
+    const refresh = eventMocks.on.mock.calls.find(([name]) => name === "minimap:pathing-updated")![1]
+    apiMocks.getPracticeRecordings.mockResolvedValue([recording(82), recording(81)])
+    refresh(82)
+    await flushPromises()
+    expect(apiMocks.getPracticePlayback).not.toHaveBeenCalled()
+    let resolvePrevious!: (value: unknown) => void
+    apiMocks.getPracticePlayback
+      .mockReturnValueOnce(new Promise((resolve) => { resolvePrevious = resolve }))
+      .mockRejectedValueOnce(new Error("Finish the current game before opening a practice recording."))
+      .mockResolvedValueOnce(response(81))
+    await tabs().find((button) => button.text() === "Practice")!.trigger("click")
+    await flushPromises()
+    expect(apiMocks.getPracticePlayback).toHaveBeenCalledWith(82)
+    const picker = wrapper.get('[aria-label="Practice recording"]')
+    await picker.setValue("81")
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain("Finish the current game")
+    await wrapper.get('[role="alert"] button').trigger("click")
+    await flushPromises()
+    resolvePrevious(response(82))
+    await flushPromises()
+    expect(wrapper.getComponent(MatchPlaybackMapStub).props("match").gameId).toBe(81)
+    expect(wrapper.getComponent(MatchPlaybackMapStub).props("timestamp")).toBe(81_000)
+    expect(wrapper.getComponent(MatchPlaybackMapStub).props("participants")).toEqual([])
+    refresh(82)
+    await flushPromises()
+    expect(apiMocks.getPracticePlayback).toHaveBeenCalledTimes(3)
+    apiMocks.getPracticeRecordings.mockResolvedValue([])
+    refresh(82)
+    await flushPromises()
+    expect(wrapper.find(".practice-panel").exists()).toBe(false)
+    expect(wrapper.text()).toContain("No match selected")
+    wrapper.unmount()
   })
 
   it("uses the server's robust effects, actual signed changes and prior medians in Breakdown", async () => {

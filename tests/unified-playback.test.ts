@@ -6,6 +6,8 @@ import {
   DEFAULT_PLAYBACK_TRAIL_WINDOW_MS,
   minimapCampMarkersAt,
   minimapPlaybackTrails,
+  practiceMapEvidence,
+  practiceMovementWindows,
   reliableMinimapSegments,
   unifiedPlaybackPositionAt,
   unifiedPlaybackTrailSegments,
@@ -118,6 +120,94 @@ const review: MinimapPathingReview = {
 }
 
 const bindings = bindMinimapParticipants(review, scoreboard)
+
+describe("Practice Tool map evidence", () => {
+  const recording = { gameId: 42, championId: 20, playedAt: 1_725_000_000_000, durationSecs: 300 }
+  const local = review.participants![0]
+  const observed = {
+    gameId: 42, participantKey: local.participantKey, modelVersion: 4,
+    kind: "observed" as const, startTimeMs: 1_000, endTimeMs: 1_500, confidence: .92,
+    points: [{ x: .2, y: .7 }, { x: .25, y: .65 }],
+  }
+
+  it("selects only this game's verified local observations with a render-only ID", () => {
+    const data = practiceMapEvidence(recording, {
+      ...review,
+      segments: [
+        observed, { ...observed, gameId: 41 }, { ...observed, confidence: .62 },
+        { ...observed, kind: "inferred" }, { ...observed, participantKey: "ally:slot:1:ahri" },
+      ],
+    })
+    expect(data?.participants).toEqual([{ participantId: 1, championId: 20, summonerName: "You", isPlayer: 1 }])
+    expect(data?.bindings).toEqual([{ participantId: 1, participantKey: local.participantKey, reason: "local" }])
+    expect(data?.review.segments).toEqual([observed])
+  })
+
+  it("rejects ambiguous, missing and contradictory local identities even when a path key matches", () => {
+    for (const participants of [
+      [], [{ ...local, isLocal: false }], [local, { ...local, participantKey: "another" }],
+      [local, { ...local, isLocal: false }], [{ ...local, team: "enemy" as const }],
+      [{ ...local, participantKey: "enemy:riot:local#na1" }],
+      [{ ...local, participantKey: "ally:slot:0:ahri" }], [{ ...local, championName: "Ahri" }],
+    ]) {
+      const data = practiceMapEvidence(recording, {
+        ...review, participants,
+        segments: [{ ...observed, participantKey: participants[0]?.participantKey ?? local.participantKey }],
+      })
+      expect(data?.participants).toEqual([])
+      expect(data?.bindings).toEqual([])
+      expect(data?.review.segments).toEqual([])
+    }
+  })
+
+  it("does not display unfinished or mismatched analyses", () => {
+    const analysis = {
+      analysisId: "practice", gameId: 42, puuid: "local", inputHash: "abc", graphVersion: 1,
+      modelVersion: 4, status: "complete" as const, coverage: {}, createdAt: 0,
+    }
+    const data = { ...review, segments: [observed], analysis }
+    expect(practiceMapEvidence(recording, data)?.bindings).toHaveLength(1)
+    expect(practiceMapEvidence(recording, { ...data, analysis: { ...analysis, gameId: 43 } })).toBeUndefined()
+    expect(practiceMapEvidence(recording, { ...data, analysis: { ...analysis, status: "failed" } })).toBeUndefined()
+  })
+
+  it("only offers jumps inside visible runs and excludes confirmed deaths", () => {
+    const evidence = practiceMapEvidence(recording, {
+      ...review,
+      segments: [1_000, 4_250, 8_500, 13_250].map((startTimeMs) => ({
+        ...observed, startTimeMs, endTimeMs: startTimeMs + 500,
+      })),
+    })!
+    const input = {
+      frames: [], events: [], bindings: evidence.bindings, minimapReview: evidence.review,
+      lifeIntervals: [{ participantId: 1, diedAtMs: 4_000, respawnAtMs: 9_250 }],
+    }
+    const windows = practiceMovementWindows(input)
+    expect(windows).toEqual([{ start: 1_000, end: 1_500 }, { start: 13_250, end: 13_750 }])
+    for (const window of windows) {
+      expect(unifiedPlaybackPositionAt({
+        ...input, mapId: 11, participantId: 1, timestamp: window.start,
+      })?.source).toBe("cv_observed")
+    }
+    expect(practiceMovementWindows({ ...input, bindings: [] })).toEqual([])
+  })
+
+  it("does not join separate observed runs over a gap shorter than the trail sampling step", () => {
+    const evidence = practiceMapEvidence(recording, {
+      ...review,
+      segments: [
+        { ...observed, endTimeMs: 1_300 },
+        { ...observed, startTimeMs: 1_350, endTimeMs: 1_750 },
+      ],
+    })!
+    const trail = unifiedPlaybackTrailSegments({
+      frames: [], events: [], timestamp: 1_750, participantId: 1, mapId: 11,
+      bindings: evidence.bindings, minimapReview: evidence.review, observedOnly: true,
+    })
+    expect(trail.map(({ fromTimestamp, toTimestamp }) => [fromTimestamp, toTimestamp]))
+      .toEqual([[1_000, 1_250], [1_500, 1_750]])
+  })
+})
 
 describe("unified timeline and minimap playback", () => {
   it("binds local, Riot-ID, and unique team champion metadata conservatively", () => {

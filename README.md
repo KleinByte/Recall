@@ -56,6 +56,12 @@ camp tracking. The ARAM reference comes from the
 [League of Legends Wiki](https://wiki.leagueoflegends.com/en-us/Module:ChampionData/data)
 and is separate from Mayhem. Recall shows the source date when available.
 
+After a recorded Summoner’s Rift Practice Tool run, open **Review → Practice**.
+The tab appears when a finished run has reliable player movement or a confirmed
+local camp clear. Use the strip under the clock to find recorded movement and
+the position button to jump across gaps. Practice stays out of grades, sessions
+and match statistics.
+
 ## Challenges you can actually work with
 
 The client is good at telling you that a challenge exists. Recall is built to

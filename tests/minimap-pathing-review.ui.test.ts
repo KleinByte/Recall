@@ -34,6 +34,17 @@ function clear(
 }
 
 describe("compact jungle clear timeline summary", () => {
+  it("carries rounded tenths into the next minute without moving the saved seek time", async () => {
+    const wrapper = mount(JungleClearTimelineSummary, {
+      props: { timestamp: 0, review: { segments: [], campClears: [clear("west_blue", 119_975, 0)] } },
+    })
+    expect(wrapper.text()).toContain("1 unique camp by 8:00")
+    expect(wrapper.get(".clear-splits time").text()).toBe("2:00.0")
+    await wrapper.get(".clear-splits button").trigger("click")
+    expect(wrapper.emitted("seek")).toEqual([[119_975]])
+    wrapper.unmount()
+  })
+
   it("reports loading and empty evidence without adding another playback surface", () => {
     const loading = mount(JungleClearTimelineSummary, {
       props: { timestamp: 0, loading: true },

@@ -6,6 +6,9 @@ import {
 } from "../../../src/helpers/time-contract-core.js"
 import { isCompleteGradeLobby, terminatedMatch } from "../matches/eligibility.js"
 import { canonicalChampionId } from "../matches/match-grade-taxonomy.js"
+import { continuousObservationPair } from "../pathing/path-reconstructor.js"
+import { DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE } from "../../../src/shared/minimap/path-processing.js"
+import { verifiedPracticeClear, type PracticeRecording } from "../../../src/shared/minimap/review.js"
 import type {
   CampClearEvent,
   CampKey,
@@ -81,6 +84,7 @@ interface CaptureMatch {
 }
 
 interface CaptureRosterRow extends CaptureMatch {
+  isPractice: number
   ownerChampionId: number
   participantId: number | null
   isPlayer: number | null
@@ -179,6 +183,43 @@ for (const { id, name, assetKey } of portraitManifest.champions) {
   championIds.set(assetKey.toLowerCase(), id)
 }
 const knownChampionIds = new Set(championIds.values())
+
+const practiceMatch = "m.game_mode = 'PRACTICETOOL' AND m.map_id = 11 AND m.mode_family = 'sr'"
+const trackChunkColumns = `
+  game_id AS gameId, puuid, participant_key AS participantKey,
+  champion_name AS championName, team, is_local AS isLocal,
+  chunk_start_ms AS chunkStartMs, chunk_end_ms AS chunkEndMs,
+  point_count AS pointCount, encoding, uncompressed_bytes AS uncompressedBytes,
+  compressed_bytes AS compressedBytes, payload_sha256 AS payloadSha256,
+  payload, detector_version AS detectorVersion`
+
+function trackPoints(row: TrackChunkRow, endMs: number, practice: boolean) {
+  try {
+    const points = decodeTrackChunk({
+      encoding: row.encoding,
+      startTimeMs: row.chunkStartMs,
+      endTimeMs: row.chunkEndMs,
+      pointCount: row.pointCount,
+      uncompressedBytes: row.uncompressedBytes,
+      compressedBytes: row.compressedBytes,
+      sha256: row.payloadSha256,
+      payload: row.payload,
+    })
+    // The payload hash protects the bytes, not their association with a row.
+    const first = points[0]
+    if (!first || first.gameId !== row.gameId || first.participantKey !== row.participantKey ||
+        first.championName !== row.championName || first.team !== row.team ||
+        first.isLocal !== Boolean(row.isLocal)) return []
+    return points.filter((point) => point.gameTimeMs <= endMs && (!practice || (
+      point.gameTimeMs >= 0 && point.identityConfidence > 0 && point.positionConfidence > 0 &&
+      point.position.x >= 0 && point.position.x <= 1 && point.position.y >= 0 && point.position.y <= 1
+    )))
+  } catch (error) {
+    // An interrupted practice capture can still have other intact chunks.
+    if (practice) return []
+    throw error
+  }
+}
 
 function maximumGameTimeMs(match?: CaptureMatch) {
   if (match?.mapId !== 11 || (match.modeFamily !== "sr" && match.modeFamily !== "classic") ||
@@ -417,18 +458,107 @@ export class MinimapTelemetryRepository {
     )
   }
 
+  /** Practice has no guaranteed scoreboard. Verify the local track against
+   * the owner's history row without admitting custom games into statistics. */
+  listPracticeRecordings(puuid: string, gameId?: number): PracticeRecording[] {
+    if (!puuid || (gameId !== undefined && (!Number.isSafeInteger(gameId) || gameId <= 0))) return []
+    const now = Date.now()
+    const candidates = this.db.prepare(`
+      SELECT m.game_id AS gameId, m.played_at AS playedAt, m.duration_secs AS durationSecs,
+             m.champion_id AS championId, m.map_id AS mapId, m.mode_family AS modeFamily,
+             m.duration_quality AS durationQuality, m.end_of_game_result AS endOfGameResult,
+             m.ended_in_early_surrender AS endedInEarlySurrender,
+             MIN(c.participant_key) AS participantKey,
+             json_group_array(DISTINCT c.champion_name) AS championNames
+      FROM matches m
+      -- Keep SQLite on the short list of practice games before probing
+      -- chunks. Otherwise it can scan every track in the owner's history.
+      CROSS JOIN champion_track_chunks c
+        ON c.game_id = m.game_id AND c.puuid = m.puuid AND c.is_local = 1
+      WHERE m.puuid = ? AND ${practiceMatch} AND m.game_id > 0
+        AND (m.game_end_timestamp IS NULL OR m.game_end_timestamp <= ?)
+        ${gameId === undefined ? "" : "AND m.game_id = ?"}
+        AND NOT EXISTS (
+          SELECT 1 FROM active_game_sessions a
+          WHERE a.owner_puuid = m.puuid AND a.game_id = m.game_id AND a.lifecycle_state <> 'idle'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM minimap_capture_sessions s
+          WHERE s.puuid = m.puuid AND s.game_id = m.game_id AND s.status = 'running'
+        )
+      GROUP BY m.game_id
+      HAVING COUNT(DISTINCT c.participant_key) = 1 AND TRIM(MIN(c.participant_key)) <> ''
+        AND SUM(c.team <> 'ally') = 0 AND MIN(c.chunk_start_ms) < MAX(c.chunk_end_ms)
+      ORDER BY m.played_at DESC, m.game_id DESC
+    `).all(puuid, now, ...(gameId === undefined ? [] : [gameId])) as Array<PracticeRecording & CaptureMatch & {
+      endOfGameResult: string | null
+      endedInEarlySurrender: number
+      participantKey: string
+      championNames: string
+    }>
+    // Seek by the chunk primary key. A normal recording needs only its first
+    // chunk, even if hundreds were captured. Continue past incomplete ones.
+    const nextChunk = this.db.prepare(`
+      SELECT ${trackChunkColumns} FROM champion_track_chunks
+      WHERE game_id = ? AND puuid = ? AND participant_key = ? AND is_local = 1
+        AND chunk_start_ms > ? AND chunk_start_ms <= ?
+      ORDER BY chunk_start_ms LIMIT 1
+    `)
+    const recordings: PracticeRecording[] = []
+    for (const match of candidates) {
+      const end = canonicalPlayEndMs(match)
+      const endMs = maximumGameTimeMs(match)
+      if (!Number.isSafeInteger(match.gameId) || terminatedMatch(match) ||
+          end === undefined || end > now || !Number.isFinite(endMs)) continue
+      const names = parseJson<string[]>(match.championNames, [])
+      const slot = match.participantKey.match(/^ally:slot:\d+:(.+)$/i)
+      if (/^enemy:/i.test(match.participantKey) || (slot &&
+          championIds.get(slot[1].trim().toLowerCase()) !== canonicalChampionId(match.championId))) continue
+      if (!names.length || !names.every((name) =>
+        championIds.get(name.trim().toLowerCase()) === canonicalChampionId(match.championId))) continue
+      let cursor = -1
+      let previous: ChampionPositionObservation | undefined
+      let playable = false
+      while (cursor < endMs) {
+        const chunk = nextChunk.get(
+          match.gameId, puuid, match.participantKey, cursor, endMs,
+        ) as TrackChunkRow | undefined
+        if (!chunk) break
+        cursor = chunk.chunkStartMs
+        const points = trackPoints(chunk, endMs, true)
+        if (!points.length) previous = undefined
+        playable = points.some((point) => {
+          const continuous = previous && continuousObservationPair(previous, point, DEFAULT_MINIMAP_PLAYBACK_CONFIDENCE)
+          previous = point
+          return continuous
+        })
+        if (playable) break
+      }
+      // A separately verified local camp can still be replayed even when
+      // every pair of positions is too weak or too far apart to draw a path.
+      if (playable || this.listCampClears(match.gameId, puuid, endMs).some(verifiedPracticeClear)) {
+        const { gameId, playedAt, durationSecs, championId } = match
+        recordings.push({ gameId, playedAt, durationSecs, championId })
+      }
+    }
+    return recordings
+  }
+
   private captureLimits(gameId: number, puuid: string) {
     // Legacy chunks have no session ID. A late capture start alone cannot
     // distinguish its tracks from a valid recording of the same game.
     const roster = this.db.prepare(`
-      SELECT m.map_id AS mapId, m.mode_family AS modeFamily, m.duration_secs AS durationSecs,
+      SELECT (${practiceMatch}) AS isPractice, m.map_id AS mapId, m.mode_family AS modeFamily,
+             m.duration_secs AS durationSecs,
              m.duration_quality AS durationQuality, m.champion_id AS ownerChampionId,
              p.participant_id AS participantId, p.is_player AS isPlayer,
              p.team_id AS teamId, p.champion_id AS championId
       FROM matches m
       LEFT JOIN match_participants p ON p.game_id = m.game_id AND p.puuid = m.puuid
-      WHERE m.game_id = ? AND m.puuid = ? AND m.is_matched = 1 AND m.map_id = 11
-        AND m.mode_family IN ('sr', 'classic')
+      WHERE m.game_id = ? AND m.puuid = ? AND (
+        (m.is_matched = 1 AND m.map_id = 11 AND m.mode_family IN ('sr', 'classic'))
+        OR (${practiceMatch})
+      )
     `).all(gameId, puuid) as CaptureRosterRow[]
     const owners = roster.filter((row) => row.isPlayer === 1)
     const owner = owners[0]
@@ -439,12 +569,16 @@ export class MinimapTelemetryRepository {
       participantId: row.participantId, teamId: row.teamId, owner: row.isPlayer === 1,
     }))) && roster.every((row) =>
       (row.teamId === 100 || row.teamId === 200) && knownChampionIds.has(canonicalChampionId(row.championId ?? 0)))
+    const practice = roster[0]?.isPractice === 1
     return {
+      practice,
       endMs: maximumGameTimeMs(roster[0]),
       accepts(track: TrackRange) {
-        if (!anchored) return true
         const id = championIds.get(track.championName.trim().toLowerCase())
-        if (!id) return true
+        if (practice && track.isLocal) {
+          return track.team === "ally" && id === canonicalChampionId(roster[0].ownerChampionId)
+        }
+        if (!anchored || !id) return true
         if (track.isLocal) return track.team === "ally" && id === ownerId
         // Absence only rules out a champion on a complete, known scoreboard.
         return !complete || roster.some((row) =>
@@ -458,36 +592,14 @@ export class MinimapTelemetryRepository {
     this.flushAll()
     const limits = this.captureLimits(gameId, puuid)
     const rows = this.db.prepare(`
-      SELECT game_id AS gameId, puuid, participant_key AS participantKey,
-             champion_name AS championName, team, is_local AS isLocal,
-             chunk_start_ms AS chunkStartMs, chunk_end_ms AS chunkEndMs,
-             point_count AS pointCount, encoding,
-             uncompressed_bytes AS uncompressedBytes,
-             compressed_bytes AS compressedBytes,
-             payload_sha256 AS payloadSha256, payload,
-             detector_version AS detectorVersion
+      SELECT ${trackChunkColumns}
       FROM champion_track_chunks
       WHERE game_id = ? AND puuid = ?
       ORDER BY participant_key, chunk_start_ms
     `).all(gameId, puuid) as TrackChunkRow[]
     return rows.flatMap((row) => {
       if (row.chunkStartMs > limits.endMs || !limits.accepts(row)) return []
-      const points = decodeTrackChunk({
-        encoding: row.encoding,
-        startTimeMs: row.chunkStartMs,
-        endTimeMs: row.chunkEndMs,
-        pointCount: row.pointCount,
-        uncompressedBytes: row.uncompressedBytes,
-        compressedBytes: row.compressedBytes,
-        sha256: row.payloadSha256,
-        payload: row.payload,
-      })
-      // The payload hash protects the bytes, not their association with a row.
-      const first = points[0]
-      if (!first || first.gameId !== gameId || first.participantKey !== row.participantKey ||
-          first.championName !== row.championName || first.team !== row.team ||
-          first.isLocal !== Boolean(row.isLocal)) return []
-      return points.filter((point) => point.gameTimeMs <= limits.endMs)
+      return trackPoints(row, limits.endMs, limits.practice)
     })
   }
 
@@ -747,10 +859,10 @@ export class MinimapTelemetryRepository {
     // A stopped stream, including an aborted one, is not proof that the game
     // ended. Require a separate history row and no live journal or writer.
     const match = this.db.prepare(`
-      SELECT game_id AS gameId, played_at AS playedAt, duration_secs AS durationSecs,
+      SELECT (${practiceMatch}) AS isPractice, game_id AS gameId, played_at AS playedAt, duration_secs AS durationSecs,
              end_of_game_result AS endOfGameResult, ended_in_early_surrender AS endedInEarlySurrender
       FROM matches m
-      WHERE m.game_id = ? AND m.puuid = ? AND m.is_matched = 1
+      WHERE m.game_id = ? AND m.puuid = ? AND (m.is_matched = 1 OR (${practiceMatch}))
         AND (m.map_id IS NULL OR m.map_id = 11)
         AND (m.game_end_timestamp IS NULL OR m.game_end_timestamp <= ?)
         AND NOT EXISTS (
@@ -762,10 +874,11 @@ export class MinimapTelemetryRepository {
           WHERE s.puuid = m.puuid AND s.game_id = m.game_id AND s.status = 'running'
         )
     `).get(gameId, puuid, now) as {
-      gameId: number; playedAt: number; durationSecs: number
+      isPractice: number; gameId: number; playedAt: number; durationSecs: number
       endOfGameResult: string | null; endedInEarlySurrender: number
     } | undefined
     if (!match || terminatedMatch(match)) return false
+    if (match.isPractice) return this.listPracticeRecordings(puuid, gameId).length === 1
     const end = canonicalPlayEndMs(match)
     return end !== undefined && end <= now
   }
@@ -809,10 +922,21 @@ export class MinimapTelemetryRepository {
       GROUP BY participant_key, champion_name, team, is_local
       ORDER BY is_local DESC, team, champion_name
     `).all(gameId, puuid) as TrackRange[]
-    const participants = tracks.filter((track) =>
-      track.chunkStartMs <= limits.endMs && limits.accepts(track))
-    const validKeys = new Set(participants.map((track) => track.participantKey))
-    const conflicts = tracks.filter((track) => !limits.accepts(track))
+    const participants: TrackRange[] = []
+    const validKeys = new Set<string>()
+    const conflicts: TrackRange[] = []
+    for (const track of tracks) {
+      if (!limits.accepts(track)) {
+        conflicts.push(track)
+        continue
+      }
+      if (track.chunkStartMs > limits.endMs) continue
+      // A verified Practice owner can appear under both the display name
+      // and the asset alias of the same champion after a reconnect.
+      if (limits.practice && track.isLocal && validKeys.has(track.participantKey)) continue
+      participants.push(track)
+      validKeys.add(track.participantKey)
+    }
     // A cached segment has a participant key but no champion. A later
     // capture may reuse the owner's key for another champion. Preserve
     // disjoint, valid stretches and standalone legacy paths without chunks.

@@ -9,7 +9,7 @@ import type {
 } from "../types/recovery"
 import type { MinimapTrackingHealth, MinimapVisionDebugStatus, StoredSettings, TempoOverlayStatus } from "../types/app"
 import type { SkillViewPreferences } from "../shared/skill-preferences"
-import type { MinimapPathingReview } from "../shared/minimap/review"
+import type { MinimapPathingReview, PracticePlayback, PracticeRecording } from "../shared/minimap/review"
 import type { ChampionJungleClearStats } from "../shared/minimap/jungle-clear"
 import type {
   ChallengeFilter,
@@ -580,6 +580,14 @@ export const api = {
 
   getJunglePathingReview(gameId: number): Promise<MinimapPathingReview> {
     return invoke("review:jungle-pathing", gameId)
+  },
+
+  getPracticeRecordings(): Promise<PracticeRecording[]> {
+    return invoke("review:practice-recordings")
+  },
+
+  getPracticePlayback(gameId: number): Promise<PracticePlayback> {
+    return invoke("review:practice-playback", gameId)
   },
 
   getChampionJungleClearStats(championId: number): Promise<ChampionJungleClearStats> {

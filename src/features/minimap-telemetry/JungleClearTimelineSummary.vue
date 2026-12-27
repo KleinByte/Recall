@@ -27,7 +27,7 @@ const route = computed(() => initialClear.value.camps
   .join(" → "))
 
 function formatTime(milliseconds: number, tenths = false) {
-  const totalSeconds = Math.max(0, milliseconds) / 1_000
+  const totalSeconds = tenths ? Math.round(Math.max(0, milliseconds) / 100) / 10 : Math.max(0, milliseconds) / 1_000
   const minutes = Math.floor(totalSeconds / 60)
   const seconds = tenths
     ? (totalSeconds % 60).toFixed(1).padStart(4, "0")
@@ -74,7 +74,7 @@ function splitTitle(clear: CampClearEvent, index: number) {
               ? 'Incomplete'
               : formatTime(initialClear.clearTimeMs, true) }}
           </strong>
-          <small>{{ initialClear.camps.length }} unique camps before 8:00</small>
+          <small>{{ initialClear.camps.length }} unique {{ initialClear.camps.length === 1 ? 'camp' : 'camps' }} by 8:00</small>
         </article>
         <article>
           <span>Evidence</span>
