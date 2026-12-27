@@ -12,7 +12,7 @@ export const RECALL_GRADE_THRESHOLDS: ReadonlyArray<readonly [RecallGrade, numbe
 ]
 
 export function recallGradeFromScore(score?: number | null): RecallGrade | undefined {
-  if (score === undefined || score === null) return undefined
+  if (score === undefined || score === null || !Number.isFinite(score)) return undefined
   return RECALL_GRADE_THRESHOLDS.find(([, minimum]) => score >= minimum)?.[0] ?? "D"
 }
 
@@ -25,7 +25,7 @@ export const RECALL_SCORE_THRESHOLDS: ReadonlyArray<readonly [RecallGrade, numbe
 
 /** Derives an aggregate display letter from an average Recall score. */
 export function recallGradeFromRecallScore(score?: number | null): RecallGrade | undefined {
-  if (score === undefined || score === null || !Number.isFinite(score)) return undefined
+  if (score === undefined || score === null || !Number.isFinite(score) || score < 0 || score > 100) return undefined
   return RECALL_SCORE_THRESHOLDS.find(([, minimum]) => score >= minimum)?.[0] ?? "D"
 }
 

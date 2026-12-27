@@ -488,6 +488,8 @@ export class MatchesRepository {
   private readonly insertStatement: Statement
   private readonly insertColumnIndexes: number[]
   private readonly enrichStatement?: Statement
+  private recordsRevision?: string
+  private readonly recordsByFilter = new Map<string, PersonalRecord[]>()
 
   constructor(private readonly db: Database) {
     // Migration tests intentionally construct the repository against an
@@ -1460,6 +1462,29 @@ export class MatchesRepository {
    * cannot be proved rather than inventing a value from partial data.
    */
   getRecords(filter: StatsFilter): PersonalRecord[] {
+    // Browsing adjacent games reuses the same mode's record holders. Local
+    // writes change total_changes(), worker commits change data_version.
+    // Never expose or cache speculative values from a caller's transaction.
+    if (this.db.inTransaction) return this.computeRecords(filter)
+    const revision = this.db.prepare(
+      "SELECT total_changes() || ':' || data_version FROM pragma_data_version",
+    ).pluck().get() as string
+    if (this.recordsRevision !== revision) {
+      this.recordsByFilter.clear()
+      this.recordsRevision = revision
+    }
+    const key = JSON.stringify(buildFilter(filter))
+    const previous = this.recordsByFilter.get(key)
+    if (previous) return previous.map((record) => ({ ...record }))
+
+    const records = this.db.transaction(() => this.computeRecords(filter))()
+    // Keep only small summaries, never the decoded lobby or event streams.
+    if (this.recordsByFilter.size >= 8) this.recordsByFilter.delete(this.recordsByFilter.keys().next().value!)
+    this.recordsByFilter.set(key, records.map((record) => ({ ...record })))
+    return records
+  }
+
+  private computeRecords(filter: StatsFilter): PersonalRecord[] {
     const matches = this.getRecentMatches(filter, 1_000_000).filter((match) =>
       match.mode === "aram" || match.mode === "mayhem" ||
       match.mode === "league_classic" ||

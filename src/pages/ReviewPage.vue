@@ -501,7 +501,7 @@ onMounted(() => {
     <PageHeader
       title="Match Review"
       eyebrow="Performance archive"
-      description="Turn permanent local history into concrete, measurable follow-up."
+      description="Review a saved match, compare sessions, or return to a bookmark."
     >
       <template #actions>
         <Tabs v-model="tab" :options="pageTabs" label="Review areas" variant="compact" class="review-area-tabs" />

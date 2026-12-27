@@ -1,5 +1,8 @@
 import Database from "better-sqlite3-node"
-import { beforeEach, describe, expect, it } from "vitest"
+import { mkdtempSync, rmSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { applyMigrations } from "../electron/main/database/migrations.js"
 import { MatchesRepository } from "../electron/main/database/matches-repo.js"
 import { buildMatchRow } from "./fixtures/matches.js"
@@ -16,6 +19,53 @@ beforeEach(() => {
 })
 
 describe("MatchesRepository", () => {
+  it("reuses record summaries by account and filter until the evidence changes", () => {
+    repo.insertMany([
+      buildMatchRow({ gameId: 1, championId: 1, kills: 5 }),
+      buildMatchRow({ gameId: 2, championId: 2, kills: 12 }),
+      buildMatchRow({ gameId: 2, puuid: "other", championId: 2, kills: 8 }),
+    ])
+    const reads = vi.spyOn(repo, "getRecentMatches")
+    const kills = (puuid = PUUID, championIds?: number[]) =>
+      repo.getRecords({ puuid, championIds }).find((record) => record.key === "kills")!
+    const first = kills()
+    expect(first.value).toBe(12)
+    first.value = 0
+    expect(kills().value).toBe(12)
+    expect(reads).toHaveBeenCalledTimes(1)
+    expect(kills(PUUID, [1]).value).toBe(5)
+    expect(kills("other").value).toBe(8)
+    expect(() => db.transaction(() => {
+      db.prepare("UPDATE matches SET kills = 50 WHERE game_id = 1").run()
+      expect(kills().value).toBe(50)
+      throw new Error("rollback")
+    })()).toThrow("rollback")
+    expect(kills().value).toBe(12)
+    repo.insertMany([buildMatchRow({ gameId: 3, kills: 18 })])
+    expect(kills().value).toBe(18)
+  })
+
+  it("invalidates records after a worker commits on another connection", () => {
+    const folder = mkdtempSync(path.join(os.tmpdir(), "recall-records-"))
+    const file = path.join(folder, "test.db")
+    const reader = new Database(file)
+    const worker = new Database(file)
+    try {
+      reader.pragma("journal_mode = WAL")
+      applyMigrations(reader)
+      const repository = new MatchesRepository(reader)
+      repository.insertMany([buildMatchRow({ gameId: 1, kills: 7 })])
+      const read = () => repository.getRecords({ puuid: PUUID }).find((record) => record.key === "kills")?.value
+      expect(read()).toBe(7)
+      worker.prepare("UPDATE matches SET kills = 19 WHERE game_id = 1").run()
+      expect(read()).toBe(19)
+    } finally {
+      worker.close()
+      reader.close()
+      rmSync(folder, { recursive: true, force: true })
+    }
+  })
+
   it("inserts new matches and reports how many were stored", () => {
     const inserted = repo.insertMany([
       buildMatchRow({ gameId: 1 }),
